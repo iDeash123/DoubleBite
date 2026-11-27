@@ -11,20 +11,25 @@ from typing import Any
 import stripe
 from accounts.models import Role
 from config.partials import render_partial_or_full
+from config.security import consume_rate_limit, get_client_ip, rate_limit_429_response
+from config.validators import extract_phone_digits
 from django.conf import settings
 from django.contrib import messages
 from django.contrib.auth.decorators import login_required
 from django.core.exceptions import ValidationError
 from django.core.paginator import Paginator
 from django.db import IntegrityError, transaction
+from django.db.models import Value
+from django.db.models.functions import Replace
 from django.http import Http404, HttpRequest, HttpResponse, HttpResponseForbidden
-from django.shortcuts import get_object_or_404, redirect, render
+from django.shortcuts import redirect, render
 from django.urls import reverse, reverse_lazy
 from django.utils import timezone
 from django.utils.http import url_has_allowed_host_and_scheme
 from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_GET, require_POST
 
+from .codes import normalize_order_code, strip_order_code_separators
 from .exceptions import (
     CartEmptyError,
     CartForbiddenError,
@@ -45,6 +50,12 @@ _STRICT_INT_RE = re.compile(r'-?[0-9]+')
 _INT32_MIN = -(2**31)
 _INT32_MAX = 2**31 - 1
 _SQLITE_WEBHOOK_LOCK = threading.Lock()
+_ORDER_LOOKUP_RATE_LIMIT = 15
+_ORDER_LOOKUP_RATE_PERIOD = 60
+_ORDER_LOOKUP_NEUTRAL_ERROR = (
+    'Замовлення не знайдено або немає доступу. '
+    'Перевірте код замовлення та останні 4 цифри телефону.'
+)
 
 
 def _parse_strict_int(raw: Any) -> int | None:
@@ -421,8 +432,140 @@ def _can_pay_order_online(order: Order) -> bool:
     )
 
 
+def _is_order_staff(user: Any) -> bool:
+    return bool(
+        user is not None
+        and user.is_authenticated
+        and (
+            user.is_superuser
+            or getattr(user, 'role', None) == Role.RESTAURANT_ADMIN
+        )
+    )
+
+
+def _matches_order_phone_last4(order: Order, raw_phone_last4: str) -> bool:
+    if len(raw_phone_last4) > 32:
+        return False
+    submitted_digits = extract_phone_digits(raw_phone_last4, max_len=20)
+    if len(submitted_digits) != 4:
+        return False
+    order_digits = extract_phone_digits(order.customer_phone, max_len=20)
+    if len(order_digits) < 4:
+        return False
+    return secrets.compare_digest(order_digits[-4:], submitted_digits)
+
+
+def _find_order_by_code(
+    raw_code: str,
+    *,
+    prefetch_items: bool = False,
+) -> Order | None:
+    cleaned = str(raw_code or '').strip()
+    if not cleaned or len(cleaned) > 64:
+        return None
+    qs = Order.objects.prefetch_related('items') if prefetch_items else Order.objects.all()
+    normalized = normalize_order_code(cleaned)
+    if normalized:
+        order = qs.filter(order_number__iexact=normalized).first()
+        if order is not None:
+            return order
+    stripped = cleaned.lstrip('#').strip()
+    if stripped and stripped.upper() != normalized:
+        order = qs.filter(order_number__iexact=stripped).first()
+        if order is not None:
+            return order
+    compact = strip_order_code_separators(cleaned)
+    if compact:
+        order = (
+            qs.annotate(
+                _compact_order_number=Replace('order_number', Value('-'), Value(''))
+            )
+            .filter(_compact_order_number__iexact=compact)
+            .first()
+        )
+        if order is not None:
+            return order
+    return None
+
+
+def _get_order_by_code_or_404(
+    order_number: str,
+    *,
+    prefetch_items: bool = False,
+) -> Order:
+    qs = Order.objects.prefetch_related('items') if prefetch_items else Order.objects.all()
+    order = qs.filter(order_number=order_number).first()
+    if order is None:
+        order = _find_order_by_code(order_number, prefetch_items=prefetch_items)
+    if order is None:
+        raise Http404('Замовлення не знайдено.')
+    return order
+
+
+@require_GET
+def order_lookup_view(request: HttpRequest) -> HttpResponse:
+    raw_query = (request.GET.get('q') or '').strip()
+    raw_phone_last4 = (request.GET.get('phone_last4') or '').strip()
+    is_staff_lookup = _is_order_staff(getattr(request, 'user', None))
+
+    client_ip = get_client_ip(request) or 'unknown'
+    limited, retry_after = consume_rate_limit(
+        'order_lookup_ip',
+        client_ip,
+        limit=_ORDER_LOOKUP_RATE_LIMIT,
+        period=_ORDER_LOOKUP_RATE_PERIOD,
+    )
+    if limited:
+        response = rate_limit_429_response(
+            request,
+            retry_after,
+            'Забагато спроб пошуку замовлення. Спробуйте ще раз через хвилину.',
+            template_name='orders/lookup.html',
+            context={
+                'query': raw_query,
+                'phone_last4': raw_phone_last4,
+                'error_code': 'RATE_LIMITED',
+                'error_message': '',
+                'is_staff_lookup': is_staff_lookup,
+            },
+        )
+        response['Cache-Control'] = 'no-store'
+        return response
+
+    error_code = ''
+    error_message = ''
+
+    if raw_query:
+        order = _find_order_by_code(raw_query)
+        if order is not None:
+            if user_can_view_order(request, order):
+                return redirect('orders:tracking', order_number=order.order_number)
+            if _matches_order_phone_last4(order, raw_phone_last4):
+                _store_order_access_in_session(request, order)
+                return redirect('orders:tracking', order_number=order.order_number)
+        error_code = 'ORDER_NOT_FOUND'
+        error_message = _ORDER_LOOKUP_NEUTRAL_ERROR
+    elif 'q' in request.GET:
+        error_code = 'ORDER_NOT_FOUND'
+        error_message = _ORDER_LOOKUP_NEUTRAL_ERROR
+
+    response = render(
+        request,
+        'orders/lookup.html',
+        {
+            'query': raw_query,
+            'phone_last4': raw_phone_last4,
+            'error_code': error_code,
+            'error_message': error_message,
+            'is_staff_lookup': is_staff_lookup,
+        },
+    )
+    response['Cache-Control'] = 'no-store'
+    return response
+
+
 def tracking_view(request: HttpRequest, order_number: str) -> HttpResponse:
-    order = get_object_or_404(Order.objects.prefetch_related('items'), order_number=order_number)
+    order = _get_order_by_code_or_404(order_number, prefetch_items=True)
     if not user_can_view_order(request, order):
         raise Http404('Замовлення не знайдено.')
 
@@ -433,6 +576,9 @@ def tracking_view(request: HttpRequest, order_number: str) -> HttpResponse:
         and secrets.compare_digest(str(query_token), str(order.access_token))
     ):
         _store_order_access_in_session(request, order)
+        return redirect('orders:tracking', order_number=order.order_number)
+
+    if order.order_number != order_number:
         return redirect('orders:tracking', order_number=order.order_number)
 
     return render(
@@ -447,7 +593,7 @@ def tracking_view(request: HttpRequest, order_number: str) -> HttpResponse:
 
 
 def tracking_status_view(request: HttpRequest, order_number: str) -> HttpResponse:
-    order = get_object_or_404(Order.objects.prefetch_related('items'), order_number=order_number)
+    order = _get_order_by_code_or_404(order_number, prefetch_items=True)
     if not user_can_view_order(request, order):
         raise Http404('Замовлення не знайдено.')
 
@@ -464,7 +610,7 @@ def tracking_status_view(request: HttpRequest, order_number: str) -> HttpRespons
 
 @require_POST
 def order_cancel_view(request: HttpRequest, order_number: str) -> HttpResponse:
-    order = get_object_or_404(Order, order_number=order_number)
+    order = _get_order_by_code_or_404(order_number)
     if not user_can_view_order(request, order):
         raise Http404('Замовлення не знайдено.')
 
@@ -596,7 +742,7 @@ def stripe_webhook_view(request: HttpRequest) -> HttpResponse:
 
 @require_POST
 def stripe_checkout_view(request: HttpRequest, order_number: str) -> HttpResponse:
-    order = get_object_or_404(Order, order_number=order_number)
+    order = _get_order_by_code_or_404(order_number)
     if not user_can_view_order(request, order):
         raise Http404('Замовлення не знайдено.')
 

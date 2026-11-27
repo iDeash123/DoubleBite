@@ -1,5 +1,8 @@
 from django.contrib import admin
+from django.db.models import Q, Value
+from django.db.models.functions import Replace
 
+from .codes import normalize_order_code, strip_order_code_separators
 from .exceptions import InvalidStatusTransitionError
 from .models import (
     Cart,
@@ -38,6 +41,7 @@ class OrderAdmin(admin.ModelAdmin):
     list_filter = ('status', 'payment_method', 'payment_status', 'requires_manual_refund', 'created_at')
     search_fields = (
         'order_number',
+        'receipt_number',
         'customer_name',
         'customer_phone',
         'customer_email',
@@ -64,6 +68,39 @@ class OrderAdmin(admin.ModelAdmin):
         'action_mark_cancelled',
     ]
     inlines = (OrderItemInline,)
+
+    def get_search_results(self, request, queryset, search_term):
+        base_qs, may_have_duplicates = super().get_search_results(
+            request,
+            queryset,
+            search_term,
+        )
+        cleaned = (search_term or '').strip()
+        if not cleaned:
+            return base_qs, may_have_duplicates
+
+        normalized = normalize_order_code(cleaned)
+        compact = strip_order_code_separators(cleaned)
+        code_q = Q()
+        if normalized:
+            code_q |= Q(order_number__icontains=normalized)
+        if compact:
+            code_q |= Q(_compact_order_number__icontains=compact)
+
+        if not code_q:
+            return base_qs, may_have_duplicates
+
+        code_matches = (
+            queryset.annotate(
+                _compact_order_number=Replace('order_number', Value('-'), Value(''))
+            )
+            .filter(code_q)
+            .values('pk')
+        )
+        combined = queryset.filter(
+            Q(pk__in=base_qs.values('pk')) | Q(pk__in=code_matches)
+        )
+        return combined, may_have_duplicates
 
     def _apply_transition(self, request, queryset, target_status):
         success_count = 0

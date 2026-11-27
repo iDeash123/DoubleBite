@@ -7,13 +7,16 @@ from config.transactions import schedule_on_commit
 from django.conf import settings
 from django.core.exceptions import ObjectDoesNotExist
 from django.core.validators import MaxValueValidator, MinValueValidator
-from django.db import models, transaction
+from django.db import IntegrityError, models, transaction
 from django.db.models import Q
 from menu.models import Dish
 
+from .codes import generate_alphanumeric_order_number
 from .exceptions import InvalidStatusTransitionError
 
 logger = logging.getLogger('orders')
+
+MAX_ORDER_NUMBER_GENERATION_ATTEMPTS = 20
 
 
 class OrderStatus(models.TextChoices):
@@ -431,11 +434,27 @@ class Order(models.Model):
                 schedule_on_commit(send_order_status_update_email, locked_order)
 
     def save(self, *args: Any, **kwargs: Any) -> None:
-        is_new = self.pk is None
+        if self._state.adding and not self.order_number:
+            for attempt in range(MAX_ORDER_NUMBER_GENERATION_ATTEMPTS):
+                candidate = generate_alphanumeric_order_number()
+                if Order.objects.filter(order_number=candidate).exists():
+                    continue
+                self.order_number = candidate
+                try:
+                    with transaction.atomic():
+                        super().save(*args, **kwargs)
+                    return
+                except IntegrityError:
+                    self.order_number = ''
+                    if attempt == MAX_ORDER_NUMBER_GENERATION_ATTEMPTS - 1:
+                        raise
+                    if not Order.objects.filter(order_number=candidate).exists():
+                        raise
+            raise RuntimeError(
+                'Не вдалося згенерувати унікальний номер замовлення після '
+                f'{MAX_ORDER_NUMBER_GENERATION_ATTEMPTS} спроб.'
+            )
         super().save(*args, **kwargs)
-        if is_new and not self.order_number:
-            self.order_number = f"DB-{self.pk:04d}"
-            super().save(update_fields=['order_number'])
 
     def __str__(self) -> str:
         return f"{self.order_number or f'Order #{self.pk}'} ({self.get_status_display()}) — {self.total_amount} грн"
