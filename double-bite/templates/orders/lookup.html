@@ -65,7 +65,7 @@
           spellcheck="false"
           autocapitalize="characters"
           aria-describedby="order-code-hint"
-          class="w-full min-h-[44px] px-4 py-2.5 rounded-xl border border-db-linen bg-db-paper font-mono db-tabular text-base text-db-text placeholder:text-db-subtle focus:outline-none focus:border-db-noir transition-colors"
+          class="w-full min-h-[44px] px-4 py-2.5 rounded-xl border border-db-linen bg-db-paper font-mono db-tabular text-base text-db-text placeholder:text-db-subtle focus:outline-none focus:bg-white focus:border-db-crust-dark focus:ring-2 focus:ring-db-crust/20 transition-colors"
         >
         <p id="order-code-hint" class="font-sans text-xs text-db-muted mt-1.5">
           Наприклад: <span class="font-mono db-tabular text-db-text">DB-7K4M-9P2X</span> або <span class="font-mono db-tabular text-db-text">7k4m-9p2x</span>.
@@ -75,7 +75,7 @@
       {% if not is_staff_lookup %}
         <div>
           <label for="phone-last4-input" class="block font-sans text-sm font-medium text-db-text mb-1.5">
-            Останні 4 цифри телефону <span class="font-normal text-db-muted">(необовʼязково для власної сесії)</span>
+            Останні 4 цифри телефону <span class="text-xs text-db-muted">(необовʼязково для власної сесії)</span>
           </label>
           <input
             id="phone-last4-input"
@@ -88,7 +88,7 @@
             pattern="[0-9]{4}"
             autocomplete="off"
             aria-describedby="phone-last4-hint"
-            class="w-full min-h-[44px] px-4 py-2.5 rounded-xl border border-db-linen bg-db-paper font-mono db-tabular text-base text-db-text placeholder:text-db-subtle focus:outline-none focus:border-db-noir transition-colors"
+            class="w-full min-h-[44px] px-4 py-2.5 rounded-xl border border-db-linen bg-db-paper font-mono db-tabular text-base text-db-text placeholder:text-db-subtle focus:outline-none focus:bg-white focus:border-db-crust-dark focus:ring-2 focus:ring-db-crust/20 transition-colors"
           >
           <p id="phone-last4-hint" class="font-sans text-xs text-db-muted mt-1.5">
             Якщо відкриваєте замовлення з іншого пристрою чи браузера — вкажіть останні 4 цифри номера, на який оформлено доставку.
@@ -104,7 +104,7 @@
           Знайти замовлення
         </button>
 
-        {% if user.is_authenticated %}
+        {% if can_view_order_list %}
           <a
             href="{% url 'orders:order_list' %}"
             class="min-h-[44px] px-4 py-2.5 rounded-xl border border-db-linen bg-white text-db-text text-sm font-sans font-medium hover:border-db-noir/30 transition-colors inline-flex items-center justify-center"

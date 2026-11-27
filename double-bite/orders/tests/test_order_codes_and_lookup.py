@@ -1,8 +1,10 @@
 import re
 from decimal import Decimal
+from pathlib import Path
 from unittest.mock import patch
 
 from accounts.models import Role
+from django.conf import settings
 from django.contrib import admin
 from django.contrib.auth import get_user_model
 from django.contrib.auth.models import AnonymousUser
@@ -100,6 +102,26 @@ class OrderCodesPropertyTest(SimpleTestCase):
 
     @hp_settings(max_examples=100, deadline=None)
     @given(
+        digits=st.from_regex(r'^[0-9]{1,12}\Z', fullmatch=True),
+        prefix_sym=st.sampled_from(('', '#', '№')),
+        lowercase=st.booleans(),
+        sep=st.sampled_from(('-', ' ', '\u2013')),
+    )
+    def test_normalize_order_code_preserves_explicit_legacy_db_numeric_codes(
+        self,
+        digits: str,
+        prefix_sym: str,
+        lowercase: bool,
+        sep: str,
+    ) -> None:
+        prefix = f'{prefix_sym}db' if lowercase else f'{prefix_sym}DB'
+        raw = f'{prefix}{sep}{digits}'
+        expected = f'DB-{digits}'
+        self.assertEqual(normalize_order_code(raw), expected)
+        self.assertEqual(normalize_order_code(expected), expected)
+
+    @hp_settings(max_examples=100, deadline=None)
+    @given(
         digits=st.from_regex(r'^[0-9]{1,5}\Z', fullmatch=True),
         include_hash=st.booleans(),
         lowercase=st.booleans(),
@@ -139,13 +161,19 @@ class OrderCodesPropertyTest(SimpleTestCase):
 
     def test_normalize_order_code_explicit_examples_and_edge_cases(self) -> None:
         self.assertEqual(normalize_order_code('#db-7k4m-9p2x'), 'DB-7K4M-9P2X')
+        self.assertEqual(normalize_order_code('№db-7k4m-9p2x'), 'DB-7K4M-9P2X')
+        self.assertEqual(normalize_order_code('№ 7k4m-9p2x'), 'DB-7K4M-9P2X')
         self.assertEqual(normalize_order_code('db7k4m9p2x'), 'DB-7K4M-9P2X')
         self.assertEqual(normalize_order_code('7k4m-9p2x'), 'DB-7K4M-9P2X')
         self.assertEqual(normalize_order_code('7K4M9P2X'), 'DB-7K4M-9P2X')
         self.assertEqual(normalize_order_code('DB23-4567'), 'DB-DB23-4567')
+        self.assertEqual(normalize_order_code('DB234567'), 'DB-DB23-4567')
         self.assertEqual(normalize_order_code('DB-DB23-4567'), 'DB-DB23-4567')
         self.assertEqual(normalize_order_code('DB-0001'), 'DB-0001')
         self.assertEqual(normalize_order_code('DB-000001'), 'DB-000001')
+        self.assertEqual(normalize_order_code('DB-234567'), 'DB-234567')
+        self.assertEqual(normalize_order_code('DB-2345678'), 'DB-2345678')
+        self.assertEqual(normalize_order_code('DB-23456789'), 'DB-23456789')
         self.assertEqual(normalize_order_code('#db-0001'), 'DB-0001')
         self.assertEqual(normalize_order_code('db0001'), 'DB-0001')
         self.assertEqual(normalize_order_code('delivery'), 'DELIVERY')
@@ -220,6 +248,16 @@ class OrderModelCodeGenerationTest(TestCase):
             total_amount=Decimal('220.00'),
         )
         self.assertEqual(legacy.order_number, 'DB-0001')
+
+        whitespace_order = Order.objects.create(
+            user=self.user,
+            order_number='   ',
+            customer_name='Пробіли',
+            customer_phone='+380501234567',
+            delivery_address='Київ',
+            total_amount=Decimal('220.00'),
+        )
+        self.assertTrue(is_valid_alphanumeric_order_number(whitespace_order.order_number))
 
     def test_order_save_retries_on_code_collision_up_to_limit(self) -> None:
         existing = Order.objects.create(
@@ -476,6 +514,7 @@ class OrderLookupViewAndIdorTest(TestCase):
         )
         self.assertEqual(resp.status_code, 302)
         self.assertEqual(resp['Location'], expected_url)
+        self.assertEqual(resp['Cache-Control'], 'no-store')
         self.assertNotIn('?t=', resp['Location'])
 
         tracking_resp = anon_client.get(expected_url)
@@ -483,6 +522,108 @@ class OrderLookupViewAndIdorTest(TestCase):
         html = tracking_resp.content.decode('utf-8')
         self.assertIn('DB-7K4M-9P2X', html)
         self.assertIn('Копіювати код', html)
+
+    def test_lookup_with_query_access_token_persists_session_and_opens_tracking(
+        self,
+    ) -> None:
+        anon_client = Client()
+        resp = anon_client.get(
+            self.lookup_url,
+            {'q': '№7k4m-9p2x', 't': self.owner_order.access_token},
+        )
+        expected_url = reverse(
+            'orders:tracking',
+            kwargs={'order_number': 'DB-7K4M-9P2X'},
+        )
+        self.assertEqual(resp.status_code, 302)
+        self.assertEqual(resp['Location'], expected_url)
+        self.assertEqual(resp['Cache-Control'], 'no-store')
+        self.assertNotIn('?t=', resp['Location'])
+
+        tracking_resp = anon_client.get(expected_url)
+        self.assertEqual(tracking_resp.status_code, 200)
+        self.assertIn('DB-7K4M-9P2X', tracking_resp.content.decode('utf-8'))
+
+    def test_lookup_hides_order_history_link_for_forbidden_staff_roles(self) -> None:
+        history_url = reverse('orders:order_list')
+
+        for forbidden_user in (self.restaurant_admin, self.courier):
+            cache.clear()
+            client = Client()
+            client.force_login(forbidden_user)
+            resp = client.get(self.lookup_url)
+            self.assertEqual(resp.status_code, 200)
+            self.assertNotIn(history_url, resp.content.decode('utf-8'))
+
+        for allowed_user in (self.owner, self.superuser):
+            cache.clear()
+            client = Client()
+            client.force_login(allowed_user)
+            resp = client.get(self.lookup_url)
+            self.assertEqual(resp.status_code, 200)
+            self.assertIn(history_url, resp.content.decode('utf-8'))
+
+    def test_lookup_rejects_non_ascii_phone_digits_and_short_order_phone(self) -> None:
+        short_phone_order = Order.objects.create(
+            user=self.owner,
+            order_number='DB-6H7J-8K9M',
+            customer_name='Короткий телефон',
+            customer_phone='123',
+            delivery_address='Київ',
+            total_amount=Decimal('210.00'),
+        )
+        blank_phone_order = Order.objects.create(
+            user=self.owner,
+            order_number='DB-2C3D-4E5F',
+            customer_name='Порожній телефон',
+            customer_phone='',
+            delivery_address='Київ',
+            total_amount=Decimal('210.00'),
+        )
+
+        anon_client = Client()
+        non_ascii_resp = anon_client.get(
+            self.lookup_url,
+            {'q': self.owner_order.order_number, 'phone_last4': '٤٥٦٧'},
+        )
+        self.assertEqual(non_ascii_resp.status_code, 200)
+        self.assertEqual(non_ascii_resp.context['error_code'], 'ORDER_NOT_FOUND')
+
+        for target_order, phone_probe in (
+            (short_phone_order, '0123'),
+            (blank_phone_order, '0000'),
+        ):
+            resp = anon_client.get(
+                self.lookup_url,
+                {'q': target_order.order_number, 'phone_last4': phone_probe},
+            )
+            self.assertEqual(resp.status_code, 200)
+            self.assertEqual(resp.context['error_code'], 'ORDER_NOT_FOUND')
+
+    def test_slice1_templates_only_use_compiled_tailwind_classes(self) -> None:
+        css = (Path(settings.BASE_DIR) / 'static' / 'css' / 'tailwind.css').read_text(
+            encoding='utf-8'
+        )
+
+        def escape_tw(cls: str) -> str:
+            return ''.join(
+                f'\\{ch}' if ch in '.:/[]()!@#%' else ch for ch in cls
+            )
+
+        for rel in ('templates/orders/lookup.html', 'templates/orders/tracking.html'):
+            html = (Path(settings.BASE_DIR) / rel).read_text(encoding='utf-8')
+            stripped_html = re.sub(r'\{%.*?%\}', ' ', html)
+            classes: set[str] = set()
+            for match in re.finditer(r'class="([^"]+)"', stripped_html):
+                for tok in match.group(1).split():
+                    if '{' not in tok and '}' not in tok and '%' not in tok:
+                        classes.add(tok)
+            missing = [cls for cls in sorted(classes) if f'.{escape_tw(cls)}' not in css]
+            self.assertEqual(
+                missing,
+                [],
+                f'Uncompiled Tailwind classes in {rel}: {missing}',
+            )
 
     def test_idor_protection_returns_identical_neutral_response_without_existence_leak(
         self,
@@ -678,6 +819,7 @@ class OmnichannelOrderCodeSearchIntegrationTest(TestCase):
         for variant in (
             'DB-7K4M-9P2X',
             '#db-7k4m-9p2x',
+            '№db-7k4m-9p2x',
             'db7k4m9p2x',
             '7k4m-9p2x',
             '7k4m9p2x',
@@ -722,6 +864,7 @@ class OmnichannelOrderCodeSearchIntegrationTest(TestCase):
         for variant in (
             'DB-7K4M-9P2X',
             '#db-7k4m-9p2x',
+            '№db-7k4m-9p2x',
             'db7k4m9p2x',
             '7k4m-9p2x',
             '7k4m9p2x',
@@ -769,6 +912,7 @@ class OmnichannelOrderCodeSearchIntegrationTest(TestCase):
         for variant in (
             'DB-7K4M-9P2X',
             '#db-7k4m-9p2x',
+            '№db-7k4m-9p2x',
             'db7k4m9p2x',
             '7k4m-9p2x',
             '7k4m9p2x',

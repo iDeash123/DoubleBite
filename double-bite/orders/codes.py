@@ -12,9 +12,14 @@ MIN_ORDER_CODE_DIGITS = 2
 ALPHANUMERIC_ORDER_CODE_RE = re.compile(
     r'^DB-[2-9A-HJ-KM-NP-Z]{4}-[2-9A-HJ-KM-NP-Z]{4}\Z'
 )
-_SEPARATORS_RE = re.compile(r'[\s#\-\u2010-\u2015\u2212]+')
+_SEPARATORS_RE = re.compile(r'[\s#№\-\u2010-\u2015\u2212]+')
 _ASCII_ALNUM_BODY_RE = re.compile(r'^[A-Z0-9]{8}\Z')
-_LEGACY_DB_NUMBER_RE = re.compile(r'^DB([0-9]{1,5}|[0-9]*[01][0-9]*)\Z')
+_EXPLICIT_LEGACY_DB_RE = re.compile(
+    r'^[\s#№]*DB[\s\-\u2010-\u2015\u2212]+([0-9]+)[\s]*\Z'
+)
+_LEGACY_DB_NUMBER_RE = re.compile(
+    r'^DB([0-9]{1,5}|[0-9]{7,}|[0-9]*[01][0-9]*)\Z'
+)
 _MAX_SAMPLING_ATTEMPTS = 64
 
 
@@ -69,7 +74,15 @@ def generate_alphanumeric_order_number() -> str:
 
 
 def normalize_order_code(raw: str) -> str:
-    compact = strip_order_code_separators(raw)
+    if raw is None or isinstance(raw, bool):
+        return ''
+    text_upper = (raw if isinstance(raw, str) else str(raw)).upper()
+
+    explicit_legacy = _EXPLICIT_LEGACY_DB_RE.fullmatch(text_upper)
+    if explicit_legacy:
+        return f'{ORDER_CODE_PREFIX}-{explicit_legacy.group(1)}'
+
+    compact = strip_order_code_separators(text_upper)
     if not compact:
         return ''
 

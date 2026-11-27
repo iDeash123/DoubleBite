@@ -2064,7 +2064,7 @@ def check_order_status_for_request(
         return {'error': 'Замовлення не знайдено або доступ заборонено'}
 
     normalized_code = normalize_order_code(cleaned_id)
-    raw_stripped = cleaned_id.lstrip('#').strip()
+    raw_stripped = cleaned_id.lstrip('#№').strip()
     order = None
     if normalized_code:
         order = Order.objects.filter(order_number__iexact=normalized_code).first()

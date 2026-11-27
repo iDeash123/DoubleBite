@@ -395,9 +395,13 @@
       var code = copyBtn.getAttribute('data-copy-order-code') || '';
       if (navigator.clipboard && navigator.clipboard.writeText) {
         navigator.clipboard.writeText(code).then(function() {
+          if (copyBtn._copyResetTimer) {
+            window.clearTimeout(copyBtn._copyResetTimer);
+          }
           copyBtn.textContent = 'Скопійовано';
-          window.setTimeout(function() {
+          copyBtn._copyResetTimer = window.setTimeout(function() {
             copyBtn.textContent = 'Копіювати код';
+            copyBtn._copyResetTimer = null;
           }, 2000);
         }).catch(function() {});
       }

@@ -443,6 +443,17 @@ def _is_order_staff(user: Any) -> bool:
     )
 
 
+def _can_view_order_list(user: Any) -> bool:
+    return bool(
+        user is not None
+        and user.is_authenticated
+        and (
+            user.is_superuser
+            or getattr(user, 'role', None) == Role.CUSTOMER
+        )
+    )
+
+
 def _matches_order_phone_last4(order: Order, raw_phone_last4: str) -> bool:
     if len(raw_phone_last4) > 32:
         return False
@@ -469,7 +480,7 @@ def _find_order_by_code(
         order = qs.filter(order_number__iexact=normalized).first()
         if order is not None:
             return order
-    stripped = cleaned.lstrip('#').strip()
+    stripped = cleaned.lstrip('#№').strip()
     if stripped and stripped.upper() != normalized:
         order = qs.filter(order_number__iexact=stripped).first()
         if order is not None:
@@ -506,7 +517,9 @@ def _get_order_by_code_or_404(
 def order_lookup_view(request: HttpRequest) -> HttpResponse:
     raw_query = (request.GET.get('q') or '').strip()
     raw_phone_last4 = (request.GET.get('phone_last4') or '').strip()
-    is_staff_lookup = _is_order_staff(getattr(request, 'user', None))
+    user = getattr(request, 'user', None)
+    is_staff_lookup = _is_order_staff(user)
+    can_view_order_list = _can_view_order_list(user)
 
     client_ip = get_client_ip(request) or 'unknown'
     limited, retry_after = consume_rate_limit(
@@ -527,6 +540,7 @@ def order_lookup_view(request: HttpRequest) -> HttpResponse:
                 'error_code': 'RATE_LIMITED',
                 'error_message': '',
                 'is_staff_lookup': is_staff_lookup,
+                'can_view_order_list': can_view_order_list,
             },
         )
         response['Cache-Control'] = 'no-store'
@@ -539,10 +553,27 @@ def order_lookup_view(request: HttpRequest) -> HttpResponse:
         order = _find_order_by_code(raw_query)
         if order is not None:
             if user_can_view_order(request, order):
-                return redirect('orders:tracking', order_number=order.order_number)
+                query_token = request.GET.get('t')
+                if (
+                    query_token
+                    and getattr(order, 'access_token', None)
+                    and secrets.compare_digest(str(query_token), str(order.access_token))
+                ):
+                    _store_order_access_in_session(request, order)
+                redirect_response = redirect(
+                    'orders:tracking',
+                    order_number=order.order_number,
+                )
+                redirect_response['Cache-Control'] = 'no-store'
+                return redirect_response
             if _matches_order_phone_last4(order, raw_phone_last4):
                 _store_order_access_in_session(request, order)
-                return redirect('orders:tracking', order_number=order.order_number)
+                redirect_response = redirect(
+                    'orders:tracking',
+                    order_number=order.order_number,
+                )
+                redirect_response['Cache-Control'] = 'no-store'
+                return redirect_response
         error_code = 'ORDER_NOT_FOUND'
         error_message = _ORDER_LOOKUP_NEUTRAL_ERROR
     elif 'q' in request.GET:
@@ -558,6 +589,7 @@ def order_lookup_view(request: HttpRequest) -> HttpResponse:
             'error_code': error_code,
             'error_message': error_message,
             'is_staff_lookup': is_staff_lookup,
+            'can_view_order_list': can_view_order_list,
         },
     )
     response['Cache-Control'] = 'no-store'

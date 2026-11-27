@@ -224,7 +224,7 @@ def _apply_desk_search(qs: Any, query: str) -> Any:
     if normalized_code and normalized_code.casefold() != cleaned.casefold():
         search_q |= Q(messages__content__icontains=normalized_code)
 
-    numeric_part = cleaned.lstrip('#').strip()
+    numeric_part = cleaned.lstrip('#№').strip()
     if numeric_part.isascii() and numeric_part.isdigit():
         ticket_id = int(numeric_part)
         if 1 <= ticket_id <= _INT32_MAX:

@@ -434,7 +434,8 @@ class Order(models.Model):
                 schedule_on_commit(send_order_status_update_email, locked_order)
 
     def save(self, *args: Any, **kwargs: Any) -> None:
-        if self._state.adding and not self.order_number:
+        if self._state.adding and not (self.order_number or '').strip():
+            self.order_number = ''
             for attempt in range(MAX_ORDER_NUMBER_GENERATION_ATTEMPTS):
                 candidate = generate_alphanumeric_order_number()
                 if Order.objects.filter(order_number=candidate).exists():
