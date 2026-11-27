@@ -4,8 +4,9 @@ from datetime import datetime
 from typing import Any
 
 from django.db.models import Count, F, Max, OuterRef, Q, Subquery, Value
-from django.db.models.functions import Coalesce, Concat
+from django.db.models.functions import Coalesce, Concat, Replace
 from django.utils import timezone
+from orders.codes import normalize_order_code, strip_order_code_separators
 from orders.models import Cart, Order
 from orders.services import CartService, CartSummary
 
@@ -173,16 +174,35 @@ def _apply_desk_search(qs: Any, query: str) -> Any:
         )
     )
 
+    normalized_code = normalize_order_code(cleaned)
+    compact_code = strip_order_code_separators(cleaned)
+    order_code_q = Q(order_number__icontains=cleaned)
+    if normalized_code and normalized_code.casefold() != cleaned.casefold():
+        order_code_q |= Q(order_number__icontains=normalized_code)
+    if compact_code:
+        order_code_q |= Q(_compact_order_number__icontains=compact_code)
+
+    annotated_orders = Order.objects.annotate(
+        _compact_order_number=Replace('order_number', Value('-'), Value(''))
+    )
+    order_details_q = (
+        order_code_q
+        | Q(customer_phone__icontains=cleaned)
+        | Q(customer_name__icontains=cleaned)
+        | Q(customer_email__icontains=cleaned)
+    )
+
+    matching_order_ids = annotated_orders.filter(order_code_q).values('pk')
     matching_guest_orders = (
-        Order.objects.filter(user__isnull=True)
+        annotated_orders.filter(user__isnull=True)
         .exclude(guest_token='')
-        .filter(
-            Q(order_number__icontains=cleaned)
-            | Q(customer_phone__icontains=cleaned)
-            | Q(customer_name__icontains=cleaned)
-            | Q(customer_email__icontains=cleaned)
-        )
+        .filter(order_details_q)
         .values('guest_token')
+    )
+    matching_user_orders = (
+        annotated_orders.filter(user__isnull=False)
+        .filter(order_details_q)
+        .values('user_id')
     )
 
     search_q = (
@@ -196,13 +216,13 @@ def _apply_desk_search(qs: Any, query: str) -> Any:
         | Q(escalation_reason__icontains=cleaned)
         | Q(tickets__customer_phone__icontains=cleaned)
         | Q(tickets__details__icontains=cleaned)
-        | Q(tickets__order__order_number__icontains=cleaned)
-        | Q(user__orders__order_number__icontains=cleaned)
-        | Q(user__orders__customer_phone__icontains=cleaned)
-        | Q(user__orders__customer_name__icontains=cleaned)
-        | Q(user__orders__customer_email__icontains=cleaned)
+        | Q(tickets__order_id__in=matching_order_ids)
+        | Q(created_orders__id__in=matching_order_ids)
+        | Q(user_id__in=matching_user_orders)
         | Q(messages__content__icontains=cleaned)
     )
+    if normalized_code and normalized_code.casefold() != cleaned.casefold():
+        search_q |= Q(messages__content__icontains=normalized_code)
 
     numeric_part = cleaned.lstrip('#').strip()
     if numeric_part.isascii() and numeric_part.isdigit():

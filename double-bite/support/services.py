@@ -17,8 +17,12 @@ from config.transactions import schedule_on_commit
 from config.validators import extract_phone_digits
 from django.conf import settings
 from django.db import IntegrityError, transaction
+from django.db.models import Value
+from django.db.models.functions import Replace
 from django.http import HttpRequest
+from django.urls import reverse
 from django.utils import timezone
+from orders.codes import normalize_order_code, strip_order_code_separators
 from orders.middleware import get_guest_token, get_pre_login_guest_token
 from orders.models import Order
 
@@ -2056,18 +2060,34 @@ def check_order_status_for_request(
         return {'error': 'Замовлення не знайдено або доступ заборонено'}
 
     cleaned_id = str(order_id).strip()
-    if not cleaned_id:
+    if not cleaned_id or len(cleaned_id) > 64:
         return {'error': 'Замовлення не знайдено або доступ заборонено'}
 
-    normalized = cleaned_id.lstrip('#').strip()
+    normalized_code = normalize_order_code(cleaned_id)
+    raw_stripped = cleaned_id.lstrip('#').strip()
     order = None
-    if normalized:
-        order = Order.objects.filter(order_number__iexact=normalized).first()
-    if order is None and cleaned_id != normalized:
+    if normalized_code:
+        order = Order.objects.filter(order_number__iexact=normalized_code).first()
+    if order is None and raw_stripped and raw_stripped.upper() != normalized_code:
+        order = Order.objects.filter(order_number__iexact=raw_stripped).first()
+    if order is None and cleaned_id != raw_stripped:
         order = Order.objects.filter(order_number__iexact=cleaned_id).first()
 
-    if order is None and normalized.isascii() and normalized.isdigit():
-        pk_val = int(normalized)
+    if order is None:
+        compact_code = strip_order_code_separators(cleaned_id)
+        if compact_code:
+            order = (
+                Order.objects.annotate(
+                    _compact_order_number=Replace(
+                        'order_number', Value('-'), Value('')
+                    )
+                )
+                .filter(_compact_order_number__iexact=compact_code)
+                .first()
+            )
+
+    if order is None and raw_stripped.isascii() and raw_stripped.isdigit():
+        pk_val = int(raw_stripped)
         if 1 <= pk_val <= _INT32_MAX:
             order = Order.objects.filter(pk=pk_val).first()
 
@@ -2089,6 +2109,10 @@ def check_order_status_for_request(
         'customer_name': order.customer_name,
         'total_amount': float(order.total_amount),
         'payment_status': order.get_payment_status_display(),
+        'tracking_url': reverse(
+            'orders:tracking',
+            kwargs={'order_number': order.order_number},
+        ),
         'created_at': order.created_at.strftime('%d.%m.%Y %H:%M'),
         'items': items_summary,
     }
