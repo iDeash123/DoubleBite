@@ -1,3 +1,5 @@
+import logging
+
 from config.transactions import schedule_on_commit
 from django.contrib import admin
 from django.db import transaction
@@ -5,6 +7,7 @@ from django.urls import reverse
 from django.utils import timezone
 from django.utils.html import format_html
 
+from support.cache import invalidate_static_ai_prefix
 from support.models import (
     ChatMessage,
     ChatSession,
@@ -15,6 +18,34 @@ from support.models import (
 )
 from support.realtime import publish_desk_event, publish_session_event
 from support.services import _sqlite_support_guard
+from support.vector_search import (
+    build_faq_embedding_text,
+    get_embedding,
+    get_embeddings_batch,
+)
+
+logger = logging.getLogger('support')
+
+_FAQ_EMBEDDING_SOURCE_FIELDS = frozenset({'question', 'answer', 'category'})
+_FAQ_ACTION_BATCH_SIZE = 32
+
+
+def refresh_faq_embedding(faq_id: int) -> bool:
+    faq = FAQKnowledge.objects.filter(pk=faq_id).first()
+    if faq is None:
+        return False
+    text = build_faq_embedding_text(faq)
+    if not text:
+        return False
+    vec = get_embedding(text)
+    if vec is None:
+        logger.warning(
+            'Skipping embedding refresh for FAQ %s: embedding unavailable.',
+            faq_id,
+        )
+        return False
+    FAQKnowledge.objects.filter(pk=faq_id).update(embedding=vec)
+    return True
 
 
 class ChatMessageInline(admin.TabularInline):
@@ -198,6 +229,80 @@ class SupportTicketAdmin(admin.ModelAdmin):
 
 @admin.register(FAQKnowledge)
 class FAQKnowledgeAdmin(admin.ModelAdmin):
-    list_display = ('id', 'question', 'category', 'is_active', 'updated_at')
+    list_display = ('id', 'question', 'category', 'is_active', 'has_embedding', 'updated_at')
     list_filter = ('is_active', 'category')
     search_fields = ('question', 'answer', 'category')
+    exclude = ('embedding',)
+    actions = ('rebuild_embeddings_action',)
+
+    @admin.display(boolean=True, description='Ембедінг')
+    def has_embedding(self, obj: FAQKnowledge) -> bool:
+        return obj.embedding is not None
+
+    def save_model(self, request, obj, form, change):
+        if not change:
+            should_refresh = True
+        else:
+            changed_data = getattr(form, 'changed_data', None)
+            should_refresh = (
+                changed_data is None
+                or bool(_FAQ_EMBEDDING_SOURCE_FIELDS.intersection(changed_data))
+            )
+        super().save_model(request, obj, form, change)
+        if should_refresh and obj.pk:
+            schedule_on_commit(refresh_faq_embedding, obj.pk)
+
+    @admin.action(description='Перебудувати векторні ембедінги обраних записів FAQ')
+    def rebuild_embeddings_action(self, request, queryset):
+        faqs = list(queryset.order_by('id'))
+        if not faqs:
+            return
+
+        updated_count = 0
+        failed_count = 0
+        for start in range(0, len(faqs), _FAQ_ACTION_BATCH_SIZE):
+            batch = faqs[start : start + _FAQ_ACTION_BATCH_SIZE]
+            valid_faqs: list[FAQKnowledge] = []
+            texts: list[str] = []
+            for faq in batch:
+                text = build_faq_embedding_text(faq)
+                if not text:
+                    failed_count += 1
+                    continue
+                valid_faqs.append(faq)
+                texts.append(text)
+
+            if not texts:
+                continue
+
+            vectors = get_embeddings_batch(texts)
+            to_update: list[FAQKnowledge] = []
+            for idx, faq in enumerate(valid_faqs):
+                vec = vectors[idx] if idx < len(vectors) else None
+                if vec is None:
+                    failed_count += 1
+                    continue
+                faq.embedding = vec
+                to_update.append(faq)
+
+            if to_update:
+                FAQKnowledge.objects.bulk_update(
+                    to_update, ['embedding'], batch_size=_FAQ_ACTION_BATCH_SIZE
+                )
+                updated_count += len(to_update)
+
+        if updated_count:
+            schedule_on_commit(invalidate_static_ai_prefix)
+
+        if request is not None:
+            if updated_count:
+                self.message_user(
+                    request,
+                    f'Оновлено векторні ембедінги для {updated_count} записів FAQ.',
+                )
+            if failed_count:
+                self.message_user(
+                    request,
+                    f'Не вдалося оновити ембедінги для {failed_count} записів FAQ.',
+                    level='warning',
+                )

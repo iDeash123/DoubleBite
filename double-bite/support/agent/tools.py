@@ -6,7 +6,7 @@ from config.constants import DEFAULT_RESTAURANT_HOTLINE
 from django.conf import settings
 from django.http import Http404, HttpRequest
 from menu.models import Dish
-from menu.selectors import search_dishes_for_agent
+from menu.selectors import get_active_promotions_for_agent, search_dishes_for_agent
 from orders.exceptions import (
     CartEmptyError,
     CartForbiddenError,
@@ -289,11 +289,12 @@ SUPPORT_AGENT_TOOLS: list[dict[str, Any]] = [
         'function': {
             'name': 'search_dishes',
             'description': (
-                'Пошук та перегляд страв і напоїв у меню за назвою, категорією '
-                "(наприклад 'drinks' для напоїв, 'pizza', 'sushi', 'burgers', "
-                "'desserts', 'bowls-salads', 'sets'), максимальною ціною або "
-                'дієтичними параметрами. Обов’язково викликай цей інструмент, '
-                'коли клієнт просить порадити або порекомендувати страви чи напої!'
+                'Гібридний пошук і підбір доступних страв та напоїв у меню з '
+                'точним складом, КБЖУ, алергенами та обмеженнями '
+                "(категорії: 'drinks', 'pizza', 'sushi', 'burgers', 'desserts', "
+                "'bowls-salads', 'sets'). Фільтри алергенів, вагітності, "
+                'веганства, ціни та калорійності виконуються строго в SQL. '
+                'Обов’язково викликай цей інструмент при підборі страв!'
             ),
             'parameters': {
                 'type': 'object',
@@ -301,8 +302,8 @@ SUPPORT_AGENT_TOOLS: list[dict[str, Any]] = [
                     'query': {
                         'type': 'string',
                         'description': (
-                            "Ключове слово для пошуку (наприклад: 'піца', "
-                            "'суші', 'бургер', 'салат', 'лимонад')"
+                            "Ключове слово або опис пошуку (наприклад: 'піца', "
+                            "'рол', 'бургер', 'салат', 'лимонад')"
                         ),
                     },
                     'category_slug': {
@@ -321,9 +322,64 @@ SUPPORT_AGENT_TOOLS: list[dict[str, Any]] = [
                         'type': 'boolean',
                         'description': 'Фільтр лише вегетаріанських страв',
                     },
+                    'is_vegan': {
+                        'type': 'boolean',
+                        'description': 'Фільтр лише веганських страв',
+                    },
+                    'is_spicy': {
+                        'type': 'boolean',
+                        'description': 'Фільтр гострих або негострих страв',
+                    },
                     'max_calories': {
                         'type': 'integer',
-                        'description': 'Максимальна калорійність',
+                        'description': 'Максимальна калорійність (ккал)',
+                    },
+                    'exclude_allergens': {
+                        'type': 'array',
+                        'items': {'type': 'string'},
+                        'description': (
+                            'Список кодів або назв алергенів для виключення '
+                            "(наприклад: ['sesame', 'nuts', 'lactose', 'gluten', "
+                            "'peanuts', 'fish', 'crustaceans', 'soy', 'eggs', "
+                            "'mustard', 'celery'])"
+                        ),
+                    },
+                    'safe_for_pregnancy': {
+                        'type': 'boolean',
+                        'description': (
+                            'Якщо true — повертає лише страви, безпечні для '
+                            'вагітних та без сирої риби'
+                        ),
+                    },
+                    'limit': {
+                        'type': 'integer',
+                        'minimum': 1,
+                        'maximum': 20,
+                        'description': 'Максимальна кількість результатів (1–20, за замовчуванням 10)',
+                    },
+                },
+            },
+        },
+    },
+    {
+        'type': 'function',
+        'function': {
+            'name': 'get_active_promotions',
+            'description': (
+                'Отримати актуальні активні акції та знижки Double Bite з бази '
+                'даних із перевіркою доступності (eligible_now) відносно '
+                'поточної суми кошика клієнта.'
+            ),
+            'parameters': {
+                'type': 'object',
+                'properties': {
+                    'cart_total': {
+                        'type': 'number',
+                        'description': (
+                            'Поточна сума кошика у гривнях '
+                            "(необов'язково: якщо не передано, береться з "
+                            'поточного кошика клієнта)'
+                        ),
                     },
                 },
             },
@@ -334,8 +390,9 @@ SUPPORT_AGENT_TOOLS: list[dict[str, Any]] = [
         'function': {
             'name': 'get_faq_answer',
             'description': (
-                'Пошук у базі знань Double Bite: умови доставки, мінімальна сума '
-                'замовлення, години роботи, способи оплати, повернення.'
+                'Гібридний пошук у базі знань Double Bite: умови доставки, '
+                'мінімальна сума замовлення, години роботи, способи оплати, '
+                'повернення.'
             ),
             'parameters': {
                 'type': 'object',
@@ -571,6 +628,38 @@ def _handle_check_order_status(
     return check_order_status_for_request(request, order_id)
 
 
+def _parse_optional_bool(raw: Any, field_name: str) -> tuple[bool | None, str | None]:
+    if raw is None or raw == '':
+        return None, None
+    if isinstance(raw, bool):
+        return raw, None
+    if isinstance(raw, str):
+        cleaned = raw.strip().lower()
+        if cleaned in ('true', '1'):
+            return True, None
+        if cleaned in ('false', '0'):
+            return False, None
+    return None, f'Некоректне значення {field_name}.'
+
+
+def _parse_exclude_allergens(raw: Any) -> tuple[list[str] | None, str | None]:
+    if raw is None or raw == '':
+        return None, None
+    if isinstance(raw, str):
+        parts = [part.strip() for part in re.split(r'[,;]', raw) if part.strip()]
+        return parts or None, None
+    if isinstance(raw, (list, tuple, set)):
+        items: list[str] = []
+        for entry in raw:
+            if not isinstance(entry, str):
+                return None, 'Некоректне значення exclude_allergens.'
+            cleaned = entry.strip()
+            if cleaned:
+                items.append(cleaned)
+        return items or None, None
+    return None, 'Некоректне значення exclude_allergens.'
+
+
 def _handle_search_dishes(arguments: dict[str, Any]) -> dict[str, Any]:
     query = str(arguments.get('query') or '')
     category_slug = arguments.get('category_slug')
@@ -594,8 +683,28 @@ def _handle_search_dishes(arguments: dict[str, Any]) -> dict[str, Any]:
         except (InvalidOperation, ValueError, TypeError):
             return {'error': 'Некоректне значення max_price.'}
 
-    raw_is_veg = arguments.get('is_vegetarian')
-    is_vegetarian: bool | None = raw_is_veg if isinstance(raw_is_veg, bool) else None
+    is_vegetarian, err = _parse_optional_bool(arguments.get('is_vegetarian'), 'is_vegetarian')
+    if err:
+        return {'error': err}
+
+    is_vegan, err = _parse_optional_bool(arguments.get('is_vegan'), 'is_vegan')
+    if err:
+        return {'error': err}
+
+    is_spicy, err = _parse_optional_bool(arguments.get('is_spicy'), 'is_spicy')
+    if err:
+        return {'error': err}
+
+    safe_for_pregnancy, err = _parse_optional_bool(
+        arguments.get('safe_for_pregnancy'),
+        'safe_for_pregnancy',
+    )
+    if err:
+        return {'error': err}
+
+    exclude_allergens, err = _parse_exclude_allergens(arguments.get('exclude_allergens'))
+    if err:
+        return {'error': err}
 
     raw_max_cal = arguments.get('max_calories')
     max_calories: int | None = None
@@ -604,12 +713,25 @@ def _handle_search_dishes(arguments: dict[str, Any]) -> dict[str, Any]:
         if max_calories is None:
             return {'error': 'Некоректне значення max_calories.'}
 
+    raw_limit = arguments.get('limit')
+    limit = 10
+    if raw_limit not in (None, ''):
+        parsed_limit = _parse_strict_int(raw_limit, min_value=1, max_value=_INT32_MAX)
+        if parsed_limit is None:
+            return {'error': 'Некоректне значення limit.'}
+        limit = min(parsed_limit, 20)
+
     dishes = search_dishes_for_agent(
         query=query,
         category_slug=category_slug,
         max_price=max_price,
         is_vegetarian=is_vegetarian,
+        is_vegan=is_vegan,
+        is_spicy=is_spicy,
+        safe_for_pregnancy=safe_for_pregnancy,
         max_calories=max_calories,
+        exclude_allergens=exclude_allergens,
+        limit=limit,
     )
     return {
         'count': len(dishes),
@@ -617,17 +739,51 @@ def _handle_search_dishes(arguments: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _handle_get_active_promotions(
+    arguments: dict[str, Any],
+    request: HttpRequest | None,
+) -> dict[str, Any]:
+    raw_cart_total = arguments.get('cart_total')
+    cart_total: Decimal | None = None
+    if raw_cart_total not in (None, ''):
+        if isinstance(raw_cart_total, bool):
+            return {'error': 'Некоректне значення cart_total.'}
+        try:
+            dec = (
+                raw_cart_total
+                if isinstance(raw_cart_total, Decimal)
+                else Decimal(str(raw_cart_total))
+            )
+            if not dec.is_finite() or dec < Decimal('0.00'):
+                return {'error': 'Некоректне значення cart_total.'}
+            cart_total = dec
+        except (InvalidOperation, ValueError, TypeError):
+            return {'error': 'Некоректне значення cart_total.'}
+    elif request is not None:
+        cart = CartService.get_cart(request)
+        cart_total = cart.total_amount if cart is not None else Decimal('0.00')
+    else:
+        cart_total = Decimal('0.00')
+
+    promotions = get_active_promotions_for_agent(cart_total=cart_total)
+    return {
+        'count': len(promotions),
+        'promotions': promotions,
+    }
+
+
 def _handle_get_faq_answer(arguments: dict[str, Any]) -> dict[str, Any]:
     query = str(arguments.get('query') or '')
-    answers = get_faq_answers(query)
+    answers = get_faq_answers(query, limit=5)
     if not answers:
         return {
+            'count': 0,
             'faqs': [],
             'message': 'За вашим запитом інформації в базі знань не знайдено.',
         }
     return {
-        'faqs': answers,
         'count': len(answers),
+        'faqs': answers,
     }
 
 
@@ -945,6 +1101,8 @@ def execute_agent_tool(
         return _handle_check_order_status(arguments, request)
     if tool_name == 'search_dishes':
         return _handle_search_dishes(arguments)
+    if tool_name == 'get_active_promotions':
+        return _handle_get_active_promotions(arguments, request)
     if tool_name == 'get_faq_answer':
         return _handle_get_faq_answer(arguments)
     if tool_name == 'escalate_to_operator':

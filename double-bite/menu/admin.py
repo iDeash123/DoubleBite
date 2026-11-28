@@ -2,6 +2,7 @@ import logging
 
 from config.transactions import schedule_on_commit
 from django.contrib import admin
+from django.utils import timezone
 from support.cache import invalidate_static_ai_prefix
 from support.vector_search import (
     build_dish_embedding_text,
@@ -67,6 +68,7 @@ class DishAdmin(admin.ModelAdmin):
         'is_vegetarian',
         'is_vegan',
         'is_spicy',
+        'contains_raw_fish',
         'safe_for_pregnancy',
         'is_available',
     )
@@ -84,7 +86,48 @@ class DishAdmin(admin.ModelAdmin):
     list_select_related = ('category',)
     prepopulated_fields = {'slug': ('title',)}
     exclude = ('embedding',)
-    actions = ('rebuild_embeddings_action',)
+    fieldsets = (
+        (
+            'Основна інформація',
+            {'fields': ('category', 'title', 'slug', 'description', 'price', 'image')},
+        ),
+        (
+            'Склад та КБЖУ',
+            {
+                'fields': (
+                    'ingredients',
+                    'weight_grams',
+                    'calories',
+                    'proteins_grams',
+                    'fats_grams',
+                    'carbs_grams',
+                )
+            },
+        ),
+        (
+            'Алергени та дієтичні обмеження',
+            {
+                'fields': (
+                    'allergens',
+                    'allergen_codes',
+                    'is_vegetarian',
+                    'is_vegan',
+                    'is_spicy',
+                    'contains_raw_fish',
+                    'safe_for_pregnancy',
+                )
+            },
+        ),
+        (
+            'Наявність та допродаж',
+            {'fields': ('upsell_group', 'is_available')},
+        ),
+    )
+    actions = (
+        'rebuild_embeddings_action',
+        'mark_available_action',
+        'mark_unavailable_action',
+    )
     inlines = [DishOptionInline]
 
     def save_model(self, request, obj, form, change):
@@ -155,6 +198,22 @@ class DishAdmin(admin.ModelAdmin):
                     level='warning',
                 )
 
+    @admin.action(description='Повернути обрані страви в наявність')
+    def mark_available_action(self, request, queryset):
+        updated = queryset.update(is_available=True)
+        if updated:
+            schedule_on_commit(invalidate_static_ai_prefix)
+        if request is not None:
+            self.message_user(request, f'Повернуто в наявність {updated} страв.')
+
+    @admin.action(description='Додати обрані страви до стоп-листа')
+    def mark_unavailable_action(self, request, queryset):
+        updated = queryset.update(is_available=False)
+        if updated:
+            schedule_on_commit(invalidate_static_ai_prefix)
+        if request is not None:
+            self.message_user(request, f'Переведено в стоп-лист {updated} страв.')
+
 
 @admin.register(DishOption)
 class DishOptionAdmin(admin.ModelAdmin):
@@ -172,6 +231,7 @@ class PromotionAdmin(admin.ModelAdmin):
         'discount_value',
         'min_order_amount',
         'is_active',
+        'is_currently_active',
         'starts_at',
         'ends_at',
     )
@@ -179,3 +239,31 @@ class PromotionAdmin(admin.ModelAdmin):
     search_fields = ('title', 'slug', 'description')
     prepopulated_fields = {'slug': ('title',)}
     filter_horizontal = ('applicable_categories', 'applicable_dishes')
+    actions = ('activate_promotions_action', 'deactivate_promotions_action')
+
+    @admin.display(boolean=True, description='Активна зараз (UTC)')
+    def is_currently_active(self, obj: Promotion) -> bool:
+        if not obj.is_active:
+            return False
+        now = timezone.now()
+        if obj.starts_at is not None and obj.starts_at > now:
+            return False
+        if obj.ends_at is not None and obj.ends_at <= now:
+            return False
+        return True
+
+    @admin.action(description='Активувати обрані акції')
+    def activate_promotions_action(self, request, queryset):
+        updated = queryset.update(is_active=True)
+        if updated:
+            schedule_on_commit(invalidate_static_ai_prefix)
+        if request is not None:
+            self.message_user(request, f'Активовано {updated} акцій.')
+
+    @admin.action(description='Деактивувати обрані акції')
+    def deactivate_promotions_action(self, request, queryset):
+        updated = queryset.update(is_active=False)
+        if updated:
+            schedule_on_commit(invalidate_static_ai_prefix)
+        if request is not None:
+            self.message_user(request, f'Деактивовано {updated} акцій.')

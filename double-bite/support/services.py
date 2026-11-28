@@ -16,7 +16,8 @@ from config.constants import (
 from config.transactions import schedule_on_commit
 from config.validators import extract_phone_digits
 from django.conf import settings
-from django.db import IntegrityError, transaction
+from django.core.exceptions import SynchronousOnlyOperation
+from django.db import DatabaseError, IntegrityError, transaction
 from django.db.models import Value
 from django.db.models.functions import Replace
 from django.http import HttpRequest
@@ -2118,9 +2119,9 @@ def check_order_status_for_request(
     }
 
 
-def get_faq_answers(query: str) -> list[dict[str, Any]]:
+def get_faq_answers(query: str, *, limit: int = 5) -> list[dict[str, Any]]:
     cleaned_query = str(query or '').strip()
-    if not cleaned_query:
+    if not cleaned_query or limit <= 0:
         return []
 
     query_cf = _normalize_text(cleaned_query)
@@ -2133,6 +2134,27 @@ def get_faq_answers(query: str) -> list[dict[str, Any]]:
             scored.append((score, faq))
 
     scored.sort(key=lambda item: (-item[0], item[1].id))
+    lexical_faqs = [faq for _, faq in scored]
+
+    try:
+        from support.vector_search import search_faq_hybrid
+
+        ranked_faqs = search_faq_hybrid(
+            cleaned_query,
+            lexical_ranked=lexical_faqs,
+            limit=limit,
+        )
+    except (
+        ImportError,
+        DatabaseError,
+        SynchronousOnlyOperation,
+        ValueError,
+        TypeError,
+        RuntimeError,
+        OSError,
+    ) as exc:
+        logger.warning('Hybrid FAQ search failed for query %r: %s', cleaned_query, exc)
+        ranked_faqs = lexical_faqs[:limit]
 
     return [
         {
@@ -2141,5 +2163,5 @@ def get_faq_answers(query: str) -> list[dict[str, Any]]:
             'answer': faq.answer,
             'category': faq.category,
         }
-        for _, faq in scored[:5]
+        for faq in ranked_faqs[:limit]
     ]

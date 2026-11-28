@@ -1,6 +1,10 @@
 import json
 import logging
-from decimal import Decimal
+import re
+from collections.abc import Sequence
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -8,13 +12,251 @@ from config.constants import DEFAULT_FREE_DELIVERY_THRESHOLD
 from django.conf import settings
 from django.core.exceptions import SynchronousOnlyOperation
 from django.db import DatabaseError, connection
-from django.db.models import Q, QuerySet
+from django.db.models import Prefetch, Q, QuerySet, TextField
+from django.db.models.functions import Cast
 from django.templatetags.static import static
 from django.utils import timezone
 
-from .models import Category, Dish
+from .models import (
+    VALID_ALLERGEN_CODES,
+    AllergenCode,
+    Category,
+    Dish,
+    Promotion,
+    PromoType,
+)
 
 logger = logging.getLogger('menu')
+
+_CENT = Decimal('0.01')
+
+_ALLERGEN_EXACT_EN_ALIASES: dict[str, str] = {
+    'sesame': AllergenCode.SESAME,
+    'tahini': AllergenCode.SESAME,
+    'gluten': AllergenCode.GLUTEN,
+    'wheat': AllergenCode.GLUTEN,
+    'lactose': AllergenCode.LACTOSE,
+    'milk': AllergenCode.LACTOSE,
+    'dairy': AllergenCode.LACTOSE,
+    'nuts': AllergenCode.NUTS,
+    'nut': AllergenCode.NUTS,
+    'almond': AllergenCode.NUTS,
+    'almonds': AllergenCode.NUTS,
+    'pistachio': AllergenCode.NUTS,
+    'hazelnut': AllergenCode.NUTS,
+    'walnut': AllergenCode.NUTS,
+    'peanuts': AllergenCode.PEANUTS,
+    'peanut': AllergenCode.PEANUTS,
+    'fish': AllergenCode.FISH,
+    'crustaceans': AllergenCode.CRUSTACEANS,
+    'crustacean': AllergenCode.CRUSTACEANS,
+    'shrimp': AllergenCode.CRUSTACEANS,
+    'shrimps': AllergenCode.CRUSTACEANS,
+    'prawn': AllergenCode.CRUSTACEANS,
+    'prawns': AllergenCode.CRUSTACEANS,
+    'crab': AllergenCode.CRUSTACEANS,
+    'soy': AllergenCode.SOY,
+    'soya': AllergenCode.SOY,
+    'eggs': AllergenCode.EGGS,
+    'egg': AllergenCode.EGGS,
+    'mustard': AllergenCode.MUSTARD,
+    'celery': AllergenCode.CELERY,
+}
+
+_ALLERGEN_PREFIX_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    (AllergenCode.PEANUTS, ('арахіс', 'арахис', 'peanut')),
+    (AllergenCode.SESAME, ('кунжут', 'сезам', 'тахіні', 'тахини', 'sesame')),
+    (AllergenCode.GLUTEN, ('глютен', 'пшениц', 'gluten')),
+    (AllergenCode.LACTOSE, ('лактоз', 'молок', 'молочн', 'lactose')),
+    (
+        AllergenCode.NUTS,
+        ('горіх', 'орех', 'фісташ', 'фисташ', 'мигдал', 'миндал', 'пекан', 'кеш', 'фундук', 'волоськ', 'грецк'),
+    ),
+    (AllergenCode.FISH, ('риб', 'рыб')),
+    (AllergenCode.CRUSTACEANS, ('ракоподібн', 'ракообразн', 'креветк', 'краб', 'crustacean')),
+    (AllergenCode.SOY, ('соєв', 'соев', 'соя', 'сої', 'сои', 'тофу', 'едамаме')),
+    (AllergenCode.EGGS, ('яйц', 'яєч', 'яєц', 'яиц', 'яич')),
+    (AllergenCode.MUSTARD, ('гірчиц', 'горчиц', 'mustard')),
+    (AllergenCode.CELERY, ('селер', 'сельдере', 'celery')),
+)
+
+_ALLERGEN_SQL_TEXT_TERMS: dict[str, tuple[str, ...]] = {
+    AllergenCode.SESAME: ('кунжут', 'сезам', 'тахіні', 'sesame'),
+    AllergenCode.GLUTEN: ('глютен', 'gluten'),
+    AllergenCode.LACTOSE: ('лактоз', 'молок', 'lactose'),
+    AllergenCode.NUTS: ('горіх', 'орех', 'фісташ', 'мигдал', 'фундук'),
+    AllergenCode.PEANUTS: ('арахіс', 'арахис', 'peanuts'),
+    AllergenCode.FISH: ('риб', 'рыб', 'fish'),
+    AllergenCode.CRUSTACEANS: ('ракоподібн', 'креветк', 'краб', 'crustaceans'),
+    AllergenCode.SOY: ('соя', 'соєв'),
+    AllergenCode.EGGS: ('яйц', 'яєч', 'яиц', 'eggs'),
+    AllergenCode.MUSTARD: ('гірчиц', 'горчиц', 'mustard'),
+    AllergenCode.CELERY: ('селер', 'сельдере', 'celery'),
+}
+
+_LEADING_NEGATION_RE = re.compile(r'^(?:без|without|no)\s+', re.IGNORECASE)
+_PREGNANCY_PHRASE_RE = re.compile(
+    r'(?:(?:^|[\s,;(/])(?:для|for)\s+)?(?:вагітн[а-яіїєґ]*|беремен[а-яё]*|pregnan[a-z]*(?:\s+(?:women|woman|safe))?)',
+    re.IGNORECASE,
+)
+_RAW_FISH_EXCLUSION_RE = re.compile(
+    r'(?:^|[\s,;(/])(?:без\s+(?:сирої|сырой)\s+(?:риби|рыбы)|without\s+raw\s+fish|no\s+raw\s+fish)',
+    re.IGNORECASE,
+)
+_COMPOUND_ALLERGEN_FREE_RE = re.compile(
+    r'\b(?P<word>безглютен[а-яіїєґё]*|безлактоз[а-яіїєґё]*|gluten[\s-]free|lactose[\s-]free|dairy[\s-]free|sesame[\s-]free|nut[\s-]free|peanut[\s-]free|egg[\s-]free|soy[\s-]free)\b',
+    re.IGNORECASE,
+)
+_NEGATED_ALLERGEN_CLAUSE_RE = re.compile(
+    r'(?:^|[\s,;(/])(?:без|without|no)\s+'
+    r'(?P<items>(?:(?:без|without|no)\s+)?[a-zа-яіїєґёъыэʼ\'`-]+'
+    r'(?:\s*(?:,|та|і|и|and)\s*(?:(?:без|without|no)\s+)?[a-zа-яіїєґёъыэʼ\'`-]+)*)',
+    re.IGNORECASE,
+)
+_CLAUSE_ITEM_SPLIT_RE = re.compile(r'\s*(?:,|\b(?:та|і|и|and)\b)\s*', re.IGNORECASE)
+
+
+@dataclass(frozen=True)
+class ParsedDishQueryConstraints:
+    cleaned_query: str
+    safe_for_pregnancy: bool | None
+    exclude_raw_fish: bool
+    exclude_allergens: tuple[str, ...]
+
+
+def resolve_allergen_code(raw: str) -> str | None:
+    cleaned = _LEADING_NEGATION_RE.sub('', str(raw or '').strip().casefold()).strip()
+    if not cleaned:
+        return None
+    if cleaned in VALID_ALLERGEN_CODES:
+        return cleaned
+    if cleaned in _ALLERGEN_EXACT_EN_ALIASES:
+        return _ALLERGEN_EXACT_EN_ALIASES[cleaned]
+    for code, prefixes in _ALLERGEN_PREFIX_RULES:
+        for prefix in prefixes:
+            if cleaned == prefix or cleaned.startswith(prefix):
+                return code
+    return None
+
+
+def resolve_allergen_exclusion_filters(
+    exclude_allergens: Sequence[str] | None,
+) -> tuple[set[str], set[str]]:
+    codes: set[str] = set()
+    text_terms: set[str] = set()
+    if not exclude_allergens:
+        return codes, text_terms
+    for raw in exclude_allergens:
+        cleaned = _LEADING_NEGATION_RE.sub('', str(raw or '').strip()).strip()
+        if not cleaned:
+            continue
+        code = resolve_allergen_code(cleaned)
+        if code is not None:
+            codes.add(code)
+            text_terms.update(_ALLERGEN_SQL_TEXT_TERMS.get(code, ()))
+        else:
+            text_terms.add(cleaned)
+    return codes, text_terms
+
+
+def _resolve_compound_free_allergen(word: str) -> str | None:
+    lowered = word.casefold()
+    if lowered.startswith('безглютен') or lowered.startswith('gluten'):
+        return AllergenCode.GLUTEN
+    if lowered.startswith('безлактоз') or lowered.startswith('lactose') or lowered.startswith('dairy'):
+        return AllergenCode.LACTOSE
+    if lowered.startswith('sesame'):
+        return AllergenCode.SESAME
+    if lowered.startswith('peanut'):
+        return AllergenCode.PEANUTS
+    if lowered.startswith('nut'):
+        return AllergenCode.NUTS
+    if lowered.startswith('egg'):
+        return AllergenCode.EGGS
+    if lowered.startswith('soy'):
+        return AllergenCode.SOY
+    return None
+
+
+def extract_query_safety_constraints(query: str) -> ParsedDishQueryConstraints:
+    text = str(query or '').strip()
+    if not text:
+        return ParsedDishQueryConstraints(
+            cleaned_query='',
+            safe_for_pregnancy=None,
+            exclude_raw_fish=False,
+            exclude_allergens=(),
+        )
+
+    safe_for_pregnancy: bool | None = None
+    exclude_raw_fish = False
+    excluded_codes: set[str] = set()
+    working = text
+
+    if _PREGNANCY_PHRASE_RE.search(working):
+        safe_for_pregnancy = True
+        working = _PREGNANCY_PHRASE_RE.sub(' ', working)
+
+    if _RAW_FISH_EXCLUSION_RE.search(working):
+        exclude_raw_fish = True
+        working = _RAW_FISH_EXCLUSION_RE.sub(' ', working)
+
+    def _replace_compound(match: re.Match[str]) -> str:
+        code = _resolve_compound_free_allergen(match.group('word'))
+        if code is not None:
+            excluded_codes.add(code)
+            return ' '
+        return match.group(0)
+
+    working = _COMPOUND_ALLERGEN_FREE_RE.sub(_replace_compound, working)
+
+    def _replace_negated_clause(match: re.Match[str]) -> str:
+        raw_items = [
+            part.strip()
+            for part in _CLAUSE_ITEM_SPLIT_RE.split(match.group('items'))
+            if part.strip()
+        ]
+        matched_codes: list[str] = []
+        remaining_items: list[str] = []
+        for item in raw_items:
+            code = resolve_allergen_code(item)
+            if code is not None:
+                matched_codes.append(code)
+            else:
+                remaining_items.append(item)
+        if not matched_codes:
+            return match.group(0)
+        excluded_codes.update(matched_codes)
+        if remaining_items:
+            return ' ' + ' '.join(remaining_items)
+        return ' '
+
+    working = _NEGATED_ALLERGEN_CLAUSE_RE.sub(_replace_negated_clause, working)
+    cleaned_query = ' '.join(working.strip(' ,;()/-').split())
+    return ParsedDishQueryConstraints(
+        cleaned_query=cleaned_query,
+        safe_for_pregnancy=safe_for_pregnancy,
+        exclude_raw_fish=exclude_raw_fish,
+        exclude_allergens=tuple(sorted(excluded_codes)),
+    )
+
+
+def _sqlite_text_variants(term: str) -> set[str]:
+    return {
+        term,
+        term.lower(),
+        term.capitalize(),
+        term.upper(),
+    }
+
+
+def _build_allergens_text_q(term: str) -> Q:
+    if connection.vendor == 'sqlite' and not term.isascii():
+        q_filter = Q()
+        for variant in _sqlite_text_variants(term):
+            q_filter |= Q(allergens__icontains=variant)
+        return q_filter
+    return Q(allergens__icontains=term)
 
 
 def _showcase_static_url(filename: str) -> str:
@@ -422,15 +664,45 @@ SORT_OPTIONS: dict[str, list[str]] = {
 }
 
 
+def _parse_decimal_bound(value: Decimal | float | int | str) -> Decimal | None:
+    if isinstance(value, bool):
+        return None
+    try:
+        dec = value if isinstance(value, Decimal) else Decimal(str(value))
+    except (InvalidOperation, ValueError, TypeError):
+        return None
+    if not dec.is_finite():
+        return None
+    return dec
+
+
+def _parse_int_bound(value: int | str) -> int | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str):
+        cleaned = value.strip()
+        if not cleaned:
+            return None
+        try:
+            return int(cleaned)
+        except ValueError:
+            return None
+    return None
+
+
 def filter_dishes(
     *,
     category_slug: str | None = None,
     query: str | None = None,
-    max_price: Decimal | float | None = None,
+    max_price: Decimal | float | int | None = None,
     is_vegetarian: bool | None = None,
+    is_vegan: bool | None = None,
     is_spicy: bool | None = None,
+    safe_for_pregnancy: bool | None = None,
     max_calories: int | None = None,
-    exclude_allergens: list[str] | None = None,
+    exclude_allergens: Sequence[str] | None = None,
     only_available: bool = True,
     ordering: str | None = None,
     prefetch_options: bool = False,
@@ -443,23 +715,20 @@ def filter_dishes(
         queryset = queryset.filter(is_available=True, category__is_active=True)
 
     if category_slug:
-        queryset = queryset.filter(category__slug=category_slug)
+        cleaned_slug = str(category_slug).strip()
+        if cleaned_slug:
+            queryset = queryset.filter(category__slug=cleaned_slug)
 
     if query:
-        cleaned_query = query.strip()
+        cleaned_query = str(query).strip()
         if cleaned_query:
             if connection.vendor == 'sqlite' and not cleaned_query.isascii():
-                variants = {
-                    cleaned_query,
-                    cleaned_query.lower(),
-                    cleaned_query.capitalize(),
-                    cleaned_query.upper(),
-                }
                 q_filter = Q()
-                for v in variants:
+                for v in _sqlite_text_variants(cleaned_query):
                     q_filter |= (
                         Q(title__icontains=v)
                         | Q(description__icontains=v)
+                        | Q(ingredients__icontains=v)
                         | Q(allergens__icontains=v)
                         | Q(category__name__icontains=v)
                     )
@@ -468,81 +737,150 @@ def filter_dishes(
                 queryset = queryset.filter(
                     Q(title__icontains=cleaned_query)
                     | Q(description__icontains=cleaned_query)
+                    | Q(ingredients__icontains=cleaned_query)
                     | Q(allergens__icontains=cleaned_query)
                     | Q(category__name__icontains=cleaned_query)
                 )
 
     if max_price is not None:
-        queryset = queryset.filter(price__lte=Decimal(str(max_price)))
+        price_dec = _parse_decimal_bound(max_price)
+        if price_dec is None:
+            return queryset.none()
+        queryset = queryset.filter(price__lte=price_dec)
 
     if is_vegetarian is not None:
-        queryset = queryset.filter(is_vegetarian=is_vegetarian)
+        queryset = queryset.filter(is_vegetarian=bool(is_vegetarian))
+
+    if is_vegan is not None:
+        queryset = queryset.filter(is_vegan=bool(is_vegan))
 
     if is_spicy is not None:
-        queryset = queryset.filter(is_spicy=is_spicy)
+        queryset = queryset.filter(is_spicy=bool(is_spicy))
+
+    if safe_for_pregnancy is True:
+        queryset = queryset.filter(safe_for_pregnancy=True, contains_raw_fish=False)
+    elif safe_for_pregnancy is False:
+        queryset = queryset.filter(Q(safe_for_pregnancy=False) | Q(contains_raw_fish=True))
 
     if max_calories is not None:
-        queryset = queryset.filter(calories__lte=max_calories)
+        calories_int = _parse_int_bound(max_calories)
+        if calories_int is None:
+            return queryset.none()
+        queryset = queryset.filter(calories__lte=calories_int)
 
     if exclude_allergens:
-        for allergen in exclude_allergens:
-            cleaned_allergen = allergen.strip()
-            if not cleaned_allergen:
-                continue
-            if connection.vendor == 'sqlite' and not cleaned_allergen.isascii():
-                variants = {
-                    cleaned_allergen,
-                    cleaned_allergen.lower(),
-                    cleaned_allergen.capitalize(),
-                    cleaned_allergen.upper(),
-                }
-                q_exclude = Q()
-                for variant in variants:
-                    q_exclude |= Q(allergens__icontains=variant)
-                queryset = queryset.exclude(q_exclude)
+        excluded_codes, excluded_text_terms = resolve_allergen_exclusion_filters(
+            exclude_allergens
+        )
+        if excluded_codes:
+            if connection.vendor == 'postgresql':
+                code_q = Q()
+                for code in sorted(excluded_codes):
+                    code_q |= Q(allergen_codes__contains=[code])
+                queryset = queryset.exclude(code_q)
             else:
-                queryset = queryset.exclude(allergens__icontains=cleaned_allergen)
+                queryset = queryset.alias(
+                    _allergen_codes_text=Cast('allergen_codes', TextField())
+                )
+                code_q = Q()
+                for code in sorted(excluded_codes):
+                    code_q |= Q(_allergen_codes_text__icontains=f'"{code}"')
+                queryset = queryset.exclude(code_q)
+        if excluded_text_terms:
+            text_q = Q()
+            for term in sorted(excluded_text_terms):
+                text_q |= _build_allergens_text_q(term)
+            queryset = queryset.exclude(text_q)
 
     order_fields = SORT_OPTIONS.get(ordering or '', SORT_OPTIONS['default'])
     return queryset.order_by(*order_fields)
+
+
+def serialize_dish_for_agent(dish: Dish) -> dict[str, Any]:
+    options = [
+        {
+            'id': opt.id,
+            'name': opt.name,
+            'price_delta': float(opt.price_delta),
+        }
+        for opt in dish.options.all()
+    ]
+    return {
+        'id': dish.id,
+        'title': dish.title,
+        'category': dish.category.name,
+        'price': float(dish.price),
+        'weight_grams': dish.weight_grams,
+        'calories': dish.calories,
+        'proteins_grams': dish.proteins_grams,
+        'fats_grams': dish.fats_grams,
+        'carbs_grams': dish.carbs_grams,
+        'ingredients': dish.ingredients,
+        'allergens': dish.allergens,
+        'allergen_codes': list(dish.allergen_codes or []),
+        'is_vegetarian': dish.is_vegetarian,
+        'is_vegan': dish.is_vegan,
+        'is_spicy': dish.is_spicy,
+        'contains_raw_fish': dish.contains_raw_fish,
+        'safe_for_pregnancy': dish.safe_for_pregnancy,
+        'options': options,
+    }
 
 
 def search_dishes_for_agent(
     *,
     query: str = '',
     category_slug: str | None = None,
-    max_price: Decimal | float | None = None,
+    max_price: Decimal | float | int | None = None,
     is_vegetarian: bool | None = None,
+    is_vegan: bool | None = None,
+    is_spicy: bool | None = None,
+    safe_for_pregnancy: bool | None = None,
     max_calories: int | None = None,
+    exclude_allergens: Sequence[str] | None = None,
     limit: int = 10,
 ) -> list[dict[str, Any]]:
     if limit <= 0:
         return []
 
-    dishes = list(
-        filter_dishes(
-            category_slug=category_slug,
-            query=query,
-            max_price=max_price,
-            is_vegetarian=is_vegetarian,
-            max_calories=max_calories,
-            only_available=True,
-            prefetch_options=True,
-        ).order_by('id')[:limit]
+    parsed = extract_query_safety_constraints(query)
+    effective_query = parsed.cleaned_query
+    effective_safe_for_pregnancy = (
+        safe_for_pregnancy
+        if safe_for_pregnancy is not None
+        else parsed.safe_for_pregnancy
     )
+    merged_exclude_allergens: list[str] = list(exclude_allergens or [])
+    for code in parsed.exclude_allergens:
+        if code not in merged_exclude_allergens:
+            merged_exclude_allergens.append(code)
 
-    if not dishes and query:
+    base_qs = filter_dishes(
+        category_slug=category_slug,
+        query=None,
+        max_price=max_price,
+        is_vegetarian=is_vegetarian,
+        is_vegan=is_vegan,
+        is_spicy=is_spicy,
+        safe_for_pregnancy=effective_safe_for_pregnancy,
+        max_calories=max_calories,
+        exclude_allergens=merged_exclude_allergens or None,
+        only_available=True,
+        prefetch_options=True,
+    )
+    if parsed.exclude_raw_fish:
+        base_qs = base_qs.filter(contains_raw_fish=False)
+
+    if not effective_query:
+        dishes = list(base_qs.order_by('id')[:limit])
+    else:
         try:
-            from support.vector_search import search_dishes_semantic
+            from support.vector_search import search_dishes_hybrid
 
-            dishes = search_dishes_semantic(
-                query=query,
+            dishes = search_dishes_hybrid(
+                query=effective_query,
+                base_qs=base_qs,
                 limit=limit,
-                category_slug=category_slug,
-                only_available=True,
-                max_price=max_price,
-                is_vegetarian=is_vegetarian,
-                max_calories=max_calories,
             )
         except (
             ImportError,
@@ -553,29 +891,117 @@ def search_dishes_for_agent(
             RuntimeError,
             OSError,
         ) as exc:
-            logger.warning('Semantic dish search failed for query %r: %s', query, exc)
+            logger.warning('Hybrid dish search failed for query %r: %s', query, exc)
+            fallback_qs = filter_dishes(
+                category_slug=category_slug,
+                query=effective_query,
+                max_price=max_price,
+                is_vegetarian=is_vegetarian,
+                is_vegan=is_vegan,
+                is_spicy=is_spicy,
+                safe_for_pregnancy=effective_safe_for_pregnancy,
+                max_calories=max_calories,
+                exclude_allergens=merged_exclude_allergens or None,
+                only_available=True,
+                prefetch_options=True,
+            )
+            if parsed.exclude_raw_fish:
+                fallback_qs = fallback_qs.filter(contains_raw_fish=False)
+            dishes = list(fallback_qs.order_by('id')[:limit])
 
-    results: list[dict[str, Any]] = []
-    for dish in dishes[:limit]:
-        options = [
-            {'name': opt.name, 'price_delta': float(opt.price_delta)}
-            for opt in dish.options.all()
-        ]
-        results.append(
-            {
-                'id': dish.id,
-                'title': dish.title,
-                'category': dish.category.name,
-                'price': float(dish.price),
-                'weight_grams': dish.weight_grams,
-                'calories': dish.calories,
-                'allergens': dish.allergens,
-                'is_vegetarian': dish.is_vegetarian,
-                'is_spicy': dish.is_spicy,
-                'options': options,
-            }
+    return [serialize_dish_for_agent(dish) for dish in dishes[:limit]]
+
+
+def get_active_promotions(*, now: datetime | None = None) -> list[Promotion]:
+    current_time = timezone.now() if now is None else now
+    if timezone.is_naive(current_time):
+        current_time = timezone.make_aware(current_time, UTC)
+    else:
+        current_time = current_time.astimezone(UTC)
+
+    promotions = (
+        Promotion.objects.filter(is_active=True)
+        .filter(Q(starts_at__isnull=True) | Q(starts_at__lte=current_time))
+        .filter(Q(ends_at__isnull=True) | Q(ends_at__gt=current_time))
+        .prefetch_related(
+            Prefetch(
+                'applicable_categories',
+                queryset=Category.objects.order_by('display_order', 'id'),
+            ),
+            Prefetch(
+                'applicable_dishes',
+                queryset=Dish.objects.select_related('category').order_by('id'),
+            ),
         )
-    return results
+        .order_by('id')
+    )
+    active_list: list[Promotion] = []
+    for promo in promotions:
+        raw_cats = list(promo.applicable_categories.all())
+        raw_dishes = list(promo.applicable_dishes.all())
+        if raw_cats or raw_dishes:
+            has_active_cat = any(cat.is_active for cat in raw_cats)
+            has_avail_dish = any(
+                dish.is_available and dish.category.is_active for dish in raw_dishes
+            )
+            if not (has_active_cat or has_avail_dish):
+                continue
+        active_list.append(promo)
+    return active_list
+
+
+def calculate_promotion_discount(
+    promotion: Promotion,
+    subtotal: Decimal,
+) -> Decimal:
+    normalized_subtotal = _parse_decimal_bound(subtotal)
+    if normalized_subtotal is None:
+        return Decimal('0.00')
+    quantized_subtotal = normalized_subtotal.quantize(_CENT, rounding=ROUND_HALF_UP)
+    if quantized_subtotal <= Decimal('0.00'):
+        return Decimal('0.00')
+
+    min_order = promotion.min_order_amount.quantize(_CENT, rounding=ROUND_HALF_UP)
+    if quantized_subtotal < min_order:
+        return Decimal('0.00')
+
+    if promotion.promo_type == PromoType.PERCENT:
+        raw = (
+            quantized_subtotal * promotion.discount_value / Decimal('100')
+        ).quantize(_CENT, rounding=ROUND_HALF_UP)
+        return min(quantized_subtotal, max(Decimal('0.00'), raw))
+
+    if promotion.promo_type == PromoType.FIXED_AMOUNT:
+        raw = promotion.discount_value.quantize(_CENT, rounding=ROUND_HALF_UP)
+        return min(quantized_subtotal, max(Decimal('0.00'), raw))
+
+    return Decimal('0.00')
+
+
+def get_active_promotions_for_agent(
+    *,
+    cart_total: Decimal | float | int | str | None = None,
+    now: datetime | None = None,
+) -> list[dict[str, Any]]:
+    resolved_total = Decimal('0.00')
+    if cart_total is not None:
+        parsed_total = _parse_decimal_bound(cart_total)
+        if parsed_total is not None and parsed_total > Decimal('0.00'):
+            resolved_total = parsed_total.quantize(_CENT, rounding=ROUND_HALF_UP)
+
+    active_promotions = get_active_promotions(now=now)
+    return [
+        {
+            'id': promo.id,
+            'title': promo.title,
+            'description': promo.description,
+            'promo_type': promo.promo_type,
+            'discount_value': float(promo.discount_value),
+            'min_order_amount': float(promo.min_order_amount),
+            'eligible_now': resolved_total >= promo.min_order_amount,
+        }
+        for promo in active_promotions
+    ]
 
 
 def _match_hero_dishes(hero_dishes: list[dict[str, Any]], db_dishes: list[Dish]) -> None:

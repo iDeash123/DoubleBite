@@ -2,16 +2,20 @@ import hashlib
 import logging
 import math
 import os
+import re
 from collections.abc import Sequence
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal
 
 import httpx
+from config.constants import DEFAULT_GEMINI_EMBEDDING_MODEL
 from django.conf import settings
 from django.db import DatabaseError, connection
 from django.db.models import Q, QuerySet
 from menu.models import Dish
 
-GEMINI_EMBEDDING_MODEL = 'gemini-embedding-2'
+from support.models import FAQKnowledge
+
+GEMINI_EMBEDDING_MODEL = DEFAULT_GEMINI_EMBEDDING_MODEL
 GEMINI_API_BASE_URL = 'https://generativelanguage.googleapis.com/v1beta'
 
 logger = logging.getLogger('support')
@@ -19,6 +23,7 @@ logger = logging.getLogger('support')
 EMBEDDING_DIM = 1024
 DEFAULT_EMBEDDING_TIMEOUT_MS = 15000
 DEFAULT_MAX_COSINE_DISTANCE = 0.65
+RRF_K = 60
 _MAX_EMBED_BATCH_SIZE = 64
 
 _EMBEDDING_EXCEPTIONS = (
@@ -29,6 +34,78 @@ _EMBEDDING_EXCEPTIONS = (
     TypeError,
     AttributeError,
     RuntimeError,
+)
+
+_APOSTROPHES_RE = re.compile(r'[’ʼ`]')
+_WORD_RE = re.compile(r"[0-9a-zа-яіїєґёъыэ']+")
+
+_SEARCH_STOPWORDS = frozenset({
+    'яка', 'які', 'який', 'яке', 'що', 'як', 'чи', 'де', 'коли', 'скільки',
+    'хто', 'чому', 'куди', 'звідки', 'ви', 'вас', 'вам', 'ваші', 'ваша', 'ваше',
+    'ваш', 'на', 'у', 'в', 'з', 'із', 'зі', 'до', 'від', 'за', 'по', 'про',
+    'для', 'при', 'під', 'над', 'без', 'та', 'і', 'й', 'або', 'але', 'не',
+    'це', 'є', 'буде', 'можна', 'треба', 'потрібно', 'скажіть', 'підкажіть',
+    'хочу', 'дайте', 'порадь', 'порадьте', 'порекомендуй', 'порекомендуйте',
+    'подбери', 'подберите', 'посоветуй', 'посоветуйте', 'мне', 'мені', 'якийсь',
+    'какой', 'какая', 'какие', 'что', 'есть', 'или', 'with', 'for', 'the',
+})
+
+_UKRAINIAN_SUFFIXES = (
+    'енням', 'енню', 'ення', 'анням', 'анню', 'ання',
+    'ості', 'істю', 'ість',
+    'ами', 'ями', 'ою', 'ею', 'єю',
+    'ої', 'ій', 'ий', 'их', 'им',
+    'ом', 'ем', 'єм',
+    'ів', 'їв', 'ей', 'ень', 'ань',
+    'ах', 'ях', 'ам', 'ям',
+    'єте', 'ємо', 'ють', 'уть', 'ати', 'яти', 'ити', 'іти',
+    'а', 'я', 'у', 'ю', 'и', 'і', 'ї', 'о', 'е', 'є', 'ы',
+)
+
+_DISH_TOKEN_PREFIX_MAP: tuple[tuple[str, str], ...] = (
+    ('ролл', 'рол'),
+    ('roll', 'рол'),
+    ('суши', 'суші'),
+    ('sushi', 'суші'),
+    ('пицц', 'піц'),
+    ('pizza', 'піц'),
+    ('burger', 'бургер'),
+    ('сыр', 'сир'),
+    ('cheese', 'сир'),
+    ('лосос', 'лосос'),
+    ('salmon', 'лосос'),
+    ('тунец', 'тунец'),
+    ('тунц', 'тунц'),
+    ('tuna', 'тунц'),
+    ('креветк', 'креветк'),
+    ('shrimp', 'креветк'),
+    ('угор', 'вугор'),
+    ('угр', 'вугр'),
+    ('eel', 'вугор'),
+    ('куриц', 'кур'),
+    ('курин', 'кур'),
+    ('chicken', 'кур'),
+    ('говядин', 'ялович'),
+    ('beef', 'ялович'),
+    ('salad', 'салат'),
+    ('bowl', 'боул'),
+    ('dessert', 'десерт'),
+    ('drink', 'нап'),
+    ('напитк', 'нап'),
+    ('напиток', 'нап'),
+    ('lemonade', 'лимонад'),
+    ('остр', 'гостр'),
+    ('spicy', 'гостр'),
+    ('vegan', 'веган'),
+    ('vegetarian', 'вегетаріан'),
+    ('запечен', 'запечен'),
+    ('запечён', 'запечен'),
+    ('baked', 'запечен'),
+    ('tempura', 'темпур'),
+    ('авокад', 'авокад'),
+    ('avocado', 'авокад'),
+    ('гребешк', 'гребін'),
+    ('scallop', 'гребін'),
 )
 
 
@@ -51,6 +128,20 @@ def _should_use_mock_embedding() -> bool:
         if cleaned:
             return cleaned in ('1', 'true', 'yes', 'on')
     return _is_testing_env()
+
+
+def get_gemini_embedding_model() -> str:
+    raw = (
+        (os.getenv('GEMINI_EMBEDDING_MODEL') or '').strip()
+        or str(
+            getattr(settings, 'GEMINI_EMBEDDING_MODEL', DEFAULT_GEMINI_EMBEDDING_MODEL)
+            or ''
+        ).strip()
+        or DEFAULT_GEMINI_EMBEDDING_MODEL
+    )
+    if raw.startswith('models/'):
+        raw = raw[len('models/') :].strip()
+    return raw or DEFAULT_GEMINI_EMBEDDING_MODEL
 
 
 def _resolve_embedding_timeout_ms(timeout_ms: int | None) -> int:
@@ -94,7 +185,9 @@ def _get_gemini_api_key() -> str:
     ).strip()
 
 
-def _normalize(vec: list[float]) -> list[float]:
+def _normalize(vec: list[float]) -> list[float] | None:
+    if not vec or not all(math.isfinite(x) for x in vec):
+        return None
     norm = math.sqrt(sum(x * x for x in vec))
     return [x / norm for x in vec] if norm > 0 else vec
 
@@ -102,7 +195,8 @@ def _normalize(vec: list[float]) -> list[float]:
 def _gemini_embed_request(
     texts: list[str], dim: int, api_key: str, timeout_ms: int
 ) -> list[list[float] | None]:
-    model_path = f'models/{GEMINI_EMBEDDING_MODEL}'
+    model_name = get_gemini_embedding_model()
+    model_path = f'models/{model_name}'
     body = {
         'requests': [
             {
@@ -123,7 +217,7 @@ def _gemini_embed_request(
     items = response.json().get('embeddings') or []
     out: list[list[float] | None] = [None] * len(texts)
     for pos, item in enumerate(items[: len(texts)]):
-        values = item.get('values')
+        values = item.get('values') if isinstance(item, dict) else None
         if values:
             out[pos] = _normalize([float(x) for x in values])
     return out
@@ -136,10 +230,32 @@ def build_dish_embedding_text(dish: Dish) -> str:
     category = getattr(dish, 'category', None)
     if category is not None and getattr(category, 'name', None):
         parts.append(str(category.name).strip())
-    if getattr(dish, 'description', None):
-        parts.append(str(dish.description).strip())
+    description = str(getattr(dish, 'description', '') or '').strip()
+    if description:
+        parts.append(description)
+    ingredients = str(getattr(dish, 'ingredients', '') or '').strip()
+    if ingredients and ingredients != description:
+        parts.append(ingredients)
     if getattr(dish, 'allergens', None):
         parts.append(str(dish.allergens).strip())
+    allergen_codes = getattr(dish, 'allergen_codes', None)
+    if isinstance(allergen_codes, (list, tuple)) and allergen_codes:
+        joined_codes = ' '.join(
+            str(code).strip().lower() for code in allergen_codes if str(code).strip()
+        )
+        if joined_codes:
+            parts.append(joined_codes)
+    return ' '.join(part for part in parts if part)
+
+
+def build_faq_embedding_text(faq: FAQKnowledge) -> str:
+    parts: list[str] = []
+    if getattr(faq, 'question', None):
+        parts.append(str(faq.question).strip())
+    if getattr(faq, 'answer', None):
+        parts.append(str(faq.answer).strip())
+    if getattr(faq, 'category', None):
+        parts.append(str(faq.category).strip())
     return ' '.join(part for part in parts if part)
 
 
@@ -238,51 +354,90 @@ def cosine_similarity(v1: Sequence[float], v2: Sequence[float]) -> float:
     return float(dot / (norm1 * norm2))
 
 
-def _apply_dish_filters(
-    qs: QuerySet[Dish],
+def compute_rrf_scores(
+    ranked_id_lists: Sequence[Sequence[int]],
     *,
-    only_available: bool = True,
-    category_slug: str | None = None,
-    max_price: Decimal | float | int | None = None,
-    is_vegetarian: bool | None = None,
-    max_calories: int | None = None,
-) -> QuerySet[Dish]:
-    if only_available:
-        qs = qs.filter(is_available=True, category__is_active=True)
-    if category_slug:
-        qs = qs.filter(category__slug=category_slug)
-    if max_price is not None:
-        if isinstance(max_price, bool):
-            logger.warning('Ignoring invalid boolean max_price filter.')
-            return qs.none()
-        try:
-            price_dec = (
-                max_price
-                if isinstance(max_price, Decimal)
-                else Decimal(str(max_price))
-            )
-            if not price_dec.is_finite():
-                logger.warning('Ignoring non-finite max_price filter: %r', max_price)
-                return qs.none()
-            qs = qs.filter(price__lte=price_dec)
-        except (InvalidOperation, ValueError, TypeError):
-            logger.warning('Ignoring invalid max_price filter: %r', max_price)
-            return qs.none()
-    if is_vegetarian is not None:
-        qs = qs.filter(is_vegetarian=bool(is_vegetarian))
-    if max_calories is not None:
-        if isinstance(max_calories, bool):
-            logger.warning('Ignoring invalid boolean max_calories filter.')
-            return qs.none()
-        try:
-            qs = qs.filter(calories__lte=int(max_calories))
-        except (ValueError, TypeError):
-            logger.warning('Ignoring invalid max_calories filter: %r', max_calories)
-            return qs.none()
-    return qs
+    k: int = RRF_K,
+) -> dict[int, float]:
+    scores: dict[int, float] = {}
+    safe_k = max(1, int(k))
+    for ranked_ids in ranked_id_lists:
+        seen: set[int] = set()
+        rank = 0
+        for item_id in ranked_ids:
+            if item_id in seen:
+                continue
+            seen.add(item_id)
+            rank += 1
+            scores[item_id] = scores.get(item_id, 0.0) + (1.0 / (safe_k + rank))
+    return scores
 
 
-def _build_text_search_q(term: str) -> Q:
+def rank_ids_by_rrf(
+    ranked_id_lists: Sequence[Sequence[int]],
+    *,
+    k: int = RRF_K,
+    limit: int | None = None,
+) -> list[int]:
+    scores = compute_rrf_scores(ranked_id_lists, k=k)
+    ordered = sorted(scores.keys(), key=lambda item_id: (-scores[item_id], item_id))
+    if limit is not None:
+        return ordered[: max(0, limit)]
+    return ordered
+
+
+def _normalize_search_text(text: str) -> str:
+    return _APOSTROPHES_RE.sub("'", str(text or '').casefold())
+
+
+def _stem_token(word: str) -> str:
+    for prefix, mapped in _DISH_TOKEN_PREFIX_MAP:
+        if word.startswith(prefix):
+            return mapped
+    if len(word) < 4:
+        return word
+    for suffix in _UKRAINIAN_SUFFIXES:
+        if word.endswith(suffix):
+            stem = word[: -len(suffix)]
+            min_stem_len = 4 if len(suffix) == 1 and len(word) >= 5 else 3
+            if len(stem) >= min_stem_len:
+                return stem
+    return word
+
+
+def _tokenize_with_stems(text: str) -> tuple[set[str], set[str]]:
+    tokens = set(_WORD_RE.findall(_normalize_search_text(text)))
+    stems = {_stem_token(tok) for tok in tokens}
+    return tokens, stems
+
+
+def _extract_search_terms(query: str) -> list[tuple[str, str]]:
+    normalized = _normalize_search_text(query)
+    raw_tokens = _WORD_RE.findall(normalized)
+    if not raw_tokens:
+        return []
+    seen: set[str] = set()
+    filtered: list[str] = []
+    for tok in raw_tokens:
+        if tok in seen:
+            continue
+        if len(tok) >= 3 and tok not in _SEARCH_STOPWORDS:
+            seen.add(tok)
+            filtered.append(tok)
+    if not filtered:
+        for tok in raw_tokens:
+            if tok not in seen and tok not in _SEARCH_STOPWORDS:
+                seen.add(tok)
+                filtered.append(tok)
+    if not filtered:
+        for tok in raw_tokens:
+            if tok not in seen:
+                seen.add(tok)
+                filtered.append(tok)
+    return [(tok, _stem_token(tok)) for tok in filtered]
+
+
+def _build_dish_text_search_q(term: str) -> Q:
     if connection.vendor == 'sqlite' and not term.isascii():
         variants = {
             term,
@@ -295,14 +450,256 @@ def _build_text_search_q(term: str) -> Q:
             q_filter |= (
                 Q(title__icontains=variant)
                 | Q(description__icontains=variant)
+                | Q(ingredients__icontains=variant)
                 | Q(category__name__icontains=variant)
             )
         return q_filter
     return (
         Q(title__icontains=term)
         | Q(description__icontains=term)
+        | Q(ingredients__icontains=term)
         | Q(category__name__icontains=term)
     )
+
+
+def _score_dish_lexical(
+    dish: Dish,
+    query_cf: str,
+    terms: list[tuple[str, str]],
+) -> int:
+    title_cf = _normalize_search_text(dish.title)
+    cat_cf = _normalize_search_text(dish.category.name if dish.category_id else '')
+    ing_cf = _normalize_search_text(dish.ingredients)
+    desc_cf = _normalize_search_text(dish.description)
+
+    title_tokens, title_stems = _tokenize_with_stems(dish.title)
+    cat_tokens, cat_stems = _tokenize_with_stems(cat_cf)
+    ing_tokens, ing_stems = _tokenize_with_stems(dish.ingredients)
+    desc_tokens, desc_stems = _tokenize_with_stems(dish.description)
+
+    score = 0
+    if len(query_cf) >= 3:
+        if query_cf in title_cf:
+            score += 20
+        if query_cf in cat_cf:
+            score += 12
+        if query_cf in ing_cf:
+            score += 10
+        if query_cf in desc_cf:
+            score += 8
+
+    matched_terms = 0
+    for kw, kw_stem in terms:
+        term_matched = False
+
+        if kw in title_tokens or (len(kw) >= 4 and kw in title_cf):
+            score += 8
+            term_matched = True
+        elif kw_stem in title_stems or (
+            len(kw_stem) >= 3 and any(t.startswith(kw_stem) for t in title_tokens)
+        ):
+            score += 6
+            term_matched = True
+
+        if kw in cat_tokens or (len(kw) >= 4 and kw in cat_cf):
+            score += 6
+            term_matched = True
+        elif kw_stem in cat_stems or (
+            len(kw_stem) >= 3 and any(t.startswith(kw_stem) for t in cat_tokens)
+        ):
+            score += 4
+            term_matched = True
+
+        if kw in ing_tokens or (len(kw) >= 4 and kw in ing_cf):
+            score += 5
+            term_matched = True
+        elif kw_stem in ing_stems or (
+            len(kw_stem) >= 3 and any(t.startswith(kw_stem) for t in ing_tokens)
+        ):
+            score += 3
+            term_matched = True
+
+        if kw in desc_tokens or (len(kw) >= 4 and kw in desc_cf):
+            score += 4
+            term_matched = True
+        elif kw_stem in desc_stems or (
+            len(kw_stem) >= 3 and any(t.startswith(kw_stem) for t in desc_tokens)
+        ):
+            score += 2
+            term_matched = True
+
+        if term_matched:
+            matched_terms += 1
+
+    if matched_terms > 0:
+        score += matched_terms * 4
+        if len(terms) > 1 and matched_terms == len(terms):
+            score += 6
+
+    return score
+
+
+def _rank_dishes_lexical(
+    base_qs: QuerySet[Dish],
+    query: str,
+    *,
+    limit: int,
+) -> tuple[list[int], dict[int, Dish]]:
+    query_cf = _normalize_search_text(query).strip()
+    if not query_cf or limit <= 0:
+        return [], {}
+
+    terms = _extract_search_terms(query_cf)
+    search_tokens: set[str] = {query_cf}
+    for kw, kw_stem in terms:
+        if len(kw) >= 3:
+            search_tokens.add(kw)
+        if len(kw_stem) >= 3:
+            search_tokens.add(kw_stem)
+
+    q_filter = Q()
+    for token in sorted(search_tokens):
+        q_filter |= _build_dish_text_search_q(token)
+
+    candidates = list(
+        base_qs.filter(q_filter)
+        .select_related('category')
+        .prefetch_related('options')
+        .distinct()
+    )
+    scored: list[tuple[int, Dish]] = []
+    for dish in candidates:
+        lex_score = _score_dish_lexical(dish, query_cf, terms)
+        if lex_score > 0:
+            scored.append((lex_score, dish))
+
+    scored.sort(key=lambda item: (-item[0], item[1].id))
+    top_dishes = [dish for _, dish in scored[:limit]]
+    return [dish.id for dish in top_dishes], {dish.id: dish for dish in top_dishes}
+
+
+def _rank_dishes_vector(
+    base_qs: QuerySet[Dish],
+    query_vec: list[float],
+    *,
+    limit: int,
+    max_distance: float,
+) -> tuple[list[int], dict[int, Dish]]:
+    if limit <= 0:
+        return [], {}
+
+    embedded_qs = base_qs.filter(embedding__isnull=False)
+    if connection.vendor == 'postgresql':
+        try:
+            from pgvector.django import CosineDistance
+
+            vector_matches = list(
+                embedded_qs.select_related('category')
+                .prefetch_related('options')
+                .annotate(distance=CosineDistance('embedding', query_vec))
+                .filter(distance__lte=max_distance)
+                .order_by('distance', 'id')[:limit]
+            )
+            return (
+                [dish.id for dish in vector_matches],
+                {dish.id: dish for dish in vector_matches},
+            )
+        except (
+            ImportError,
+            DatabaseError,
+            ValueError,
+            TypeError,
+            RuntimeError,
+        ) as exc:
+            logger.warning('PostgreSQL pgvector dish search failed: %s', exc)
+            return [], {}
+
+    dishes_with_vec = list(
+        embedded_qs.select_related('category').prefetch_related('options')
+    )
+    if not dishes_with_vec:
+        return [], {}
+
+    scored: list[tuple[float, int, Dish]] = []
+    for dish in dishes_with_vec:
+        if dish.embedding is None:
+            continue
+        sim = cosine_similarity(query_vec, list(dish.embedding))
+        dist = 1.0 - sim
+        if dist <= max_distance:
+            scored.append((dist, dish.id, dish))
+    scored.sort(key=lambda item: (item[0], item[1]))
+    top_dishes = [item[2] for item in scored[:limit]]
+    return [dish.id for dish in top_dishes], {dish.id: dish for dish in top_dishes}
+
+
+def _safe_get_query_embedding(query: str) -> list[float] | None:
+    try:
+        return get_embedding(query)
+    except _EMBEDDING_EXCEPTIONS as exc:
+        logger.warning('Embedding generation failed, falling back to lexical search: %s', exc)
+        return None
+
+
+def search_dishes_hybrid(
+    query: str,
+    *,
+    base_qs: QuerySet[Dish] | None = None,
+    limit: int = 10,
+    category_slug: str | None = None,
+    only_available: bool = True,
+    max_price: Decimal | float | int | None = None,
+    is_vegetarian: bool | None = None,
+    is_vegan: bool | None = None,
+    is_spicy: bool | None = None,
+    safe_for_pregnancy: bool | None = None,
+    max_calories: int | None = None,
+    exclude_allergens: Sequence[str] | None = None,
+    max_distance: float | None = None,
+) -> list[Dish]:
+    cleaned = str(query or '').strip()
+    if not cleaned or limit <= 0:
+        return []
+
+    if base_qs is None:
+        from menu.selectors import filter_dishes
+
+        base_qs = filter_dishes(
+            category_slug=category_slug,
+            query=None,
+            max_price=max_price,
+            is_vegetarian=is_vegetarian,
+            is_vegan=is_vegan,
+            is_spicy=is_spicy,
+            safe_for_pregnancy=safe_for_pregnancy,
+            max_calories=max_calories,
+            exclude_allergens=exclude_allergens,
+            only_available=only_available,
+            prefetch_options=True,
+        )
+
+    pool_limit = max(limit * 3, 30)
+    resolved_max_distance = _resolve_max_cosine_distance(max_distance)
+
+    lexical_ids, dish_map = _rank_dishes_lexical(base_qs, cleaned, limit=pool_limit)
+
+    vector_ids: list[int] = []
+    query_vec = _safe_get_query_embedding(cleaned)
+    if query_vec is not None:
+        vector_ids, vec_dish_map = _rank_dishes_vector(
+            base_qs,
+            query_vec,
+            limit=pool_limit,
+            max_distance=resolved_max_distance,
+        )
+        dish_map.update(vec_dish_map)
+
+    fused_ids = rank_ids_by_rrf(
+        [lexical_ids, vector_ids],
+        k=RRF_K,
+        limit=limit,
+    )
+    return [dish_map[dish_id] for dish_id in fused_ids if dish_id in dish_map]
 
 
 def search_dishes_semantic(
@@ -314,71 +711,183 @@ def search_dishes_semantic(
     is_vegetarian: bool | None = None,
     max_calories: int | None = None,
     max_distance: float | None = None,
+    *,
+    is_vegan: bool | None = None,
+    is_spicy: bool | None = None,
+    safe_for_pregnancy: bool | None = None,
+    exclude_allergens: Sequence[str] | None = None,
 ) -> list[Dish]:
-    cleaned = query.strip()
+    return search_dishes_hybrid(
+        query=query,
+        limit=limit,
+        category_slug=category_slug,
+        only_available=only_available,
+        max_price=max_price,
+        is_vegetarian=is_vegetarian,
+        is_vegan=is_vegan,
+        is_spicy=is_spicy,
+        safe_for_pregnancy=safe_for_pregnancy,
+        max_calories=max_calories,
+        exclude_allergens=exclude_allergens,
+        max_distance=max_distance,
+    )
+
+
+def _score_faq_lexical_standalone(
+    faq: FAQKnowledge,
+    query_cf: str,
+    terms: list[tuple[str, str]],
+) -> int:
+    q_cf = _normalize_search_text(faq.question)
+    a_cf = _normalize_search_text(faq.answer)
+    c_cf = _normalize_search_text(faq.category)
+
+    q_tokens, q_stems = _tokenize_with_stems(faq.question)
+    a_tokens, a_stems = _tokenize_with_stems(faq.answer)
+    c_tokens, c_stems = _tokenize_with_stems(faq.category)
+
+    score = 0
+    if len(query_cf) >= 3:
+        if query_cf in q_cf:
+            score += 20
+        if query_cf in a_cf:
+            score += 10
+        if query_cf in c_cf:
+            score += 8
+
+    matched = 0
+    for kw, kw_stem in terms:
+        kw_matched = False
+        if kw in q_tokens or (len(kw) >= 4 and kw in q_cf):
+            score += 6
+            kw_matched = True
+        elif kw_stem in q_stems or (
+            len(kw_stem) >= 4 and any(t.startswith(kw_stem) for t in q_tokens)
+        ):
+            score += 4
+            kw_matched = True
+
+        if kw in c_tokens or (len(kw) >= 4 and kw in c_cf):
+            score += 4
+            kw_matched = True
+        elif kw_stem in c_stems or (
+            len(kw_stem) >= 4 and any(t.startswith(kw_stem) for t in c_tokens)
+        ):
+            score += 2
+            kw_matched = True
+
+        if kw in a_tokens or (len(kw) >= 4 and kw in a_cf):
+            score += 3
+            kw_matched = True
+        elif kw_stem in a_stems or (
+            len(kw_stem) >= 4 and any(t.startswith(kw_stem) for t in a_tokens)
+        ):
+            score += 2
+            kw_matched = True
+
+        if kw_matched:
+            matched += 1
+
+    if matched > 0:
+        score += matched * 4
+        if len(terms) > 1 and matched == len(terms):
+            score += 5
+    return score
+
+
+def _rank_faqs_vector(
+    query_vec: list[float],
+    *,
+    limit: int,
+    max_distance: float,
+) -> tuple[list[int], dict[int, FAQKnowledge]]:
+    if limit <= 0:
+        return [], {}
+
+    embedded_qs = FAQKnowledge.objects.filter(is_active=True, embedding__isnull=False)
+    if connection.vendor == 'postgresql':
+        try:
+            from pgvector.django import CosineDistance
+
+            vector_matches = list(
+                embedded_qs.annotate(distance=CosineDistance('embedding', query_vec))
+                .filter(distance__lte=max_distance)
+                .order_by('distance', 'id')[:limit]
+            )
+            return (
+                [faq.id for faq in vector_matches],
+                {faq.id: faq for faq in vector_matches},
+            )
+        except (
+            ImportError,
+            DatabaseError,
+            ValueError,
+            TypeError,
+            RuntimeError,
+        ) as exc:
+            logger.warning('PostgreSQL pgvector FAQ search failed: %s', exc)
+            return [], {}
+
+    faqs_with_vec = list(embedded_qs)
+    if not faqs_with_vec:
+        return [], {}
+
+    scored: list[tuple[float, int, FAQKnowledge]] = []
+    for faq in faqs_with_vec:
+        if faq.embedding is None:
+            continue
+        sim = cosine_similarity(query_vec, list(faq.embedding))
+        dist = 1.0 - sim
+        if dist <= max_distance:
+            scored.append((dist, faq.id, faq))
+    scored.sort(key=lambda item: (item[0], item[1]))
+    top_faqs = [item[2] for item in scored[:limit]]
+    return [faq.id for faq in top_faqs], {faq.id: faq for faq in top_faqs}
+
+
+def search_faq_hybrid(
+    query: str,
+    *,
+    lexical_ranked: Sequence[FAQKnowledge] | None = None,
+    limit: int = 5,
+    max_distance: float | None = None,
+) -> list[FAQKnowledge]:
+    cleaned = str(query or '').strip()
     if not cleaned or limit <= 0:
         return []
 
+    pool_limit = max(limit * 3, 20)
     resolved_max_distance = _resolve_max_cosine_distance(max_distance)
-    base_qs = _apply_dish_filters(
-        Dish.objects.all(),
-        only_available=only_available,
-        category_slug=category_slug,
-        max_price=max_price,
-        is_vegetarian=is_vegetarian,
-        max_calories=max_calories,
-    )
 
-    query_vec = get_embedding(cleaned)
+    if lexical_ranked is not None:
+        lexical_candidates = [faq for faq in lexical_ranked if faq.is_active][:pool_limit]
+    else:
+        query_cf = _normalize_search_text(cleaned)
+        terms = _extract_search_terms(query_cf)
+        scored: list[tuple[int, FAQKnowledge]] = []
+        for faq in FAQKnowledge.objects.filter(is_active=True):
+            lex_score = _score_faq_lexical_standalone(faq, query_cf, terms)
+            if lex_score > 0:
+                scored.append((lex_score, faq))
+        scored.sort(key=lambda item: (-item[0], item[1].id))
+        lexical_candidates = [faq for _, faq in scored[:pool_limit]]
+
+    lexical_ids = [faq.id for faq in lexical_candidates]
+    faq_map: dict[int, FAQKnowledge] = {faq.id: faq for faq in lexical_candidates}
+
+    vector_ids: list[int] = []
+    query_vec = _safe_get_query_embedding(cleaned)
     if query_vec is not None:
-        embedded_qs = base_qs.filter(embedding__isnull=False)
-
-        if connection.vendor == 'postgresql':
-            try:
-                from pgvector.django import CosineDistance
-
-                vector_matches = (
-                    embedded_qs.select_related('category')
-                    .prefetch_related('options')
-                    .annotate(distance=CosineDistance('embedding', query_vec))
-                    .filter(distance__lte=resolved_max_distance)
-                    .order_by('distance')[:limit]
-                )
-                results = list(vector_matches)
-                if results or embedded_qs.exists():
-                    return results
-            except (
-                ImportError,
-                DatabaseError,
-                ValueError,
-                TypeError,
-                RuntimeError,
-            ) as exc:
-                logger.warning(
-                    'PostgreSQL pgvector search failed, falling back: %s', exc
-                )
-
-        dishes_with_vec = list(
-            embedded_qs.select_related('category').prefetch_related('options')
+        vector_ids, vec_faq_map = _rank_faqs_vector(
+            query_vec,
+            limit=pool_limit,
+            max_distance=resolved_max_distance,
         )
-        if dishes_with_vec:
-            scored: list[tuple[Dish, float]] = []
-            for dish in dishes_with_vec:
-                if dish.embedding is None:
-                    continue
-                sim = cosine_similarity(query_vec, list(dish.embedding))
-                dist = 1.0 - sim
-                if dist <= resolved_max_distance:
-                    scored.append((dish, dist))
-            scored.sort(key=lambda item: item[1])
-            return [item[0] for item in scored[:limit]]
+        faq_map.update(vec_faq_map)
 
-    keywords = [w for w in cleaned.split() if len(w) > 2]
-    q_filter = _build_text_search_q(cleaned)
-    for kw in keywords:
-        q_filter |= _build_text_search_q(kw)
-
-    fallback_qs = base_qs.filter(q_filter).distinct()
-    return list(
-        fallback_qs.select_related('category').prefetch_related('options')[:limit]
+    fused_ids = rank_ids_by_rrf(
+        [lexical_ids, vector_ids],
+        k=RRF_K,
+        limit=limit,
     )
+    return [faq_map[faq_id] for faq_id in fused_ids if faq_id in faq_map]
