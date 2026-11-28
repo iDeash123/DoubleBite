@@ -5,6 +5,7 @@ import os
 import re
 from collections.abc import Sequence
 from decimal import Decimal
+from typing import Any
 
 import httpx
 from config.constants import DEFAULT_GEMINI_EMBEDDING_MODEL
@@ -47,65 +48,89 @@ _SEARCH_STOPWORDS = frozenset({
     'це', 'є', 'буде', 'можна', 'треба', 'потрібно', 'скажіть', 'підкажіть',
     'хочу', 'дайте', 'порадь', 'порадьте', 'порекомендуй', 'порекомендуйте',
     'подбери', 'подберите', 'посоветуй', 'посоветуйте', 'мне', 'мені', 'якийсь',
-    'какой', 'какая', 'какие', 'что', 'есть', 'или', 'with', 'for', 'the',
+    'какой', 'какая', 'какие', 'что', 'есть', 'или', 'можно', 'ли', 'сколько',
+    'как', 'где', 'когда', 'with', 'for', 'the', 'and', 'can', 'how',
 })
 
 _UKRAINIAN_SUFFIXES = (
     'енням', 'енню', 'ення', 'анням', 'анню', 'ання',
     'ості', 'істю', 'ість',
     'ами', 'ями', 'ою', 'ею', 'єю',
-    'ої', 'ій', 'ий', 'их', 'им',
-    'ом', 'ем', 'єм',
+    'ої', 'ій', 'ий', 'их', 'им', 'ый', 'ая', 'ое', 'ые', 'ых', 'ым',
+    'ом', 'ем', 'єм', 'ов',
     'ів', 'їв', 'ей', 'ень', 'ань',
     'ах', 'ях', 'ам', 'ям',
-    'єте', 'ємо', 'ють', 'уть', 'ати', 'яти', 'ити', 'іти',
+    'єте', 'ємо', 'ють', 'уть', 'ати', 'яти', 'ити', 'іти', 'ать', 'ить',
     'а', 'я', 'у', 'ю', 'и', 'і', 'ї', 'о', 'е', 'є', 'ы',
 )
 
-_DISH_TOKEN_PREFIX_MAP: tuple[tuple[str, str], ...] = (
-    ('ролл', 'рол'),
-    ('roll', 'рол'),
-    ('суши', 'суші'),
-    ('sushi', 'суші'),
-    ('пицц', 'піц'),
-    ('pizza', 'піц'),
-    ('burger', 'бургер'),
-    ('сыр', 'сир'),
-    ('cheese', 'сир'),
-    ('лосос', 'лосос'),
-    ('salmon', 'лосос'),
-    ('тунец', 'тунец'),
-    ('тунц', 'тунц'),
-    ('tuna', 'тунц'),
-    ('креветк', 'креветк'),
-    ('shrimp', 'креветк'),
-    ('угор', 'вугор'),
-    ('угр', 'вугр'),
-    ('eel', 'вугор'),
-    ('куриц', 'кур'),
-    ('курин', 'кур'),
-    ('chicken', 'кур'),
-    ('говядин', 'ялович'),
-    ('beef', 'ялович'),
-    ('salad', 'салат'),
-    ('bowl', 'боул'),
-    ('dessert', 'десерт'),
-    ('drink', 'нап'),
-    ('напитк', 'нап'),
-    ('напиток', 'нап'),
-    ('lemonade', 'лимонад'),
-    ('остр', 'гостр'),
-    ('spicy', 'гостр'),
-    ('vegan', 'веган'),
-    ('vegetarian', 'вегетаріан'),
-    ('запечен', 'запечен'),
-    ('запечён', 'запечен'),
-    ('baked', 'запечен'),
-    ('tempura', 'темпур'),
-    ('авокад', 'авокад'),
-    ('avocado', 'авокад'),
-    ('гребешк', 'гребін'),
-    ('scallop', 'гребін'),
+_DISH_EQUIVALENCE_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ('рол', ('рол', 'ролл', 'roll')),
+    ('суш', ('суші', 'суши', 'sushi')),
+    ('піц', ('піц', 'пицц', 'pizza')),
+    ('бургер', ('бургер', 'burger')),
+    ('лосос', ('лосос', 'salmon')),
+    ('тунц', ('тунец', 'тунц', 'tuna')),
+    ('кревет', ('кревет', 'shrimp', 'prawn')),
+    ('вугр', ('вугор', 'вугр', 'угор', 'угр', 'eel')),
+    ('кур', ('курк', 'куряч', 'куриц', 'курин', 'chicken')),
+    ('ялович', ('ялович', 'говядин', 'beef', 'wagyu')),
+    ('салат', ('салат', 'salad')),
+    ('боул', ('боул', 'bowl')),
+    ('десерт', ('десерт', 'dessert')),
+    ('нап', ('напо', 'напі', 'напит', 'drink')),
+    ('лимонад', ('лимонад', 'lemonade')),
+    ('гостр', ('гостр', 'остр', 'spicy')),
+    ('веган', ('веган', 'vegan')),
+    ('вегетаріан', ('вегетаріан', 'вегетариан', 'vegetarian')),
+    ('запечен', ('запечен', 'запечён', 'baked')),
+    ('темпур', ('темпур', 'tempura')),
+    ('авокад', ('авокад', 'avocado')),
+    ('гребін', ('гребін', 'гребеш', 'scallop')),
+    ('краб', ('краб', 'crab')),
+    ('паст', ('паст', 'pasta')),
+)
+
+_DISH_EXACT_OR_CHEESE_PREFIXES: tuple[str, ...] = (
+    'сирн',
+    'сырн',
+    'cheese',
+)
+_DISH_EXACT_CHEESE_WORDS = frozenset({
+    'сир',
+    'сиру',
+    'сиром',
+    'сирі',
+    'сыр',
+    'сыра',
+    'сыром',
+})
+_DISH_STEM_TO_SQL_PREFIXES: dict[str, tuple[str, ...]] = {
+    canonical: prefixes for canonical, prefixes in _DISH_EQUIVALENCE_GROUPS
+}
+_DISH_STEM_TO_SQL_PREFIXES['сир'] = ('сир', 'сыр', 'cheese')
+
+_FAQ_SYNONYM_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ('оплат', ('оплат', 'pay', 'payment')),
+    ('способ', ('способ', 'метод', 'method')),
+    ('доставк', ('доставк', 'доставл', 'deliver')),
+    ('робот', ('робот', 'работ', 'work')),
+    ('годин', ('годин', 'врем', 'hour')),
+    ('графік', ('графік', 'график', 'schedul')),
+    ('мінімал', ('мінімал', 'минимал', 'minim')),
+    ('сум', ('сум', 'сумм', 'amount', 'total')),
+    ('замовл', ('замовл', 'заказ', 'order')),
+    ('скасув', ('скасув', 'отмен', 'cancel')),
+    ('поверн', ('поверн', 'возврат', 'refund')),
+    ('змін', ('змін', 'измен', 'change')),
+    ('статус', ('статус', 'status')),
+    ('трекінг', ('трекінг', 'отслеж', 'track')),
+    ('карт', ('карт', 'card')),
+    ('готівк', ('готівк', 'наличн', 'cash')),
+    ("кур'єр", ("кур'єр", 'курьер', 'courier')),
+    ('безкоштовн', ('безкоштовн', 'бесплатн', 'free')),
+    ('вартіст', ('вартіст', 'стоимост', 'стоит', 'цін', 'цен', 'cost', 'price')),
+    ('чек', ('чек', 'квитанц', 'receipt')),
 )
 
 
@@ -189,7 +214,22 @@ def _normalize(vec: list[float]) -> list[float] | None:
     if not vec or not all(math.isfinite(x) for x in vec):
         return None
     norm = math.sqrt(sum(x * x for x in vec))
-    return [x / norm for x in vec] if norm > 0 else vec
+    if norm <= 0.0 or not math.isfinite(norm):
+        return None
+    return [x / norm for x in vec]
+
+
+def _is_valid_vector(vec: Any, dim: int = EMBEDDING_DIM) -> bool:
+    if vec is None:
+        return False
+    try:
+        values = [float(x) for x in vec]
+    except (TypeError, ValueError):
+        return False
+    if len(values) != dim or not all(math.isfinite(x) for x in values):
+        return False
+    norm = math.sqrt(sum(x * x for x in values))
+    return norm > 0.0 and math.isfinite(norm)
 
 
 def _gemini_embed_request(
@@ -214,12 +254,23 @@ def _gemini_embed_request(
         timeout=timeout_ms / 1000,
     )
     response.raise_for_status()
-    items = response.json().get('embeddings') or []
+    payload = response.json()
+    if not isinstance(payload, dict):
+        return [None] * len(texts)
+    items = payload.get('embeddings')
+    if not isinstance(items, list):
+        return [None] * len(texts)
     out: list[list[float] | None] = [None] * len(texts)
     for pos, item in enumerate(items[: len(texts)]):
         values = item.get('values') if isinstance(item, dict) else None
-        if values:
-            out[pos] = _normalize([float(x) for x in values])
+        if not isinstance(values, list) or len(values) != dim:
+            logger.warning(
+                'Ignoring Gemini embedding with invalid shape (expected %d, got %s).',
+                dim,
+                len(values) if isinstance(values, list) else type(values).__name__,
+            )
+            continue
+        out[pos] = _normalize([float(x) for x in values])
     return out
 
 
@@ -390,10 +441,7 @@ def _normalize_search_text(text: str) -> str:
     return _APOSTROPHES_RE.sub("'", str(text or '').casefold())
 
 
-def _stem_token(word: str) -> str:
-    for prefix, mapped in _DISH_TOKEN_PREFIX_MAP:
-        if word.startswith(prefix):
-            return mapped
+def _stem_suffix(word: str) -> str:
     if len(word) < 4:
         return word
     for suffix in _UKRAINIAN_SUFFIXES:
@@ -405,13 +453,39 @@ def _stem_token(word: str) -> str:
     return word
 
 
+def _stem_token(word: str) -> str:
+    if word in _DISH_EXACT_CHEESE_WORDS or any(
+        word.startswith(prefix) for prefix in _DISH_EXACT_OR_CHEESE_PREFIXES
+    ):
+        return 'сир'
+    for canonical, prefixes in _DISH_EQUIVALENCE_GROUPS:
+        for prefix in prefixes:
+            if word.startswith(prefix):
+                return canonical
+    return _stem_suffix(word)
+
+
+def stem_faq_token(word: str) -> str:
+    for canonical, prefixes in _FAQ_SYNONYM_GROUPS:
+        for prefix in prefixes:
+            if word.startswith(prefix):
+                return canonical
+    return _stem_suffix(word)
+
+
 def _tokenize_with_stems(text: str) -> tuple[set[str], set[str]]:
     tokens = set(_WORD_RE.findall(_normalize_search_text(text)))
     stems = {_stem_token(tok) for tok in tokens}
     return tokens, stems
 
 
-def _extract_search_terms(query: str) -> list[tuple[str, str]]:
+def _tokenize_faq_with_stems(text: str) -> tuple[set[str], set[str]]:
+    tokens = set(_WORD_RE.findall(_normalize_search_text(text)))
+    stems = {stem_faq_token(tok) for tok in tokens}
+    return tokens, stems
+
+
+def _extract_tokens(query: str) -> list[str]:
     normalized = _normalize_search_text(query)
     raw_tokens = _WORD_RE.findall(normalized)
     if not raw_tokens:
@@ -434,7 +508,15 @@ def _extract_search_terms(query: str) -> list[tuple[str, str]]:
             if tok not in seen:
                 seen.add(tok)
                 filtered.append(tok)
-    return [(tok, _stem_token(tok)) for tok in filtered]
+    return filtered
+
+
+def _extract_search_terms(query: str) -> list[tuple[str, str]]:
+    return [(tok, _stem_token(tok)) for tok in _extract_tokens(query)]
+
+
+def extract_faq_terms(query: str) -> list[tuple[str, str]]:
+    return [(tok, stem_faq_token(tok)) for tok in _extract_tokens(query)]
 
 
 def _build_dish_text_search_q(term: str) -> Q:
@@ -556,6 +638,9 @@ def _rank_dishes_lexical(
             search_tokens.add(kw)
         if len(kw_stem) >= 3:
             search_tokens.add(kw_stem)
+        for prefix in _DISH_STEM_TO_SQL_PREFIXES.get(kw_stem, ()):
+            if len(prefix) >= 3:
+                search_tokens.add(prefix)
 
     q_filter = Q()
     for token in sorted(search_tokens):
@@ -585,7 +670,7 @@ def _rank_dishes_vector(
     limit: int,
     max_distance: float,
 ) -> tuple[list[int], dict[int, Dish]]:
-    if limit <= 0:
+    if limit <= 0 or not _is_valid_vector(query_vec, dim=EMBEDDING_DIM):
         return [], {}
 
     embedded_qs = base_qs.filter(embedding__isnull=False)
@@ -622,11 +707,11 @@ def _rank_dishes_vector(
 
     scored: list[tuple[float, int, Dish]] = []
     for dish in dishes_with_vec:
-        if dish.embedding is None:
+        if not _is_valid_vector(dish.embedding, dim=EMBEDDING_DIM):
             continue
         sim = cosine_similarity(query_vec, list(dish.embedding))
         dist = 1.0 - sim
-        if dist <= max_distance:
+        if math.isfinite(dist) and dist <= max_distance:
             scored.append((dist, dish.id, dish))
     scored.sort(key=lambda item: (item[0], item[1]))
     top_dishes = [item[2] for item in scored[:limit]]
@@ -733,7 +818,7 @@ def search_dishes_semantic(
     )
 
 
-def _score_faq_lexical_standalone(
+def score_faq_lexical(
     faq: FAQKnowledge,
     query_cf: str,
     terms: list[tuple[str, str]],
@@ -742,9 +827,9 @@ def _score_faq_lexical_standalone(
     a_cf = _normalize_search_text(faq.answer)
     c_cf = _normalize_search_text(faq.category)
 
-    q_tokens, q_stems = _tokenize_with_stems(faq.question)
-    a_tokens, a_stems = _tokenize_with_stems(faq.answer)
-    c_tokens, c_stems = _tokenize_with_stems(faq.category)
+    q_tokens, q_stems = _tokenize_faq_with_stems(faq.question)
+    a_tokens, a_stems = _tokenize_faq_with_stems(faq.answer)
+    c_tokens, c_stems = _tokenize_faq_with_stems(faq.category)
 
     score = 0
     if len(query_cf) >= 3:
@@ -801,7 +886,7 @@ def _rank_faqs_vector(
     limit: int,
     max_distance: float,
 ) -> tuple[list[int], dict[int, FAQKnowledge]]:
-    if limit <= 0:
+    if limit <= 0 or not _is_valid_vector(query_vec, dim=EMBEDDING_DIM):
         return [], {}
 
     embedded_qs = FAQKnowledge.objects.filter(is_active=True, embedding__isnull=False)
@@ -834,11 +919,11 @@ def _rank_faqs_vector(
 
     scored: list[tuple[float, int, FAQKnowledge]] = []
     for faq in faqs_with_vec:
-        if faq.embedding is None:
+        if not _is_valid_vector(faq.embedding, dim=EMBEDDING_DIM):
             continue
         sim = cosine_similarity(query_vec, list(faq.embedding))
         dist = 1.0 - sim
-        if dist <= max_distance:
+        if math.isfinite(dist) and dist <= max_distance:
             scored.append((dist, faq.id, faq))
     scored.sort(key=lambda item: (item[0], item[1]))
     top_faqs = [item[2] for item in scored[:limit]]
@@ -863,10 +948,10 @@ def search_faq_hybrid(
         lexical_candidates = [faq for faq in lexical_ranked if faq.is_active][:pool_limit]
     else:
         query_cf = _normalize_search_text(cleaned)
-        terms = _extract_search_terms(query_cf)
+        terms = extract_faq_terms(query_cf)
         scored: list[tuple[int, FAQKnowledge]] = []
         for faq in FAQKnowledge.objects.filter(is_active=True):
-            lex_score = _score_faq_lexical_standalone(faq, query_cf, terms)
+            lex_score = score_faq_lexical(faq, query_cf, terms)
             if lex_score > 0:
                 scored.append((lex_score, faq))
         scored.sort(key=lambda item: (-item[0], item[1].id))

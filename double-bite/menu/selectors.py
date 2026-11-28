@@ -1,7 +1,7 @@
 import json
 import logging
 import re
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
@@ -43,20 +43,31 @@ _ALLERGEN_EXACT_EN_ALIASES: dict[str, str] = {
     'almond': AllergenCode.NUTS,
     'almonds': AllergenCode.NUTS,
     'pistachio': AllergenCode.NUTS,
+    'pistachios': AllergenCode.NUTS,
     'hazelnut': AllergenCode.NUTS,
+    'hazelnuts': AllergenCode.NUTS,
     'walnut': AllergenCode.NUTS,
+    'walnuts': AllergenCode.NUTS,
+    'cashew': AllergenCode.NUTS,
+    'cashews': AllergenCode.NUTS,
+    'pecan': AllergenCode.NUTS,
+    'pecans': AllergenCode.NUTS,
     'peanuts': AllergenCode.PEANUTS,
     'peanut': AllergenCode.PEANUTS,
     'fish': AllergenCode.FISH,
     'crustaceans': AllergenCode.CRUSTACEANS,
     'crustacean': AllergenCode.CRUSTACEANS,
+    'shellfish': AllergenCode.CRUSTACEANS,
     'shrimp': AllergenCode.CRUSTACEANS,
     'shrimps': AllergenCode.CRUSTACEANS,
     'prawn': AllergenCode.CRUSTACEANS,
     'prawns': AllergenCode.CRUSTACEANS,
     'crab': AllergenCode.CRUSTACEANS,
+    'crabs': AllergenCode.CRUSTACEANS,
+    'lobster': AllergenCode.CRUSTACEANS,
     'soy': AllergenCode.SOY,
     'soya': AllergenCode.SOY,
+    'tofu': AllergenCode.SOY,
     'eggs': AllergenCode.EGGS,
     'egg': AllergenCode.EGGS,
     'mustard': AllergenCode.MUSTARD,
@@ -66,14 +77,41 @@ _ALLERGEN_EXACT_EN_ALIASES: dict[str, str] = {
 _ALLERGEN_PREFIX_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
     (AllergenCode.PEANUTS, ('арахіс', 'арахис', 'peanut')),
     (AllergenCode.SESAME, ('кунжут', 'сезам', 'тахіні', 'тахини', 'sesame')),
-    (AllergenCode.GLUTEN, ('глютен', 'пшениц', 'gluten')),
+    (AllergenCode.GLUTEN, ('глютен', 'пшениц', 'вівсянк', 'gluten')),
     (AllergenCode.LACTOSE, ('лактоз', 'молок', 'молочн', 'lactose')),
     (
         AllergenCode.NUTS,
-        ('горіх', 'орех', 'фісташ', 'фисташ', 'мигдал', 'миндал', 'пекан', 'кеш', 'фундук', 'волоськ', 'грецк'),
+        (
+            'горіх',
+            'орех',
+            'фісташ',
+            'фисташ',
+            'мигдал',
+            'миндал',
+            'пекан',
+            'кешʼю',
+            "кеш'ю",
+            'кеш’ю',
+            'кешю',
+            'фундук',
+            'волоськ',
+            'грецк',
+        ),
     ),
     (AllergenCode.FISH, ('риб', 'рыб')),
-    (AllergenCode.CRUSTACEANS, ('ракоподібн', 'ракообразн', 'креветк', 'краб', 'crustacean')),
+    (
+        AllergenCode.CRUSTACEANS,
+        (
+            'ракоподібн',
+            'ракообразн',
+            'кревет',
+            'краб',
+            'лобстер',
+            'омар',
+            'лангустин',
+            'crustacean',
+        ),
+    ),
     (AllergenCode.SOY, ('соєв', 'соев', 'соя', 'сої', 'сои', 'тофу', 'едамаме')),
     (AllergenCode.EGGS, ('яйц', 'яєч', 'яєц', 'яиц', 'яич')),
     (AllergenCode.MUSTARD, ('гірчиц', 'горчиц', 'mustard')),
@@ -81,39 +119,106 @@ _ALLERGEN_PREFIX_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
 )
 
 _ALLERGEN_SQL_TEXT_TERMS: dict[str, tuple[str, ...]] = {
-    AllergenCode.SESAME: ('кунжут', 'сезам', 'тахіні', 'sesame'),
-    AllergenCode.GLUTEN: ('глютен', 'gluten'),
-    AllergenCode.LACTOSE: ('лактоз', 'молок', 'lactose'),
-    AllergenCode.NUTS: ('горіх', 'орех', 'фісташ', 'мигдал', 'фундук'),
-    AllergenCode.PEANUTS: ('арахіс', 'арахис', 'peanuts'),
+    AllergenCode.SESAME: ('кунжут', 'сезам', 'тахіні', 'тахини', 'sesame', 'tahini'),
+    AllergenCode.GLUTEN: ('глютен', 'пшениц', 'вівсянк', 'gluten', 'wheat'),
+    AllergenCode.LACTOSE: ('лактоз', 'молок', 'молочн', 'lactose', 'milk', 'dairy'),
+    AllergenCode.NUTS: (
+        'горіх',
+        'орех',
+        'фісташ',
+        'фисташ',
+        'мигдал',
+        'миндал',
+        'фундук',
+        'пекан',
+        'кешʼю',
+        "кеш'ю",
+        'кеш’ю',
+        'кешю',
+        'волоськ',
+        'грецк',
+        'almond',
+        'pistachio',
+        'hazelnut',
+        'walnut',
+        'cashew',
+    ),
+    AllergenCode.PEANUTS: ('арахіс', 'арахис', 'peanut'),
     AllergenCode.FISH: ('риб', 'рыб', 'fish'),
-    AllergenCode.CRUSTACEANS: ('ракоподібн', 'креветк', 'краб', 'crustaceans'),
-    AllergenCode.SOY: ('соя', 'соєв'),
-    AllergenCode.EGGS: ('яйц', 'яєч', 'яиц', 'eggs'),
+    AllergenCode.CRUSTACEANS: (
+        'ракоподібн',
+        'ракообразн',
+        'кревет',
+        'краб',
+        'crustacean',
+        'shrimp',
+        'crab',
+    ),
+    AllergenCode.SOY: ('соя', 'соєв', 'соев', 'soy'),
+    AllergenCode.EGGS: ('яйц', 'яєч', 'яєц', 'яиц', 'яич', 'egg'),
     AllergenCode.MUSTARD: ('гірчиц', 'горчиц', 'mustard'),
     AllergenCode.CELERY: ('селер', 'сельдере', 'celery'),
 }
 
+_SEAFOOD_PREFIXES: tuple[str, ...] = ('морепродукт', 'seafood')
+_SEAFOOD_SQL_TEXT_TERMS: tuple[str, ...] = ('морепродукт', 'молюск', 'кревет', 'краб', 'гребін')
+
 _LEADING_NEGATION_RE = re.compile(r'^(?:без|without|no)\s+', re.IGNORECASE)
+_ALLERGEN_SPLIT_RE = re.compile(r'[,;]+')
 _PREGNANCY_PHRASE_RE = re.compile(
-    r'(?:(?:^|[\s,;(/])(?:для|for)\s+)?(?:вагітн[а-яіїєґ]*|беремен[а-яё]*|pregnan[a-z]*(?:\s+(?:women|woman|safe))?)',
-    re.IGNORECASE,
-)
-_RAW_FISH_EXCLUSION_RE = re.compile(
-    r'(?:^|[\s,;(/])(?:без\s+(?:сирої|сырой)\s+(?:риби|рыбы)|without\s+raw\s+fish|no\s+raw\s+fish)',
+    r'(?P<neg>(?:^|[\s,;(/])(?:не|not)\s+)?'
+    r'(?:(?:^|[\s,;(/])(?:для|for)\s+)?'
+    r'(?:вагітн[а-яіїєґ]*|беремен[а-яё]*|pregnan[a-z]*(?:\s+(?:women|woman|safe))?)',
     re.IGNORECASE,
 )
 _COMPOUND_ALLERGEN_FREE_RE = re.compile(
     r'\b(?P<word>безглютен[а-яіїєґё]*|безлактоз[а-яіїєґё]*|gluten[\s-]free|lactose[\s-]free|dairy[\s-]free|sesame[\s-]free|nut[\s-]free|peanut[\s-]free|egg[\s-]free|soy[\s-]free)\b',
     re.IGNORECASE,
 )
-_NEGATED_ALLERGEN_CLAUSE_RE = re.compile(
-    r'(?:^|[\s,;(/])(?:без|without|no)\s+'
-    r'(?P<items>(?:(?:без|without|no)\s+)?[a-zа-яіїєґёъыэʼ\'`-]+'
-    r'(?:\s*(?:,|та|і|и|and)\s*(?:(?:без|without|no)\s+)?[a-zа-яіїєґёъыэʼ\'`-]+)*)',
+_NEGATION_START_RE = re.compile(
+    r'(?:^|(?<=[\s,;(/]))(?:без|without|no)\s+',
     re.IGNORECASE,
 )
-_CLAUSE_ITEM_SPLIT_RE = re.compile(r'\s*(?:,|\b(?:та|і|и|and)\b)\s*', re.IGNORECASE)
+_RAW_FISH_PREFIX_RE = re.compile(
+    r'^(?:(?:сиро[їй]|сырой)\s+(?:риб[а-яіїєґ]*|рыб[а-яё]*)|raw\s+fish)\b',
+    re.IGNORECASE,
+)
+_CLAUSE_WORD_RE = re.compile(r"^[0-9a-zа-яіїєґёъыэʼ'`-]+", re.IGNORECASE)
+_CLAUSE_SEP_RE = re.compile(
+    r'^(?P<sep>\s*,\s*|\s+(?:та|і|и|and)\s+)(?P<neg>(?:без|without|no)\s+)?',
+    re.IGNORECASE,
+)
+_NEGATION_STOP_WORDS = frozenset({
+    'але',
+    'но',
+    'проте',
+    'однак',
+    'but',
+    'з',
+    'із',
+    'зі',
+    'с',
+    'со',
+    'with',
+    'для',
+    'for',
+    'не',
+    'not',
+    'на',
+    'у',
+    'в',
+    'до',
+    'від',
+    'от',
+    'по',
+    'про',
+    'під',
+    'под',
+    'in',
+    'on',
+    'at',
+    'under',
+})
 
 
 @dataclass(frozen=True)
@@ -125,7 +230,10 @@ class ParsedDishQueryConstraints:
 
 
 def resolve_allergen_code(raw: str) -> str | None:
-    cleaned = _LEADING_NEGATION_RE.sub('', str(raw or '').strip().casefold()).strip()
+    raw_str = str(raw or '').strip()
+    if not raw_str or ',' in raw_str or ';' in raw_str:
+        return None
+    cleaned = _LEADING_NEGATION_RE.sub('', raw_str.casefold()).strip()
     if not cleaned:
         return None
     if cleaned in VALID_ALLERGEN_CODES:
@@ -147,15 +255,22 @@ def resolve_allergen_exclusion_filters(
     if not exclude_allergens:
         return codes, text_terms
     for raw in exclude_allergens:
-        cleaned = _LEADING_NEGATION_RE.sub('', str(raw or '').strip()).strip()
-        if not cleaned:
-            continue
-        code = resolve_allergen_code(cleaned)
-        if code is not None:
-            codes.add(code)
-            text_terms.update(_ALLERGEN_SQL_TEXT_TERMS.get(code, ()))
-        else:
-            text_terms.add(cleaned)
+        for segment in _ALLERGEN_SPLIT_RE.split(str(raw or '')):
+            cleaned = _LEADING_NEGATION_RE.sub('', segment.strip()).strip()
+            if not cleaned:
+                continue
+            lowered = cleaned.casefold()
+            if any(lowered.startswith(prefix) for prefix in _SEAFOOD_PREFIXES):
+                codes.add(AllergenCode.CRUSTACEANS)
+                text_terms.update(_ALLERGEN_SQL_TEXT_TERMS.get(AllergenCode.CRUSTACEANS, ()))
+                text_terms.update(_SEAFOOD_SQL_TEXT_TERMS)
+                continue
+            code = resolve_allergen_code(cleaned)
+            if code is not None:
+                codes.add(code)
+                text_terms.update(_ALLERGEN_SQL_TEXT_TERMS.get(code, ()))
+            else:
+                text_terms.add(cleaned)
     return codes, text_terms
 
 
@@ -178,6 +293,95 @@ def _resolve_compound_free_allergen(word: str) -> str | None:
     return None
 
 
+def _consume_negated_item(text: str, pos: int) -> tuple[str | None, int, bool]:
+    raw_fish_match = _RAW_FISH_PREFIX_RE.match(text[pos:])
+    if raw_fish_match:
+        return raw_fish_match.group(0), pos + raw_fish_match.end(), True
+    word_match = _CLAUSE_WORD_RE.match(text[pos:])
+    if not word_match:
+        return None, pos, False
+    word = word_match.group(0)
+    if word.casefold() in _NEGATION_STOP_WORDS:
+        return None, pos, False
+    return word, pos + word_match.end(), False
+
+
+def _strip_negated_allergen_clauses(
+    text: str,
+) -> tuple[str, set[str], bool]:
+    excluded_codes: set[str] = set()
+    exclude_raw_fish = False
+    out_parts: list[str] = []
+    cursor = 0
+    length = len(text)
+
+    while cursor < length:
+        start_match = _NEGATION_START_RE.search(text, cursor)
+        if not start_match:
+            out_parts.append(text[cursor:])
+            break
+
+        clause_start = start_match.start()
+        pos = start_match.end()
+        first_item, next_pos, is_raw_fish = _consume_negated_item(text, pos)
+        if first_item is None:
+            out_parts.append(text[cursor : start_match.end()])
+            cursor = start_match.end()
+            continue
+
+        clause_codes: set[str] = set()
+        clause_raw_fish = False
+        if is_raw_fish:
+            clause_raw_fish = True
+        else:
+            code = resolve_allergen_code(first_item)
+            if code is not None:
+                clause_codes.add(code)
+            elif any(first_item.casefold().startswith(p) for p in _SEAFOOD_PREFIXES):
+                clause_codes.add(AllergenCode.CRUSTACEANS)
+
+        pos = next_pos
+        while pos < length:
+            sep_match = _CLAUSE_SEP_RE.match(text[pos:])
+            if not sep_match:
+                break
+            after_sep = pos + sep_match.end()
+            has_explicit_neg = bool(sep_match.group('neg'))
+            is_comma_sep = ',' in sep_match.group('sep')
+            item, item_end, item_is_raw_fish = _consume_negated_item(text, after_sep)
+            if item is None:
+                break
+            item_code = None if item_is_raw_fish else resolve_allergen_code(item)
+            item_is_seafood = (
+                not item_is_raw_fish
+                and item_code is None
+                and any(item.casefold().startswith(p) for p in _SEAFOOD_PREFIXES)
+            )
+            if is_comma_sep and not (
+                has_explicit_neg or item_is_raw_fish or item_code is not None or item_is_seafood
+            ):
+                break
+            if item_is_raw_fish:
+                clause_raw_fish = True
+            elif item_code is not None:
+                clause_codes.add(item_code)
+            elif item_is_seafood:
+                clause_codes.add(AllergenCode.CRUSTACEANS)
+            pos = item_end
+
+        if clause_codes or clause_raw_fish:
+            excluded_codes.update(clause_codes)
+            exclude_raw_fish = exclude_raw_fish or clause_raw_fish
+            out_parts.append(text[cursor:clause_start])
+            out_parts.append(' ')
+            cursor = pos
+        else:
+            out_parts.append(text[cursor:pos])
+            cursor = pos
+
+    return ''.join(out_parts), excluded_codes, exclude_raw_fish
+
+
 def extract_query_safety_constraints(query: str) -> ParsedDishQueryConstraints:
     text = str(query or '').strip()
     if not text:
@@ -189,17 +393,17 @@ def extract_query_safety_constraints(query: str) -> ParsedDishQueryConstraints:
         )
 
     safe_for_pregnancy: bool | None = None
-    exclude_raw_fish = False
     excluded_codes: set[str] = set()
     working = text
 
-    if _PREGNANCY_PHRASE_RE.search(working):
+    def _replace_pregnancy(match: re.Match[str]) -> str:
+        nonlocal safe_for_pregnancy
+        if match.group('neg'):
+            return match.group(0)
         safe_for_pregnancy = True
-        working = _PREGNANCY_PHRASE_RE.sub(' ', working)
+        return ' '
 
-    if _RAW_FISH_EXCLUSION_RE.search(working):
-        exclude_raw_fish = True
-        working = _RAW_FISH_EXCLUSION_RE.sub(' ', working)
+    working = _PREGNANCY_PHRASE_RE.sub(_replace_pregnancy, working)
 
     def _replace_compound(match: re.Match[str]) -> str:
         code = _resolve_compound_free_allergen(match.group('word'))
@@ -210,29 +414,11 @@ def extract_query_safety_constraints(query: str) -> ParsedDishQueryConstraints:
 
     working = _COMPOUND_ALLERGEN_FREE_RE.sub(_replace_compound, working)
 
-    def _replace_negated_clause(match: re.Match[str]) -> str:
-        raw_items = [
-            part.strip()
-            for part in _CLAUSE_ITEM_SPLIT_RE.split(match.group('items'))
-            if part.strip()
-        ]
-        matched_codes: list[str] = []
-        remaining_items: list[str] = []
-        for item in raw_items:
-            code = resolve_allergen_code(item)
-            if code is not None:
-                matched_codes.append(code)
-            else:
-                remaining_items.append(item)
-        if not matched_codes:
-            return match.group(0)
-        excluded_codes.update(matched_codes)
-        if remaining_items:
-            return ' ' + ' '.join(remaining_items)
-        return ' '
+    working, clause_codes, exclude_raw_fish = _strip_negated_allergen_clauses(working)
+    excluded_codes.update(clause_codes)
 
-    working = _NEGATED_ALLERGEN_CLAUSE_RE.sub(_replace_negated_clause, working)
-    cleaned_query = ' '.join(working.strip(' ,;()/-').split())
+    cleaned_query = re.sub(r'\s+([,;])', r'\1', working)
+    cleaned_query = ' '.join(cleaned_query.strip(' ,;()/-').split())
     return ParsedDishQueryConstraints(
         cleaned_query=cleaned_query,
         safe_for_pregnancy=safe_for_pregnancy,
@@ -846,9 +1032,9 @@ def search_dishes_for_agent(
     parsed = extract_query_safety_constraints(query)
     effective_query = parsed.cleaned_query
     effective_safe_for_pregnancy = (
-        safe_for_pregnancy
-        if safe_for_pregnancy is not None
-        else parsed.safe_for_pregnancy
+        True
+        if (safe_for_pregnancy is True or parsed.safe_for_pregnancy is True)
+        else None
     )
     merged_exclude_allergens: list[str] = list(exclude_allergens or [])
     for code in parsed.exclude_allergens:
@@ -978,30 +1164,63 @@ def calculate_promotion_discount(
     return Decimal('0.00')
 
 
+def _is_promotion_scope_eligible(
+    promo: Promotion,
+    cart_dish_ids: set[int],
+    cart_category_ids: set[int],
+) -> bool:
+    raw_cats = list(promo.applicable_categories.all())
+    raw_dishes = list(promo.applicable_dishes.all())
+    if not raw_cats and not raw_dishes:
+        return True
+    active_cat_ids = {cat.id for cat in raw_cats if cat.is_active}
+    avail_dish_ids = {
+        dish.id
+        for dish in raw_dishes
+        if dish.is_available and dish.category.is_active
+    }
+    return bool(
+        avail_dish_ids.intersection(cart_dish_ids)
+        or active_cat_ids.intersection(cart_category_ids)
+    )
+
+
 def get_active_promotions_for_agent(
     *,
     cart_total: Decimal | float | int | str | None = None,
+    cart_dish_ids: Collection[int] | None = None,
+    cart_category_ids: Collection[int] | None = None,
     now: datetime | None = None,
 ) -> list[dict[str, Any]]:
     resolved_total = Decimal('0.00')
     if cart_total is not None:
         parsed_total = _parse_decimal_bound(cart_total)
         if parsed_total is not None and parsed_total > Decimal('0.00'):
-            resolved_total = parsed_total.quantize(_CENT, rounding=ROUND_HALF_UP)
+            resolved_total = parsed_total
+
+    has_cart_scope = cart_dish_ids is not None or cart_category_ids is not None
+    dish_id_set = set(cart_dish_ids or ())
+    category_id_set = set(cart_category_ids or ())
 
     active_promotions = get_active_promotions(now=now)
-    return [
-        {
+    results: list[dict[str, Any]] = []
+    for promo in active_promotions:
+        amount_ok = resolved_total >= promo.min_order_amount
+        scope_ok = (
+            _is_promotion_scope_eligible(promo, dish_id_set, category_id_set)
+            if has_cart_scope
+            else True
+        )
+        results.append({
             'id': promo.id,
             'title': promo.title,
             'description': promo.description,
             'promo_type': promo.promo_type,
             'discount_value': float(promo.discount_value),
             'min_order_amount': float(promo.min_order_amount),
-            'eligible_now': resolved_total >= promo.min_order_amount,
-        }
-        for promo in active_promotions
-    ]
+            'eligible_now': amount_ok and scope_ok,
+        })
+    return results
 
 
 def _match_hero_dishes(hero_dishes: list[dict[str, Any]], db_dishes: list[Dish]) -> None:

@@ -931,6 +931,7 @@ class MenuIntelligenceAndRagTest(TestCase):
         self.assertEqual(empty_faq['faqs'], [])
 
         self.assertIn('error', execute_agent_tool('search_dishes', {'max_price': True}))
+        self.assertIn('error', execute_agent_tool('search_dishes', {'max_price': -5}))
         self.assertIn('error', execute_agent_tool('search_dishes', {'max_price': 'NaN'}))
         self.assertIn('error', execute_agent_tool('search_dishes', {'is_vegan': 'maybe'}))
         self.assertIn('error', execute_agent_tool('search_dishes', {'safe_for_pregnancy': 123}))
@@ -1000,16 +1001,286 @@ class MenuIntelligenceAndRagTest(TestCase):
                 self.assertGreaterEqual(faq_res['count'], 1)
                 self.assertEqual(faq_res['faqs'][0]['id'], faq_delivery.id)
 
-        malformed_resp = MagicMock()
-        malformed_resp.json.return_value = {'embeddings': [{'values': [float('nan')] * 8}]}
-        with (
-            override_settings(is_testing=False),
-            patch.dict(os.environ, env_real, clear=True),
-            patch('support.vector_search.httpx.post', return_value=malformed_resp),
-        ):
-            self.assertIsNone(get_embedding('піца'))
-            faqs_after_nan = get_faq_answers('вартість доставки')
-            self.assertEqual(faqs_after_nan[0]['id'], faq_delivery.id)
+        malformed_payloads = [
+            {'embeddings': [{'values': [float('nan')] * EMBEDDING_DIM}]},
+            {'embeddings': [{'values': [1.0, 2.0, 3.0]}]},
+            {'embeddings': [{'values': [0.0] * EMBEDDING_DIM}]},
+        ]
+        for payload in malformed_payloads:
+            malformed_resp = MagicMock()
+            malformed_resp.json.return_value = payload
+            with (
+                override_settings(is_testing=False),
+                patch.dict(os.environ, env_real, clear=True),
+                patch('support.vector_search.httpx.post', return_value=malformed_resp),
+            ):
+                self.assertIsNone(get_embedding('піца'))
+                faqs_after_bad = get_faq_answers('вартість доставки')
+                self.assertEqual(faqs_after_bad[0]['id'], faq_delivery.id)
+
+        from support.vector_search import _rank_dishes_vector, _rank_faqs_vector
+
+        with patch('support.vector_search.connection') as mock_conn:
+            mock_conn.vendor = 'postgresql'
+            self.assertEqual(
+                _rank_dishes_vector(
+                    Dish.objects.all(), [0.0] * EMBEDDING_DIM, limit=5, max_distance=0.65
+                ),
+                ([], {}),
+            )
+            self.assertEqual(
+                _rank_dishes_vector(
+                    Dish.objects.all(), [1.0, 2.0, 3.0], limit=5, max_distance=0.65
+                ),
+                ([], {}),
+            )
+            self.assertEqual(
+                _rank_faqs_vector([0.0] * EMBEDDING_DIM, limit=5, max_distance=0.65),
+                ([], {}),
+            )
+
+    def test_ac24_safe_for_pregnancy_false_never_inverts_or_breaks_pregnancy_query(self) -> None:
+        pregnant_with_false_flag = execute_agent_tool(
+            'search_dishes',
+            {
+                'query': 'ролл для беременной без кунжута',
+                'safe_for_pregnancy': False,
+            },
+        )
+        self.assertNotIn('error', pregnant_with_false_flag)
+        returned_ids = {d['id'] for d in pregnant_with_false_flag['dishes']}
+        self.assertEqual(returned_ids, {self.roll_safe_tempura.id, self.roll_safe_baked.id})
+        for dish_dto in pregnant_with_false_flag['dishes']:
+            self.assertTrue(dish_dto['safe_for_pregnancy'])
+            self.assertFalse(dish_dto['contains_raw_fish'])
+            self.assertNotIn(AllergenCode.SESAME, dish_dto['allergen_codes'])
+
+        pizza_with_false_flag = execute_agent_tool(
+            'search_dishes',
+            {
+                'query': 'піца',
+                'safe_for_pregnancy': False,
+            },
+        )
+        self.assertNotIn('error', pizza_with_false_flag)
+        pizza_ids = {d['id'] for d in pizza_with_false_flag['dishes']}
+        self.assertIn(self.vegan_pizza.id, pizza_ids)
+
+    def test_adversarial_query_constraints_and_comma_allergen_lists(self) -> None:
+        parsed_onion_sesame = extract_query_safety_constraints(
+            'піца без цибулі та без кунжуту'
+        )
+        self.assertEqual(parsed_onion_sesame.exclude_allergens, (AllergenCode.SESAME,))
+        self.assertEqual(parsed_onion_sesame.cleaned_query, 'піца')
+
+        parsed_avocado_nuts = extract_query_safety_constraints(
+            'рол без авокадо та горіхів'
+        )
+        self.assertEqual(parsed_avocado_nuts.exclude_allergens, (AllergenCode.NUTS,))
+        self.assertEqual(parsed_avocado_nuts.cleaned_query, 'рол')
+
+        parsed_contrast = extract_query_safety_constraints(
+            'рол без кунжуту, але з лососем для вагітної'
+        )
+        self.assertTrue(parsed_contrast.safe_for_pregnancy)
+        self.assertEqual(parsed_contrast.exclude_allergens, (AllergenCode.SESAME,))
+        self.assertIn('лососем', parsed_contrast.cleaned_query)
+
+        parsed_spicy = extract_query_safety_constraints('рол без кунжуту, гострий')
+        self.assertEqual(parsed_spicy.exclude_allergens, (AllergenCode.SESAME,))
+        self.assertIn('гострий', parsed_spicy.cleaned_query)
+
+        parsed_raw_then_sesame = extract_query_safety_constraints(
+            'рол без сирої риби та кунжуту'
+        )
+        self.assertTrue(parsed_raw_then_sesame.exclude_raw_fish)
+        self.assertEqual(parsed_raw_then_sesame.exclude_allergens, (AllergenCode.SESAME,))
+        self.assertEqual(parsed_raw_then_sesame.cleaned_query, 'рол')
+
+        parsed_sesame_then_raw = extract_query_safety_constraints(
+            'рол без кунжуту та сирої риби'
+        )
+        self.assertTrue(parsed_sesame_then_raw.exclude_raw_fish)
+        self.assertEqual(parsed_sesame_then_raw.exclude_allergens, (AllergenCode.SESAME,))
+        self.assertEqual(parsed_sesame_then_raw.cleaned_query, 'рол')
+
+        parsed_shrimp = extract_query_safety_constraints('рол без креветок')
+        self.assertEqual(parsed_shrimp.exclude_allergens, (AllergenCode.CRUSTACEANS,))
+        self.assertEqual(parsed_shrimp.cleaned_query, 'рол')
+
+        parsed_cashback = extract_query_safety_constraints('піца без кешбеку')
+        self.assertEqual(parsed_cashback.exclude_allergens, ())
+
+        parsed_cashew = extract_query_safety_constraints('піца без кешʼю')
+        self.assertEqual(parsed_cashew.exclude_allergens, (AllergenCode.NUTS,))
+
+        comma_res = execute_agent_tool(
+            'search_dishes',
+            {'exclude_allergens': ['sesame, nuts']},
+        )
+        comma_ids = {d['id'] for d in comma_res['dishes']}
+        self.assertNotIn(self.roll_sesame_eel.id, comma_ids)
+        self.assertNotIn(self.roll_sesame_code_only.id, comma_ids)
+        self.assertNotIn(self.vegan_pizza.id, comma_ids)
+        self.assertIn(self.roll_safe_tempura.id, comma_ids)
+
+        oat_drink = Dish.objects.create(
+            category=self.cat_drinks,
+            title='Чай Масала Вівсяний',
+            slug='chai-masala-oat-test',
+            price=Decimal('135.00'),
+            weight_grams=350,
+            calories=160,
+            allergens='Вівсянка',
+            allergen_codes=[],
+            is_available=True,
+        )
+        no_gluten_ids = {d.id for d in filter_dishes(exclude_allergens=['gluten'])}
+        self.assertNotIn(oat_drink.id, no_gluten_ids)
+
+    def test_cross_lingual_lexical_search_for_dishes_and_faq_under_api_outage(self) -> None:
+        cat_en = Category.objects.create(
+            name='Sushi',
+            slug='sushi-en-test',
+            display_order=10,
+            is_active=True,
+        )
+        baked_en_roll = Dish.objects.create(
+            category=cat_en,
+            title='Baked Salmon Roll',
+            slug='baked-salmon-roll-en',
+            description='Warm baked salmon with avocado and cucumber',
+            ingredients='rice, nori, baked salmon, avocado, cucumber',
+            price=Decimal('320.00'),
+            weight_grams=280,
+            calories=490,
+            allergens='Fish',
+            allergen_codes=[AllergenCode.FISH],
+            contains_raw_fish=False,
+            safe_for_pregnancy=True,
+            is_available=True,
+            embedding=None,
+        )
+        chicken_en = Dish.objects.create(
+            category=self.cat_pizza,
+            title='Crispy Truffle Chicken',
+            slug='crispy-truffle-chicken-en',
+            description='Crispy chicken fillet with truffle aioli',
+            ingredients='chicken fillet, bun, aioli',
+            price=Decimal('380.00'),
+            weight_grams=360,
+            calories=610,
+            allergen_codes=[AllergenCode.GLUTEN],
+            is_available=True,
+            embedding=None,
+        )
+        faq_pay = FAQKnowledge.objects.create(
+            question='Які способи оплати доступні?',
+            answer='Оплата онлайн карткою або готівкою курʼєру.',
+            category='Оплата',
+            is_active=True,
+            embedding=None,
+        )
+        faq_hours = FAQKnowledge.objects.create(
+            question='Які години роботи ресторану?',
+            answer='Працюємо щодня з 10:00 до 22:00.',
+            category='Графік роботи',
+            is_active=True,
+            embedding=None,
+        )
+
+        with patch('support.vector_search.get_embedding', return_value=None):
+            roll_hits = execute_agent_tool(
+                'search_dishes',
+                {'query': 'ролл для беременной без кунжута'},
+            )
+            self.assertIn(baked_en_roll.id, {d['id'] for d in roll_hits['dishes']})
+
+            eel_hits = execute_agent_tool('search_dishes', {'query': 'eel'})
+            self.assertIn(self.roll_sesame_eel.id, {d['id'] for d in eel_hits['dishes']})
+
+            shrimp_hits = execute_agent_tool('search_dishes', {'query': 'креветок'})
+            self.assertIn(
+                self.roll_safe_tempura.id, {d['id'] for d in shrimp_hits['dishes']}
+            )
+
+            chicken_hits = execute_agent_tool('search_dishes', {'query': 'курка'})
+            self.assertIn(chicken_en.id, {d['id'] for d in chicken_hits['dishes']})
+
+            ru_pay_faq = execute_agent_tool('get_faq_answer', {'query': 'способы оплаты'})
+            self.assertGreaterEqual(ru_pay_faq['count'], 1)
+            self.assertEqual(ru_pay_faq['faqs'][0]['id'], faq_pay.id)
+
+            ru_hours_faq = execute_agent_tool('get_faq_answer', {'query': 'время работы'})
+            self.assertGreaterEqual(ru_hours_faq['count'], 1)
+            self.assertEqual(ru_hours_faq['faqs'][0]['id'], faq_hours.id)
+
+            en_pay_faq = execute_agent_tool('get_faq_answer', {'query': 'payment methods'})
+            self.assertGreaterEqual(en_pay_faq['count'], 1)
+            self.assertEqual(en_pay_faq['faqs'][0]['id'], faq_pay.id)
+
+    def test_scoped_promotion_eligibility_and_exact_decimal_threshold(self) -> None:
+        now = datetime(2026, 11, 28, 12, 0, 0, tzinfo=UTC)
+        pizza_promo = Promotion.objects.create(
+            title='Знижка 15% на піцу від 600 грн',
+            slug='pizza-scoped-promo-test',
+            description='Діє лише на піцу від 600 грн.',
+            promo_type=PromoType.PERCENT,
+            discount_value=Decimal('15.00'),
+            min_order_amount=Decimal('600.00'),
+            is_active=True,
+        )
+        pizza_promo.applicable_categories.add(self.cat_pizza)
+
+        zero_min_pizza_promo = Promotion.objects.create(
+            title='Подарунок до будь-якої піци',
+            slug='pizza-zero-min-promo-test',
+            promo_type=PromoType.BUNDLE_GIFT,
+            discount_value=Decimal('0.00'),
+            min_order_amount=Decimal('0.00'),
+            is_active=True,
+        )
+        zero_min_pizza_promo.applicable_categories.add(self.cat_pizza)
+
+        almost_there = get_active_promotions_for_agent(
+            cart_total=Decimal('599.995'),
+            now=now,
+        )
+        almost_by_id = {item['id']: item for item in almost_there}
+        self.assertFalse(almost_by_id[pizza_promo.id]['eligible_now'])
+
+        req = self._make_request(self.user)
+        with patch('menu.selectors.timezone.now', return_value=now):
+            empty_cart_res = execute_agent_tool('get_active_promotions', {}, request=req)
+        empty_by_id = {item['id']: item for item in empty_cart_res['promotions']}
+        self.assertFalse(empty_by_id[zero_min_pizza_promo.id]['eligible_now'])
+
+        CartService.add_dish(req, self.roll_safe_tempura.id, quantity=2)
+        with patch('menu.selectors.timezone.now', return_value=now):
+            sushi_only_res = execute_agent_tool('get_active_promotions', {}, request=req)
+        sushi_by_id = {item['id']: item for item in sushi_only_res['promotions']}
+        self.assertFalse(sushi_by_id[pizza_promo.id]['eligible_now'])
+        self.assertFalse(sushi_by_id[zero_min_pizza_promo.id]['eligible_now'])
+
+        CartService.add_dish(req, self.vegan_pizza.id, quantity=1)
+        with patch('menu.selectors.timezone.now', return_value=now):
+            with_pizza_res = execute_agent_tool('get_active_promotions', {}, request=req)
+        with_pizza_by_id = {item['id']: item for item in with_pizza_res['promotions']}
+        self.assertTrue(with_pizza_by_id[pizza_promo.id]['eligible_now'])
+        self.assertTrue(with_pizza_by_id[zero_min_pizza_promo.id]['eligible_now'])
+
+        promo_admin = site._registry[Promotion]
+        naive_promo = Promotion(
+            title='Наївна дата',
+            slug='naive-dt-promo',
+            promo_type=PromoType.PERCENT,
+            discount_value=Decimal('5.00'),
+            min_order_amount=Decimal('0.00'),
+            is_active=True,
+            starts_at=datetime(2020, 1, 1, 0, 0, 0),
+            ends_at=datetime(2030, 1, 1, 0, 0, 0),
+        )
+        self.assertTrue(promo_admin.is_currently_active(naive_promo))
 
 
 class MenuIntelligencePropertyTests(HypothesisDjangoTestCase):
@@ -1267,22 +1538,16 @@ class MenuIntelligencePropertyTests(HypothesisDjangoTestCase):
         effective_excluded = set(exclude_allergens)
         if 'без кунжута' in query:
             effective_excluded.add(AllergenCode.SESAME)
-        effective_preg = (
-            safe_for_pregnancy
-            if safe_for_pregnancy is not None
-            else (True if 'беременной' in query else None)
-        )
+        effective_preg = safe_for_pregnancy is True or 'беременной' in query
 
         for item in results:
             db_dish = self.dishes_by_id[item['id']]
             self.assertTrue(db_dish.is_available)
             self.assertTrue(db_dish.category.is_active)
             self.assertTrue(effective_excluded.isdisjoint(set(db_dish.allergen_codes)))
-            if effective_preg is True:
+            if effective_preg:
                 self.assertTrue(db_dish.safe_for_pregnancy)
                 self.assertFalse(db_dish.contains_raw_fish)
-            elif effective_preg is False:
-                self.assertTrue(not db_dish.safe_for_pregnancy or db_dish.contains_raw_fish)
             if is_vegan is not None:
                 self.assertEqual(db_dish.is_vegan, is_vegan)
             if is_vegetarian is not None:

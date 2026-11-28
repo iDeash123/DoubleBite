@@ -141,24 +141,27 @@ def get_operator_display_name(user: Any) -> str:
     return str(getattr(user, 'email', '') or 'Адміністратор ресторану')
 
 _APOSTROPHES_RE = re.compile(r'[’ʼ`]')
-_WORD_RE = re.compile(r"[0-9a-zа-яіїєґ']+")
+_WORD_RE = re.compile(r"[0-9a-zа-яіїєґёъыэ']+")
 _FAQ_STOPWORDS = frozenset({
     'яка', 'які', 'який', 'яке', 'що', 'як', 'чи', 'де', 'коли', 'скільки',
     'хто', 'чому', 'куди', 'звідки', 'ви', 'вас', 'вам', 'ваші', 'ваша', 'ваше',
     'ваш', 'на', 'у', 'в', 'з', 'із', 'зі', 'до', 'від', 'за', 'по', 'про',
     'для', 'при', 'під', 'над', 'без', 'та', 'і', 'й', 'або', 'але', 'не',
     'це', 'є', 'буде', 'можна', 'треба', 'потрібно', 'скажіть', 'підкажіть',
+    'сколько', 'можно', 'ли', 'как', 'где', 'когда', 'какие', 'какая', 'какой',
+    'что', 'есть', 'или', 'вы', 'ваши', 'can', 'how', 'the', 'and',
+    'for', 'with',
 })
 _UKRAINIAN_SUFFIXES = (
     'енням', 'енню', 'ення', 'анням', 'анню', 'ання',
     'ості', 'істю', 'ість',
     'ами', 'ями', 'ою', 'ею', 'єю',
-    'ої', 'ій', 'ий', 'их', 'им',
-    'ом', 'ем', 'єм',
+    'ої', 'ій', 'ий', 'их', 'им', 'ый', 'ая', 'ое', 'ые', 'ых', 'ым',
+    'ом', 'ем', 'єм', 'ов',
     'ів', 'їв', 'ей', 'ень', 'ань',
     'ах', 'ях', 'ам', 'ям',
-    'єте', 'ємо', 'ють', 'уть', 'ати', 'яти', 'ити', 'іти',
-    'а', 'я', 'у', 'ю', 'и', 'і', 'ї', 'о', 'е', 'є',
+    'єте', 'ємо', 'ють', 'уть', 'ати', 'яти', 'ити', 'іти', 'ать', 'ить',
+    'а', 'я', 'у', 'ю', 'и', 'і', 'ї', 'о', 'е', 'є', 'ы',
 )
 
 
@@ -196,15 +199,20 @@ def _normalize_text(text: str) -> str:
 
 
 def _ukrainian_stem(word: str) -> str:
-    if len(word) < 4:
+    try:
+        from support.vector_search import stem_faq_token
+
+        return stem_faq_token(word)
+    except ImportError:
+        if len(word) < 4:
+            return word
+        for suffix in _UKRAINIAN_SUFFIXES:
+            if word.endswith(suffix):
+                stem = word[: -len(suffix)]
+                min_stem_len = 4 if len(suffix) == 1 and len(word) >= 5 else 3
+                if len(stem) >= min_stem_len:
+                    return stem
         return word
-    for suffix in _UKRAINIAN_SUFFIXES:
-        if word.endswith(suffix):
-            stem = word[: -len(suffix)]
-            min_stem_len = 4 if len(suffix) == 1 and len(word) >= 5 else 3
-            if len(stem) >= min_stem_len:
-                return stem
-    return word
 
 
 def _tokenize_with_stems(text: str) -> tuple[set[str], set[str]]:

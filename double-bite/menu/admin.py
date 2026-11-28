@@ -1,4 +1,5 @@
 import logging
+from datetime import UTC, datetime
 
 from config.transactions import schedule_on_commit
 from django.contrib import admin
@@ -241,14 +242,20 @@ class PromotionAdmin(admin.ModelAdmin):
     filter_horizontal = ('applicable_categories', 'applicable_dishes')
     actions = ('activate_promotions_action', 'deactivate_promotions_action')
 
+    @staticmethod
+    def _to_utc(dt: datetime) -> datetime:
+        if timezone.is_naive(dt):
+            return timezone.make_aware(dt, UTC)
+        return dt.astimezone(UTC)
+
     @admin.display(boolean=True, description='Активна зараз (UTC)')
     def is_currently_active(self, obj: Promotion) -> bool:
         if not obj.is_active:
             return False
-        now = timezone.now()
-        if obj.starts_at is not None and obj.starts_at > now:
+        now = timezone.now().astimezone(UTC)
+        if obj.starts_at is not None and self._to_utc(obj.starts_at) > now:
             return False
-        if obj.ends_at is not None and obj.ends_at <= now:
+        if obj.ends_at is not None and self._to_utc(obj.ends_at) <= now:
             return False
         return True
 

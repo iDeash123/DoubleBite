@@ -294,6 +294,8 @@ SUPPORT_AGENT_TOOLS: list[dict[str, Any]] = [
                 "(категорії: 'drinks', 'pizza', 'sushi', 'burgers', 'desserts', "
                 "'bowls-salads', 'sets'). Фільтри алергенів, вагітності, "
                 'веганства, ціни та калорійності виконуються строго в SQL. '
+                'Якщо у знайденої страви порожній склад (ingredients) при '
+                'запиті про тяжку алергію — порадь уточнити у оператора. '
                 'Обов’язково викликай цей інструмент при підборі страв!'
             ),
             'parameters': {
@@ -653,9 +655,10 @@ def _parse_exclude_allergens(raw: Any) -> tuple[list[str] | None, str | None]:
         for entry in raw:
             if not isinstance(entry, str):
                 return None, 'Некоректне значення exclude_allergens.'
-            cleaned = entry.strip()
-            if cleaned:
-                items.append(cleaned)
+            for part in re.split(r'[,;]', entry):
+                cleaned = part.strip()
+                if cleaned:
+                    items.append(cleaned)
         return items or None, None
     return None, 'Некоректне значення exclude_allergens.'
 
@@ -677,7 +680,7 @@ def _handle_search_dishes(arguments: dict[str, Any]) -> dict[str, Any]:
                 if isinstance(raw_max_price, Decimal)
                 else Decimal(str(raw_max_price))
             )
-            if not dec.is_finite():
+            if not dec.is_finite() or dec < Decimal('0.00'):
                 return {'error': 'Некоректне значення max_price.'}
             max_price = dec
         except (InvalidOperation, ValueError, TypeError):
@@ -745,6 +748,8 @@ def _handle_get_active_promotions(
 ) -> dict[str, Any]:
     raw_cart_total = arguments.get('cart_total')
     cart_total: Decimal | None = None
+    cart_dish_ids: set[int] | None = None
+    cart_category_ids: set[int] | None = None
     if raw_cart_total not in (None, ''):
         if isinstance(raw_cart_total, bool):
             return {'error': 'Некоректне значення cart_total.'}
@@ -761,11 +766,32 @@ def _handle_get_active_promotions(
             return {'error': 'Некоректне значення cart_total.'}
     elif request is not None:
         cart = CartService.get_cart(request)
-        cart_total = cart.total_amount if cart is not None else Decimal('0.00')
+        if cart is not None:
+            available_items = [
+                item
+                for item in cart.items.select_related('dish', 'dish__category').all()
+                if item.is_available
+            ]
+            cart_total = sum(
+                (item.total_price for item in available_items),
+                Decimal('0.00'),
+            )
+            cart_dish_ids = {item.dish_id for item in available_items}
+            cart_category_ids = {
+                item.dish.category_id for item in available_items if item.dish_id
+            }
+        else:
+            cart_total = Decimal('0.00')
+            cart_dish_ids = set()
+            cart_category_ids = set()
     else:
         cart_total = Decimal('0.00')
 
-    promotions = get_active_promotions_for_agent(cart_total=cart_total)
+    promotions = get_active_promotions_for_agent(
+        cart_total=cart_total,
+        cart_dish_ids=cart_dish_ids,
+        cart_category_ids=cart_category_ids,
+    )
     return {
         'count': len(promotions),
         'promotions': promotions,
