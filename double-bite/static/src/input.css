@@ -234,6 +234,11 @@
   .desk-safe-bottom {
     padding-bottom: max(0.875rem, env(safe-area-inset-bottom, 0px));
   }
+
+  .chat-auto-textarea {
+    field-sizing: content;
+    height: auto;
+  }
 }
 
 [x-cloak] {

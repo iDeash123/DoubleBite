@@ -59,10 +59,14 @@ window.__formatMarkdown = function(text) {
     offHoursNotice: '',
     lastMessageId: 0,
     confirmResetOpen: false,
+    expanded: false,
     input: '',
     loading: false,
+    streaming: false,
     escalating: false,
     resetting: false,
+    isNearBottom: true,
+    hasUnreadBelow: false,
     pollTimer: null,
     pollAbortController: null,
     pollingInFlight: false,
@@ -79,6 +83,79 @@ window.__formatMarkdown = function(text) {
     messages: [],
     get isResolved() {
       return this.status === 'RESOLVED';
+    },
+    get hasUserMessages() {
+      return this.messages.some(m => m.role === 'user' || m.sender === 'user');
+    },
+    get showQuickChips() {
+      return !this.isEscalated && !this.isResolved && !this.hasUserMessages;
+    },
+    readExpandedPref() {
+      try {
+        if (typeof sessionStorage !== 'undefined' && sessionStorage) {
+          return sessionStorage.getItem('db_chat_expanded') === '1';
+        }
+      } catch (e) {}
+      return false;
+    },
+    toggleExpanded() {
+      this.expanded = !this.expanded;
+      try {
+        if (typeof sessionStorage !== 'undefined' && sessionStorage) {
+          sessionStorage.setItem('db_chat_expanded', this.expanded ? '1' : '0');
+        }
+      } catch (e) {}
+    },
+    autoResizeInput() {
+      const el = this.$refs && this.$refs.chatInput;
+      if (!el || !el.style) return;
+      if (
+        typeof CSS !== 'undefined' &&
+        CSS &&
+        typeof CSS.supports === 'function' &&
+        CSS.supports('field-sizing', 'content')
+      ) {
+        el.style.height = '';
+        return;
+      }
+      el.style.height = 'auto';
+      const maxHeight = 112;
+      const nextHeight = Math.min(el.scrollHeight || 44, maxHeight);
+      el.style.height = Math.max(44, nextHeight) + 'px';
+    },
+    resetInputHeight() {
+      this.$nextTick(() => {
+        const el = this.$refs && this.$refs.chatInput;
+        if (!el || !el.style) return;
+        el.style.height = '';
+      });
+    },
+    handleInputKeydown(event) {
+      if (!event) return;
+      if (event.key === 'Enter' && !event.shiftKey) {
+        if (typeof event.preventDefault === 'function') {
+          event.preventDefault();
+        }
+        if (event.isComposing || event.keyCode === 229) {
+          return;
+        }
+        this.sendMessage();
+      }
+    },
+    computeNearBottom(el) {
+      if (!el) return true;
+      const sh = typeof el.scrollHeight === 'number' ? el.scrollHeight : 0;
+      const st = typeof el.scrollTop === 'number' ? el.scrollTop : 0;
+      const ch = typeof el.clientHeight === 'number' ? el.clientHeight : 0;
+      if (ch <= 0) return true;
+      return (sh - st - ch) <= 64;
+    },
+    handleMessagesScroll() {
+      const c = this.$refs && this.$refs.msgContainer;
+      this.isNearBottom = this.computeNearBottom(c);
+      if (this.isNearBottom) {
+        this.hasUnreadBelow = false;
+      }
     },
     getCsrfToken() {
       let token = document.querySelector('[name=csrfmiddlewaretoken]')?.value || '';
@@ -114,18 +191,48 @@ window.__formatMarkdown = function(text) {
         cartUpdated: false
       };
     },
-    scrollToBottom() {
+    scrollToBottom(force = false) {
+      if (force) {
+        this.isNearBottom = true;
+        this.hasUnreadBelow = false;
+        this.$nextTick(() => {
+          const c = this.$refs && this.$refs.msgContainer;
+          if (c) c.scrollTop = c.scrollHeight;
+        });
+        return;
+      }
+      if (!this.isNearBottom) {
+        this.hasUnreadBelow = true;
+        return;
+      }
       this.$nextTick(() => {
-        const c = this.$refs.msgContainer;
-        if (c) c.scrollTop = c.scrollHeight;
+        const c = this.$refs && this.$refs.msgContainer;
+        if (c && this.isNearBottom) {
+          c.scrollTop = c.scrollHeight;
+          this.hasUnreadBelow = false;
+        }
       });
+    },
+    stopStreaming() {
+      if (!this.streaming && !this.abortController) return;
+      this.abortActiveStream();
     },
     abortActiveStream() {
       if (this.abortController) {
         this.abortController.abort();
         this.abortController = null;
       }
+      if (this.streamingAssistantKey) {
+        const idx = this.messages.findIndex(m => m._key === this.streamingAssistantKey);
+        if (idx !== -1) {
+          const target = this.messages[idx];
+          if (!String(target.content || '').trim() && !target.error && !target.cartUpdated) {
+            this.messages.splice(idx, 1);
+          }
+        }
+      }
       this.streamingAssistantKey = null;
+      this.streaming = false;
       this.loading = false;
     },
     abortActivePoll() {
@@ -438,7 +545,8 @@ window.__formatMarkdown = function(text) {
       ) {
         this.loadHistory();
       }
-      this.scrollToBottom();
+      this.scrollToBottom(true);
+      this.$nextTick(() => this.autoResizeInput());
     },
     closeChat() {
       this.confirmResetOpen = false;
@@ -493,7 +601,7 @@ window.__formatMarkdown = function(text) {
       }
     },
     async loadHistory() {
-      const defaultWelcome = 'Вітаю! Я інтелектуальний помічник Double Bite на базі Gemini AI. Допоможу обрати авторські ресторанні страви, врахувати індивідуальні вподобання чи алергени, або дізнатися деталі щодо доставки.';
+      const defaultWelcome = 'Вітаю! Я інтелектуальний помічник Double Bite. Допоможу обрати страви, врахувати алергени чи КБЖУ, оформити замовлення або перевірити його статус.';
       try {
         const res = await fetch('/support/chat/history/', { cache: 'no-store' });
         if (res.ok) {
@@ -510,7 +618,7 @@ window.__formatMarkdown = function(text) {
           } else {
             this.stopRealtime();
           }
-          this.scrollToBottom();
+          this.scrollToBottom(true);
           return true;
         } else if (this.messages.length === 0) {
           this.messages = [this.makeWelcomeMsg(defaultWelcome)];
@@ -523,6 +631,7 @@ window.__formatMarkdown = function(text) {
       return false;
     },
     async init() {
+      this.expanded = this.readExpandedPref();
       this.visibilityHandler = () => {
         if (document.hidden) {
           this.stopRealtime();
@@ -570,8 +679,10 @@ window.__formatMarkdown = function(text) {
       };
       this.messages.push(userMsg);
       this.input = '';
+      this.resetInputHeight();
       this.loading = true;
-      this.scrollToBottom();
+      this.streaming = true;
+      this.scrollToBottom(true);
 
       let cartMutated = false;
       let escalatedInStream = false;
@@ -646,8 +757,16 @@ window.__formatMarkdown = function(text) {
 
           let buffer = '';
           while (true) {
+            if (controller.signal.aborted) {
+              if (typeof reader.cancel === 'function') {
+                try {
+                  await reader.cancel();
+                } catch (err) {}
+              }
+              break;
+            }
             const { done, value } = await reader.read();
-            if (done) break;
+            if (done || controller.signal.aborted) break;
             buffer += decoder.decode(value, { stream: true });
             const lines = buffer.split('\n');
             buffer = lines.pop() || '';
@@ -655,12 +774,14 @@ window.__formatMarkdown = function(text) {
             for (const line of lines) {
               processEventLine(line.trim());
             }
-            this.scrollToBottom();
+            this.scrollToBottom(false);
           }
 
-          const remaining = (buffer + decoder.decode()).trim();
-          if (remaining) {
-            processEventLine(remaining);
+          if (!controller.signal.aborted) {
+            const remaining = (buffer + decoder.decode()).trim();
+            if (remaining) {
+              processEventLine(remaining);
+            }
           }
           if (escalatedInStream) {
             const synced = await this.loadHistory();
@@ -709,6 +830,7 @@ window.__formatMarkdown = function(text) {
           if (res.status === 409 && errData && errData.is_escalated) {
             this.isEscalated = true;
             this.status = errData.status || 'ESCALATED';
+            this.streaming = false;
             await this.sendOperatorMessage(query, userMsg);
           } else {
             this.messages.push({
@@ -746,16 +868,18 @@ window.__formatMarkdown = function(text) {
         if (this.abortController === controller) {
           this.abortController = null;
           this.streamingAssistantKey = null;
+          this.streaming = false;
           this.loading = false;
         }
         if (!escalatedInStream && this.shouldStreamSse() && !this.eventSource && !this.pollTimer) {
           this.startRealtime(false);
         }
-        this.scrollToBottom();
+        this.scrollToBottom(false);
       }
     },
     async sendOperatorMessage(query, existingUserMsg = null) {
       this.abortActivePoll();
+      this.streaming = false;
       const msgKey = existingUserMsg && existingUserMsg._key
         ? existingUserMsg._key
         : ('tmp-' + (++this.msgKeySeq));
@@ -772,9 +896,10 @@ window.__formatMarkdown = function(text) {
           cartUpdated: false
         });
         this.input = '';
+        this.resetInputHeight();
       }
       this.loading = true;
-      this.scrollToBottom();
+      this.scrollToBottom(true);
 
       const removeOptimistic = () => {
         const ownIdx = this.messages.findIndex(m => m._key === msgKey);
@@ -835,10 +960,12 @@ window.__formatMarkdown = function(text) {
             }
             if (data.status === 'ACTIVE') {
               this.input = query;
+              this.$nextTick(() => this.autoResizeInput());
             }
             await this.loadHistory();
           } else {
             this.input = query;
+            this.$nextTick(() => this.autoResizeInput());
             const errMsg = (data && data.error) || 'Не вдалося надіслати повідомлення. Спробуйте ще раз.';
             this.messages.push({
               _key: 'err-' + (++this.msgKeySeq),
@@ -861,6 +988,7 @@ window.__formatMarkdown = function(text) {
         if (confirmedIdx === -1) {
           removeOptimistic();
           this.input = query;
+          this.$nextTick(() => this.autoResizeInput());
           this.messages.push({
             _key: 'err-' + (++this.msgKeySeq),
             id: null,
@@ -877,8 +1005,9 @@ window.__formatMarkdown = function(text) {
           this.startRealtime(false);
         }
       } finally {
+        this.streaming = false;
         this.loading = false;
-        this.scrollToBottom();
+        this.scrollToBottom(false);
       }
     },
     async escalateToOperator(reason = 'HUMAN_REQUESTED', details = '') {
@@ -910,7 +1039,7 @@ window.__formatMarkdown = function(text) {
           if (this.shouldStreamSse() || this.shouldPoll()) {
             this.startRealtime(false);
           }
-          this.scrollToBottom();
+          this.scrollToBottom(true);
         } else if (res.status === 409 && data && data.status) {
           this.status = data.status;
           this.isEscalated = Boolean(data.is_escalated);
@@ -931,7 +1060,7 @@ window.__formatMarkdown = function(text) {
           if (this.shouldStreamSse()) {
             this.startRealtime(false);
           }
-          this.scrollToBottom();
+          this.scrollToBottom(true);
         }
       } catch (e) {
         this.messages.push({
@@ -948,7 +1077,7 @@ window.__formatMarkdown = function(text) {
         if (this.shouldStreamSse()) {
           this.startRealtime(false);
         }
-        this.scrollToBottom();
+        this.scrollToBottom(true);
       } finally {
         this.escalating = false;
       }
@@ -991,10 +1120,11 @@ window.__formatMarkdown = function(text) {
           this.messages = [
             this.makeWelcomeMsg('Контекст діалогу очищено. Чим я можу вам допомогти сьогодні?')
           ];
+          this.resetInputHeight();
           if (this.shouldStreamSse()) {
             this.startRealtime(false);
           }
-          this.scrollToBottom();
+          this.scrollToBottom(true);
         } else {
           const errMsg = (data && data.error) || 'Не вдалося почати новий діалог. Спробуйте ще раз.';
           this.messages.push({
@@ -1011,7 +1141,7 @@ window.__formatMarkdown = function(text) {
           if (this.shouldStreamSse() || this.shouldPoll()) {
             this.startRealtime(false);
           }
-          this.scrollToBottom();
+          this.scrollToBottom(true);
         }
       } catch (e) {
         this.messages.push({
@@ -1028,7 +1158,7 @@ window.__formatMarkdown = function(text) {
         if (this.shouldStreamSse() || this.shouldPoll()) {
           this.startRealtime(false);
         }
-        this.scrollToBottom();
+        this.scrollToBottom(true);
       } finally {
         this.resetting = false;
       }
@@ -1094,7 +1224,7 @@ window.__formatMarkdown = function(text) {
   @modal-opened.window="hiddenByModal = true; closeChat()"
   @modal-closed.window="hiddenByModal = false"
   @keydown.escape.window="if (confirmResetOpen) { confirmResetOpen = false; } else if (open) { closeChat(); }"
-  @open-ai-chat.window="openChat(); if ($event.detail) { const q = typeof $event.detail === 'string' ? $event.detail : ($event.detail.query || $event.detail.message || ''); if (q) { input = q; } }"
+  @open-ai-chat.window="openChat(); if ($event.detail) { const q = typeof $event.detail === 'string' ? $event.detail : ($event.detail.query || $event.detail.message || ''); if (q) { input = q; $nextTick(() => autoResizeInput()); } }"
   class="select-none">
 
   <button
@@ -1135,17 +1265,59 @@ window.__formatMarkdown = function(text) {
     x-transition:leave-end="opacity-0 translate-y-4"
     role="dialog"
     aria-label="Чат підтримки Double Bite"
-    class="fixed inset-x-3 bottom-3 sm:inset-x-auto sm:bottom-20 sm:right-6 z-50 sm:w-96 bg-white border border-db-linen shadow-2xl rounded-2xl overflow-hidden flex flex-col h-[72svh] sm:h-[520px] max-h-[calc(100svh-5.5rem)]"
+    :class="expanded ? 'sm:w-[560px] sm:h-[78svh]' : 'sm:w-[420px] sm:h-[600px]'"
+    class="fixed inset-x-2 bottom-2 sm:inset-x-auto sm:bottom-20 sm:right-6 z-50 bg-white border border-db-linen shadow-2xl rounded-2xl overflow-hidden flex flex-col h-[85svh] max-h-[calc(100svh-1rem)] sm:max-h-[calc(100svh-5.5rem)] sm:max-w-[calc(100vw-3rem)] transition-[width,height] duration-200"
   >
-    <div class="px-3 sm:px-4 py-3 border-b border-db-linen bg-db-paper/70">
+    <div class="px-3 sm:px-4 py-2.5 border-b border-db-linen bg-db-paper/70 shrink-0">
       <div class="flex items-center justify-between gap-2">
         <div class="flex items-center gap-1.5 min-w-0">
           <svg class="w-4 h-4 text-db-crust-dark shrink-0" viewBox="0 0 20 20" fill="currentColor" aria-hidden="true">
             <path d="M18.28 13.53 A9 9 0 1 1 13.38 1.66 A4.2 4.2 0 0 0 17.72 7.57 A3.4 3.4 0 0 0 18.28 13.53 Z"/>
           </svg>
           <span class="font-bold text-sm font-sans tracking-tight text-db-noir whitespace-nowrap">double bite<span class="text-[10px] font-mono align-top ml-0.5 text-db-crust-dark">™</span></span>
+          <span
+            :class="isResolved ? 'bg-db-linen' : (isEscalated && !operatorConnected ? 'bg-amber-500' : 'bg-emerald-500')"
+            class="w-2 h-2 rounded-full shrink-0 ml-1"
+            aria-hidden="true"
+          ></span>
         </div>
-        <div class="flex items-center gap-1.5 shrink-0">
+        <div class="flex items-center gap-1 shrink-0">
+          <button
+            type="button"
+            x-show="!isEscalated && !isResolved && hasUserMessages"
+            x-cloak
+            @click="escalateToOperator('HUMAN_REQUESTED', '')"
+            :disabled="loading || escalating || resetting"
+            aria-label="Покликати оператора"
+            title="Покликати адміністратора ресторану"
+            class="min-w-[44px] min-h-[44px] inline-flex items-center justify-center rounded-lg text-db-crust-dark hover:bg-db-boucle transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+          >
+            <svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M3 18v-6a9 9 0 0 1 18 0v6"></path>
+              <path d="M21 19a2 2 0 0 1-2 2h-1a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2h3zM3 19a2 2 0 0 0 2 2h1a2 2 0 0 0 2-2v-3a2 2 0 0 0-2-2H3z"></path>
+            </svg>
+          </button>
+          <button
+            type="button"
+            @click="toggleExpanded()"
+            :aria-pressed="expanded.toString()"
+            :aria-label="expanded ? 'Згорнути вікно чату' : 'Розгорнути вікно чату'"
+            :title="expanded ? 'Згорнути' : 'Розгорнути'"
+            class="hidden sm:inline-flex min-w-[44px] min-h-[44px] items-center justify-center rounded-lg text-db-subtle hover:text-db-text hover:bg-db-boucle transition-colors cursor-pointer"
+          >
+            <svg x-show="!expanded" class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <polyline points="15 3 21 3 21 9"></polyline>
+              <polyline points="9 21 3 21 3 15"></polyline>
+              <line x1="21" y1="3" x2="14" y2="10"></line>
+              <line x1="3" y1="21" x2="10" y2="14"></line>
+            </svg>
+            <svg x-show="expanded" x-cloak class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <polyline points="4 14 10 14 10 20"></polyline>
+              <polyline points="20 10 14 10 14 4"></polyline>
+              <line x1="14" y1="10" x2="21" y2="3"></line>
+              <line x1="3" y1="21" x2="10" y2="14"></line>
+            </svg>
+          </button>
           <button
             type="button"
             @click="requestResetChat()"
@@ -1168,23 +1340,26 @@ window.__formatMarkdown = function(text) {
           </button>
         </div>
       </div>
-      <div class="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-1" aria-live="polite">
+      <div
+        x-show="isEscalated || isResolved"
+        x-cloak
+        class="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-1"
+        aria-live="polite"
+      >
         <span
           :class="isResolved
             ? 'bg-db-boucle text-db-subtle border-db-linen'
-            : (isEscalated
-              ? (operatorConnected ? 'bg-emerald-50 text-emerald-800 border-emerald-200' : 'bg-amber-50 text-amber-900 border-amber-200')
-              : 'bg-db-boucle text-db-muted border-db-linen')"
+            : (operatorConnected ? 'bg-emerald-50 text-emerald-800 border-emerald-200' : 'bg-amber-50 text-amber-900 border-amber-200')"
           class="inline-flex items-center gap-1.5 text-[11px] font-sans font-medium px-2 py-0.5 border rounded-full whitespace-nowrap shrink-0"
         >
           <span
-            :class="isResolved ? 'bg-db-linen' : (isEscalated && !operatorConnected ? 'bg-amber-600' : 'bg-emerald-600')"
+            :class="isResolved ? 'bg-db-linen' : (operatorConnected ? 'bg-emerald-600' : 'bg-amber-600')"
             class="w-1.5 h-1.5 rounded-full shrink-0"
             aria-hidden="true"
           ></span>
-          <span x-text="isResolved ? 'Завершено' : (isEscalated ? (operatorConnected ? 'Адміністратор' : 'Очікуємо менеджера') : 'Gemini AI')"></span>
+          <span x-text="isResolved ? 'Завершено' : (operatorConnected ? 'Адміністратор' : 'Очікуємо менеджера')"></span>
         </span>
-        <span class="text-xs font-sans text-db-subtle leading-tight" x-text="isResolved ? 'Звернення завершено' : (isEscalated ? (operatorConnected ? 'Менеджер на звʼязку' : 'Запит передано · можете дописати деталі') : 'Персональний гастро-консьєрж')"></span>
+        <span class="text-xs font-sans text-db-subtle leading-tight" x-text="isResolved ? 'Звернення завершено' : (operatorConnected ? 'Менеджер на звʼязку' : 'Запит передано · можете дописати деталі')"></span>
       </div>
     </div>
 
@@ -1193,7 +1368,7 @@ window.__formatMarkdown = function(text) {
       x-cloak
       role="status"
       aria-live="polite"
-      class="px-4 py-2.5 bg-amber-50 border-b border-amber-200 text-amber-950 text-xs font-sans leading-relaxed flex items-start gap-2"
+      class="px-4 py-2.5 bg-amber-50 border-b border-amber-200 text-amber-950 text-xs font-sans leading-relaxed flex items-start gap-2 shrink-0"
     >
       <svg class="w-4 h-4 text-amber-700 shrink-0 mt-0.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
         <circle cx="12" cy="12" r="10"></circle>
@@ -1207,7 +1382,7 @@ window.__formatMarkdown = function(text) {
       x-cloak
       role="alertdialog"
       aria-labelledby="chat-reset-confirm-title"
-      class="px-4 py-3 bg-amber-50 border-b border-amber-200 text-amber-950 text-xs font-sans space-y-2"
+      class="px-4 py-3 bg-amber-50 border-b border-amber-200 text-amber-950 text-xs font-sans space-y-2 shrink-0"
     >
       <p id="chat-reset-confirm-title" class="font-medium leading-relaxed">
         Завершити активне звернення до адміністратора та почати новий діалог?
@@ -1231,12 +1406,18 @@ window.__formatMarkdown = function(text) {
       </div>
     </div>
 
-    <div x-show="!isEscalated && !isResolved" class="px-3 sm:px-4 py-2.5 bg-db-paper border-b border-db-linen flex flex-wrap items-center gap-2">
+    <div
+      x-show="showQuickChips"
+      x-cloak
+      role="group"
+      aria-label="Швидкі запити"
+      class="px-3 sm:px-4 py-2 bg-db-paper border-b border-db-linen flex flex-nowrap items-center gap-2 overflow-x-auto whitespace-nowrap no-scrollbar shrink-0"
+    >
       <button
         type="button"
         @click="sendQuick('Що порадиш на вечерю?')"
         :disabled="isEscalated || isResolved || loading || escalating || resetting"
-        class="min-h-[44px] px-3 py-1.5 rounded-full text-xs font-sans font-medium bg-white border border-db-linen text-db-text hover:border-db-crust hover:text-db-crust-dark transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+        class="shrink-0 whitespace-nowrap min-h-[44px] sm:min-h-[34px] px-3 py-1.5 rounded-full text-xs font-sans font-medium bg-white border border-db-linen text-db-text hover:border-db-crust hover:text-db-crust-dark transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
       >
         Вечеря
       </button>
@@ -1244,7 +1425,7 @@ window.__formatMarkdown = function(text) {
         type="button"
         @click="sendQuick('Які є веганські страви?')"
         :disabled="isEscalated || isResolved || loading || escalating || resetting"
-        class="min-h-[44px] px-3 py-1.5 rounded-full text-xs font-sans font-medium bg-white border border-db-linen text-db-text hover:border-db-crust hover:text-db-crust-dark transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+        class="shrink-0 whitespace-nowrap min-h-[44px] sm:min-h-[34px] px-3 py-1.5 rounded-full text-xs font-sans font-medium bg-white border border-db-linen text-db-text hover:border-db-crust hover:text-db-crust-dark transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
       >
         Веган
       </button>
@@ -1252,7 +1433,7 @@ window.__formatMarkdown = function(text) {
         type="button"
         @click="sendQuick('Який час та вартість доставки?')"
         :disabled="isEscalated || isResolved || loading || escalating || resetting"
-        class="min-h-[44px] px-3 py-1.5 rounded-full text-xs font-sans font-medium bg-white border border-db-linen text-db-text hover:border-db-crust hover:text-db-crust-dark transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+        class="shrink-0 whitespace-nowrap min-h-[44px] sm:min-h-[34px] px-3 py-1.5 rounded-full text-xs font-sans font-medium bg-white border border-db-linen text-db-text hover:border-db-crust hover:text-db-crust-dark transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
       >
         Доставка
       </button>
@@ -1261,7 +1442,7 @@ window.__formatMarkdown = function(text) {
         @click="escalateToOperator('HUMAN_REQUESTED', '')"
         :disabled="loading || escalating || resetting"
         title="Покликати адміністратора ресторану"
-        class="min-h-[44px] px-3 py-1.5 rounded-full text-xs font-sans font-medium bg-db-boucle border border-db-crust text-db-crust-dark hover:bg-white transition-colors inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+        class="shrink-0 whitespace-nowrap min-h-[44px] sm:min-h-[34px] px-3 py-1.5 rounded-full text-xs font-sans font-medium bg-db-boucle border border-db-crust text-db-crust-dark hover:bg-white transition-colors inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
       >
         <svg class="w-3.5 h-3.5 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
           <path d="M3 18v-6a9 9 0 0 1 18 0v6"></path>
@@ -1271,83 +1452,127 @@ window.__formatMarkdown = function(text) {
       </button>
     </div>
 
-    <div x-ref="msgContainer" data-lenis-prevent class="flex-1 min-h-0 p-4 overflow-y-auto space-y-3 bg-white">
-      <template x-for="(msg, index) in messages" :key="msg._key || index">
-        <div :class="msg.sender === 'user' ? 'flex justify-end' : 'flex justify-start'">
-          <div
-            :class="msg.sender === 'user'
-              ? 'bg-db-noir text-white px-3.5 py-2.5 text-[13px] font-sans leading-relaxed max-w-[85%] rounded-2xl rounded-br-sm'
-              : (msg.sender === 'system'
-                ? 'bg-amber-50 text-amber-950 border border-amber-200 px-3.5 py-2.5 text-[13px] font-sans leading-relaxed max-w-[85%] rounded-2xl rounded-bl-sm'
-                : (msg.sender === 'operator'
-                  ? 'bg-emerald-50 text-db-text border border-emerald-200 px-3.5 py-2.5 text-[13px] font-sans leading-relaxed max-w-[85%] rounded-2xl rounded-bl-sm'
-                  : 'bg-db-boucle text-db-text px-3.5 py-2.5 text-[13px] font-sans leading-relaxed max-w-[85%] rounded-2xl rounded-bl-sm'))"
-          >
+    <div class="relative flex-1 min-h-0 flex flex-col bg-white">
+      <div x-ref="msgContainer" @scroll.passive="handleMessagesScroll()" data-lenis-prevent class="flex-1 min-h-0 p-4 overflow-y-auto space-y-3 bg-white">
+        <template x-for="(msg, index) in messages" :key="msg._key || index">
+          <div :class="msg.sender === 'user' ? 'flex justify-end' : 'flex justify-start'">
             <div
-              :class="msg.sender === 'user' ? 'text-white/65 justify-end' : 'text-db-subtle justify-between'"
-              class="flex items-center gap-2 text-[11px] font-sans font-medium mb-1"
+              :class="msg.sender === 'user'
+                ? 'bg-db-noir text-white px-3.5 py-2.5 text-[13px] font-sans leading-relaxed max-w-[85%] rounded-2xl rounded-br-sm'
+                : (msg.sender === 'system'
+                  ? 'bg-amber-50 text-amber-950 border border-amber-200 px-3.5 py-2.5 text-[13px] font-sans leading-relaxed max-w-[85%] rounded-2xl rounded-bl-sm'
+                  : (msg.sender === 'operator'
+                    ? 'bg-emerald-50 text-db-text border border-emerald-200 px-3.5 py-2.5 text-[13px] font-sans leading-relaxed max-w-[85%] rounded-2xl rounded-bl-sm'
+                    : 'bg-db-boucle text-db-text px-3.5 py-2.5 text-[13px] font-sans leading-relaxed max-w-[85%] rounded-2xl rounded-bl-sm'))"
             >
-              <span x-text="msg.sender === 'user' ? 'Ви' : (msg.sender === 'operator' ? 'Адміністратор ресторану' : (msg.sender === 'system' ? 'Система' : 'Double Bite Консьєрж'))"></span>
-              <span x-show="msg.created_at" class="font-mono text-[10px] tabular-nums" x-text="msg.created_at"></span>
-            </div>
-            <div x-show="msg.content" class="whitespace-pre-wrap break-words" x-effect="$el.innerHTML = window.__formatMarkdown(msg.content)"></div>
-            <div x-show="msg.error" :class="msg.content ? 'mt-2' : ''" class="p-2.5 rounded-lg bg-red-50 border border-red-200 text-red-800 text-xs font-sans whitespace-pre-wrap">
-              <div x-text="msg.error"></div>
-              <div x-show="!isEscalated && !isResolved && msg.showOperatorFallback" class="mt-2 pt-2 border-t border-red-200">
+              <div
+                :class="msg.sender === 'user' ? 'text-white/65 justify-end' : 'text-db-subtle justify-between'"
+                class="flex items-center gap-2 text-[11px] font-sans font-medium mb-1"
+              >
+                <span x-text="msg.sender === 'user' ? 'Ви' : (msg.sender === 'operator' ? 'Адміністратор ресторану' : (msg.sender === 'system' ? 'Система' : 'Double Bite Консьєрж'))"></span>
+                <span x-show="msg.created_at" class="font-mono text-[10px] tabular-nums" x-text="msg.created_at"></span>
+              </div>
+              <div x-show="msg.content" class="whitespace-pre-wrap break-words" x-effect="$el.innerHTML = window.__formatMarkdown(msg.content)"></div>
+              <div x-show="msg.error" :class="msg.content ? 'mt-2' : ''" class="p-2.5 rounded-lg bg-red-50 border border-red-200 text-red-800 text-xs font-sans whitespace-pre-wrap">
+                <div x-text="msg.error"></div>
+                <div x-show="!isEscalated && !isResolved && msg.showOperatorFallback" class="mt-2 pt-2 border-t border-red-200">
+                  <button
+                    type="button"
+                    @click="escalateToOperator('HUMAN_REQUESTED', 'Клієнт викликав оператора після помилки AI-асистента.')"
+                    :disabled="escalating || loading || resetting"
+                    class="min-h-[44px] px-3 py-1.5 rounded-lg bg-db-noir text-white hover:bg-db-ink text-xs font-sans font-medium transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+                  >
+                    Покликати оператора
+                  </button>
+                </div>
+              </div>
+              <div x-show="msg.cartUpdated" class="mt-2.5 pt-2.5 border-t border-db-linen">
                 <button
                   type="button"
-                  @click="escalateToOperator('HUMAN_REQUESTED', 'Клієнт викликав оператора після помилки AI-асистента.')"
-                  :disabled="escalating || loading || resetting"
-                  class="min-h-[44px] px-3 py-1.5 rounded-lg bg-db-noir text-white hover:bg-db-ink text-xs font-sans font-medium transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+                  @click="window.dispatchEvent(new CustomEvent('open-cart-drawer'))"
+                  class="min-h-[44px] px-3 py-1.5 rounded-lg bg-db-noir text-white hover:bg-db-ink text-xs font-sans font-medium transition-colors cursor-pointer"
                 >
-                  Покликати оператора
+                  Відкрити кошик
                 </button>
               </div>
             </div>
-            <div x-show="msg.cartUpdated" class="mt-2.5 pt-2.5 border-t border-db-linen">
-              <button
-                type="button"
-                @click="window.dispatchEvent(new CustomEvent('open-cart-drawer'))"
-                class="min-h-[44px] px-3 py-1.5 rounded-lg bg-db-noir text-white hover:bg-db-ink text-xs font-sans font-medium transition-colors cursor-pointer"
-              >
-                Відкрити кошик
-              </button>
-            </div>
+          </div>
+        </template>
+        <div x-show="loading && !isEscalated" class="flex justify-start" aria-live="polite">
+          <div class="inline-flex items-center gap-2.5 px-3.5 py-2.5 rounded-2xl rounded-bl-sm bg-db-boucle text-db-muted text-xs font-sans">
+            <span class="inline-flex items-center gap-1" aria-hidden="true">
+              <span class="w-1.5 h-1.5 rounded-full bg-db-crust-dark animate-bounce motion-reduce:animate-none [animation-delay:-0.3s]"></span>
+              <span class="w-1.5 h-1.5 rounded-full bg-db-crust-dark animate-bounce motion-reduce:animate-none [animation-delay:-0.15s]"></span>
+              <span class="w-1.5 h-1.5 rounded-full bg-db-crust-dark animate-bounce motion-reduce:animate-none"></span>
+            </span>
+            <span>Консьєрж формує відповідь…</span>
           </div>
         </div>
-      </template>
-      <div x-show="loading && !isEscalated" class="flex justify-start" aria-live="polite">
-        <div class="inline-flex items-center gap-2.5 px-3.5 py-2.5 rounded-2xl rounded-bl-sm bg-db-boucle text-db-muted text-xs font-sans">
-          <span class="inline-flex items-center gap-1" aria-hidden="true">
-            <span class="w-1.5 h-1.5 rounded-full bg-db-crust-dark animate-bounce motion-reduce:animate-none [animation-delay:-0.3s]"></span>
-            <span class="w-1.5 h-1.5 rounded-full bg-db-crust-dark animate-bounce motion-reduce:animate-none [animation-delay:-0.15s]"></span>
-            <span class="w-1.5 h-1.5 rounded-full bg-db-crust-dark animate-bounce motion-reduce:animate-none"></span>
-          </span>
-          <span>Консьєрж формує відповідь…</span>
-        </div>
       </div>
+
+      <button
+        type="button"
+        x-show="!isNearBottom"
+        x-cloak
+        x-transition:enter="transition ease-out duration-150"
+        x-transition:enter-start="opacity-0 translate-y-2"
+        x-transition:enter-end="opacity-100 translate-y-0"
+        x-transition:leave="transition ease-in duration-100"
+        x-transition:leave-start="opacity-100 translate-y-0"
+        x-transition:leave-end="opacity-0 translate-y-2"
+        @click="scrollToBottom(true)"
+        :aria-label="(hasUnreadBelow || streaming) ? 'Прокрутити до нових повідомлень' : 'Прокрутити донизу'"
+        class="absolute bottom-3 left-1/2 -translate-x-1/2 z-10 min-h-[44px] sm:min-h-[34px] px-3.5 py-1.5 rounded-full bg-db-noir text-white hover:bg-db-ink text-xs font-sans font-medium shadow-lg border border-white/10 inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors"
+      >
+        <span x-text="(hasUnreadBelow || streaming) ? '↓ Нові повідомлення' : '↓ Донизу'"></span>
+      </button>
     </div>
 
-    <form x-show="!isResolved" @submit.prevent="sendMessage()" class="p-3 border-t border-db-linen bg-db-paper flex items-center gap-2">
-      <input
-        type="text"
+    <form x-show="!isResolved" @submit.prevent="sendMessage()" class="p-3 border-t border-db-linen bg-db-paper flex items-end gap-2 shrink-0">
+      <label for="ai-chat-input" class="sr-only" x-text="isEscalated ? 'Повідомлення для адміністратора' : 'Повідомлення для консьєржа'"></label>
+      <textarea
+        id="ai-chat-input"
+        x-ref="chatInput"
+        rows="1"
         x-model="input"
         maxlength="2000"
+        @input="autoResizeInput()"
+        @keydown="handleInputKeydown($event)"
         :disabled="loading || escalating || resetting || isResolved"
         :placeholder="isEscalated ? 'Напишіть адміністратору…' : 'Запитайте про меню…'"
-        :aria-label="isEscalated ? 'Повідомлення для адміністратора' : 'Повідомлення для AI-консьєржа'"
-        class="flex-1 min-w-0 min-h-[44px] px-3.5 py-2 text-base sm:text-sm font-sans bg-white border border-db-linen text-db-text placeholder:text-db-subtle focus:outline-none focus:border-db-crust-dark focus:ring-2 focus:ring-db-crust/20 rounded-xl transition-colors disabled:bg-db-boucle disabled:cursor-not-allowed"
-      >
+        class="flex-1 w-full min-w-0 min-h-[44px] max-h-[112px] px-3.5 py-2.5 text-base sm:text-sm leading-5 font-sans bg-white border border-db-linen text-db-text placeholder:text-db-subtle focus:outline-none focus:border-db-crust-dark focus:ring-2 focus:ring-db-crust/20 rounded-xl transition-colors resize-none overflow-y-auto disabled:bg-db-boucle disabled:cursor-not-allowed chat-auto-textarea"
+      ></textarea>
       <button
+        x-show="!streaming"
         type="submit"
-        :disabled="loading || escalating || resetting || isResolved"
-        class="min-h-[44px] px-4 py-2 bg-db-noir text-white hover:bg-db-ink text-sm font-sans font-medium transition-colors rounded-xl whitespace-nowrap cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed shrink-0"
+        :disabled="loading || escalating || resetting || isResolved || !input.trim()"
+        aria-label="Надіслати повідомлення"
+        title="Надіслати"
+        class="min-w-[44px] min-h-[44px] px-3.5 py-2 bg-db-noir text-white hover:bg-db-ink text-sm font-sans font-medium inline-flex items-center justify-center gap-1.5 transition-colors rounded-xl whitespace-nowrap cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed shrink-0"
       >
-        Надіслати
+        <svg class="w-4 h-4 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <line x1="22" y1="2" x2="11" y2="13"></line>
+          <polygon points="22 2 15 22 11 13 2 9 22 2"></polygon>
+        </svg>
+        <span class="sr-only">Надіслати</span>
+      </button>
+      <button
+        x-show="streaming"
+        x-cloak
+        type="button"
+        @click="stopStreaming()"
+        aria-label="Зупинити генерацію відповіді"
+        title="Стоп"
+        class="min-w-[44px] min-h-[44px] px-3 py-2 bg-red-600 text-white hover:bg-red-700 text-xs font-sans font-medium inline-flex items-center justify-center gap-1.5 transition-colors rounded-xl whitespace-nowrap cursor-pointer shrink-0"
+      >
+        <svg class="w-3.5 h-3.5 shrink-0 fill-current" viewBox="0 0 16 16" aria-hidden="true">
+          <rect x="3" y="3" width="10" height="10" rx="2"></rect>
+        </svg>
+        <span>Стоп</span>
       </button>
     </form>
 
-    <div x-show="isResolved" x-cloak class="p-3 border-t border-db-linen bg-db-paper flex flex-col gap-2">
+    <div x-show="isResolved" x-cloak class="p-3 border-t border-db-linen bg-db-paper flex flex-col gap-2 shrink-0">
       <p class="text-xs font-sans text-db-muted text-center">
         Діалог завершено. Якщо виникнуть нові запитання — почніть новий діалог.
       </p>
