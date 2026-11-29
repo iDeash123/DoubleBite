@@ -81,6 +81,9 @@ window.__formatMarkdown = function(text) {
     activeStreamReader: null,
     resizeScrollTimer: null,
     resizeAnchorBottom: false,
+    focusRetryToken: 0,
+    focusRetryTimer: null,
+    focusRetryFrame: null,
     cartItemsCount: {{ cart_items_count|default:0 }},
     abortController: null,
     messages: [],
@@ -136,8 +139,69 @@ window.__formatMarkdown = function(text) {
         this.syncScrollAfterResize(this.resizeAnchorBottom);
       }, 240);
     },
+    clearFocusRetry() {
+      this.focusRetryToken += 1;
+      if (this.focusRetryTimer) {
+        clearTimeout(this.focusRetryTimer);
+        this.focusRetryTimer = null;
+      }
+      if (
+        this.focusRetryFrame &&
+        typeof window !== 'undefined' &&
+        window &&
+        typeof window.cancelAnimationFrame === 'function'
+      ) {
+        window.cancelAnimationFrame(this.focusRetryFrame);
+        this.focusRetryFrame = null;
+      }
+    },
+    isElementFocused(el) {
+      if (!el) return false;
+      if (typeof document !== 'undefined' && document && 'activeElement' in document) {
+        return document.activeElement === el;
+      }
+      return true;
+    },
+    isFocusInsideDialog() {
+      if (typeof document === 'undefined' || !document || !('activeElement' in document)) {
+        return false;
+      }
+      const activeEl = document.activeElement;
+      const dlg = this.$refs && this.$refs.chatDialog;
+      return Boolean(activeEl && dlg && typeof dlg.contains === 'function' && dlg.contains(activeEl));
+    },
+    shouldRestoreFocusIntoDialog() {
+      if (!this.open || this.hiddenByModal) return false;
+      if (typeof document === 'undefined' || !document || !('activeElement' in document)) {
+        return false;
+      }
+      const activeEl = document.activeElement;
+      const dlg = this.$refs && this.$refs.chatDialog;
+      return !activeEl || activeEl === document.body || activeEl === document.documentElement || activeEl === dlg;
+    },
+    scheduleAfterPaint(token, cb) {
+      const run = () => {
+        this.focusRetryTimer = null;
+        this.focusRetryFrame = null;
+        if (this.focusRetryToken !== token) return;
+        cb();
+      };
+      if (
+        typeof document !== 'undefined' &&
+        document &&
+        document.visibilityState === 'visible' &&
+        typeof window !== 'undefined' &&
+        window &&
+        typeof window.requestAnimationFrame === 'function'
+      ) {
+        this.focusRetryFrame = window.requestAnimationFrame(run);
+        return;
+      }
+      this.focusRetryTimer = setTimeout(run, 0);
+    },
     focusChatInput() {
       this.$nextTick(() => {
+        if (!this.open || this.hiddenByModal || this.isResolved) return;
         const el = this.$refs && this.$refs.chatInput;
         if (el && !el.disabled && typeof el.focus === 'function') {
           el.focus();
@@ -145,25 +209,46 @@ window.__formatMarkdown = function(text) {
       });
     },
     focusDialogOnOpen() {
-      this.$nextTick(() => {
-        if (!this.open || this.hiddenByModal) return;
+      this.clearFocusRetry();
+      const token = this.focusRetryToken;
+      const attemptFocus = (allowRetry) => {
+        if (this.focusRetryToken !== token || !this.open || this.hiddenByModal) return;
         const isDesktop =
           typeof window !== 'undefined' &&
           window &&
           typeof window.matchMedia === 'function' &&
           window.matchMedia('(min-width: 640px)').matches;
+        const dlg = this.$refs && this.$refs.chatDialog;
         if (isDesktop && !this.isResolved) {
           const inputEl = this.$refs && this.$refs.chatInput;
           if (inputEl && !inputEl.disabled && typeof inputEl.focus === 'function') {
             inputEl.focus();
+            if (this.isElementFocused(inputEl)) {
+              return;
+            }
+            if (dlg && typeof dlg.focus === 'function') {
+              dlg.focus();
+            }
+            if (allowRetry) {
+              this.scheduleAfterPaint(token, () => {
+                if (this.isResolved || !this.shouldRestoreFocusIntoDialog()) return;
+                attemptFocus(false);
+              });
+            }
             return;
           }
         }
-        const dlg = this.$refs && this.$refs.chatDialog;
         if (dlg && typeof dlg.focus === 'function') {
           dlg.focus();
+          if (!this.isElementFocused(dlg) && allowRetry) {
+            this.scheduleAfterPaint(token, () => {
+              if (!this.shouldRestoreFocusIntoDialog()) return;
+              attemptFocus(false);
+            });
+          }
         }
-      });
+      };
+      this.$nextTick(() => attemptFocus(true));
     },
     closeResetConfirm(restoreFocus = false) {
       if (!this.confirmResetOpen) return;
@@ -640,6 +725,7 @@ window.__formatMarkdown = function(text) {
     },
     closeChat(restoreFocus = false) {
       this.clearResizeScrollTimer();
+      this.clearFocusRetry();
       this.confirmResetOpen = false;
       this.stopRealtime();
       this.abortActiveStream();
@@ -662,6 +748,8 @@ window.__formatMarkdown = function(text) {
     },
     applySessionState(data, resetCursor = false) {
       if (!data || typeof data !== 'object') return;
+      const wasResolved = this.isResolved;
+      const hadFocusInside = this.isFocusInsideDialog();
       if ('session_uuid' in data) {
         this.sessionUuid = data.session_uuid || null;
       }
@@ -691,6 +779,9 @@ window.__formatMarkdown = function(text) {
       if (this.isResolved) {
         this.confirmResetOpen = false;
         this.stopRealtime();
+        if (!wasResolved && hadFocusInside && this.open && !this.hiddenByModal) {
+          this.focusDialogOnOpen();
+        }
       } else if (!this.isEscalated) {
         this.confirmResetOpen = false;
         this.stopPolling();
@@ -744,6 +835,7 @@ window.__formatMarkdown = function(text) {
     },
     destroy() {
       this.clearResizeScrollTimer();
+      this.clearFocusRetry();
       this.stopRealtime();
       this.abortActiveStream();
       if (this.visibilityHandler) {
@@ -763,6 +855,7 @@ window.__formatMarkdown = function(text) {
         await this.sendOperatorMessage(query);
         return;
       }
+      const hadFocusInside = this.isFocusInsideDialog();
       this.abortActiveStream();
       const controller = new AbortController();
       this.abortController = controller;
@@ -783,6 +876,16 @@ window.__formatMarkdown = function(text) {
       this.loading = true;
       this.streaming = true;
       this.scrollToBottom(true);
+      if (hadFocusInside && this.open && !this.hiddenByModal) {
+        this.$nextTick(() => {
+          if (this.loading && this.open && !this.hiddenByModal) {
+            const dlg = this.$refs && this.$refs.chatDialog;
+            if (dlg && typeof dlg.focus === 'function') {
+              dlg.focus();
+            }
+          }
+        });
+      }
 
       let cartMutated = false;
       let escalatedInStream = false;
@@ -997,9 +1100,13 @@ window.__formatMarkdown = function(text) {
         if (!controller.signal.aborted && shouldScrollInFinally) {
           this.scrollToBottom(false);
         }
+        if (hadFocusInside && !this.loading && !this.escalating && !this.resetting && this.shouldRestoreFocusIntoDialog()) {
+          this.focusDialogOnOpen();
+        }
       }
     },
     async sendOperatorMessage(query, existingUserMsg = null) {
+      const hadFocusInside = this.isFocusInsideDialog();
       this.abortActivePoll();
       this.streaming = false;
       const msgKey = existingUserMsg && existingUserMsg._key
@@ -1019,9 +1126,9 @@ window.__formatMarkdown = function(text) {
         });
         this.input = '';
         this.resetInputHeight();
+        this.scrollToBottom(true);
       }
       this.loading = true;
-      this.scrollToBottom(true);
 
       const removeOptimistic = () => {
         const ownIdx = this.messages.findIndex(m => m._key === msgKey);
@@ -1073,38 +1180,43 @@ window.__formatMarkdown = function(text) {
             this.startRealtime(false);
           }
         } else {
-          removeOptimistic();
-          if (res.status === 409 && data && data.status) {
-            this.status = data.status;
-            this.isEscalated = Boolean(data.is_escalated);
-            if (!this.isEscalated) {
-              this.operatorConnected = false;
-              this.stopPolling();
-            }
-            if (data.status === 'ACTIVE') {
+          const confirmedIdx = this.messages.findIndex(m => m._key === msgKey && m.id);
+          if (confirmedIdx === -1) {
+            removeOptimistic();
+            if (res.status === 409 && data && data.status) {
+              this.status = data.status;
+              this.isEscalated = Boolean(data.is_escalated);
+              if (!this.isEscalated) {
+                this.operatorConnected = false;
+                this.stopPolling();
+              }
+              if (data.status === 'ACTIVE') {
+                this.input = query;
+                this.$nextTick(() => this.autoResizeInput());
+              }
+              await this.loadHistory();
+            } else {
               this.input = query;
               this.$nextTick(() => this.autoResizeInput());
+              const errMsg = (data && data.error) || 'Не вдалося надіслати повідомлення. Спробуйте ще раз.';
+              this.messages.push({
+                _key: 'err-' + (++this.msgKeySeq),
+                id: null,
+                role: 'system',
+                sender: 'system',
+                content: '',
+                created_at: '',
+                error: errMsg,
+                showOperatorFallback: false,
+                cartUpdated: false
+              });
+              shouldScrollInFinally = true;
+              if ((this.shouldStreamSse() || this.shouldPoll()) && !this.eventSource && !this.pollTimer) {
+                this.startRealtime(false);
+              }
             }
-            await this.loadHistory();
-          } else {
-            this.input = query;
-            this.$nextTick(() => this.autoResizeInput());
-            const errMsg = (data && data.error) || 'Не вдалося надіслати повідомлення. Спробуйте ще раз.';
-            this.messages.push({
-              _key: 'err-' + (++this.msgKeySeq),
-              id: null,
-              role: 'system',
-              sender: 'system',
-              content: '',
-              created_at: '',
-              error: errMsg,
-              showOperatorFallback: false,
-              cartUpdated: false
-            });
-            shouldScrollInFinally = true;
-            if ((this.shouldStreamSse() || this.shouldPoll()) && !this.eventSource && !this.pollTimer) {
-              this.startRealtime(false);
-            }
+          } else if ((this.shouldStreamSse() || this.shouldPoll()) && !this.eventSource && !this.pollTimer) {
+            this.startRealtime(false);
           }
         }
       } catch (e) {
@@ -1134,6 +1246,9 @@ window.__formatMarkdown = function(text) {
         this.loading = false;
         if (shouldScrollInFinally) {
           this.scrollToBottom(false);
+        }
+        if (hadFocusInside && !this.escalating && !this.resetting && this.shouldRestoreFocusIntoDialog()) {
+          this.focusDialogOnOpen();
         }
       }
     },
@@ -1207,6 +1322,9 @@ window.__formatMarkdown = function(text) {
         this.scrollToBottom(true);
       } finally {
         this.escalating = false;
+        if (this.open && !this.hiddenByModal) {
+          this.focusDialogOnOpen();
+        }
       }
     },
     requestResetChat() {
@@ -1366,7 +1484,7 @@ window.__formatMarkdown = function(text) {
   @open-dish-modal.window="hiddenByModal = true; closeChat()"
   @modal-opened.window="hiddenByModal = true; closeChat()"
   @modal-closed.window="hiddenByModal = false"
-  @keydown.escape.window="if (confirmResetOpen) { closeResetConfirm(true); } else if (open) { closeChat(true); }"
+  @keydown.escape.window="if ($event.isComposing || $event.keyCode === 229) return; if (confirmResetOpen) { closeResetConfirm(true); } else if (open) { closeChat(true); }"
   @open-ai-chat.window="openChat(); if ($event.detail) { const q = typeof $event.detail === 'string' ? $event.detail : ($event.detail.query || $event.detail.message || ''); if (q) { input = q; $nextTick(() => autoResizeInput()); } }"
   class="select-none">
 
@@ -1625,8 +1743,8 @@ window.__formatMarkdown = function(text) {
                 <span x-show="msg.created_at" class="font-mono text-[10px] tabular-nums" x-text="msg.created_at"></span>
               </div>
               <div x-show="msg.content" class="whitespace-pre-wrap break-words" x-effect="$el.innerHTML = window.__formatMarkdown(msg.content)"></div>
-              <div x-show="msg.error" :class="msg.content ? 'mt-2' : ''" class="p-2.5 rounded-lg bg-red-50 border border-red-200 text-red-800 text-xs font-sans whitespace-pre-wrap">
-                <div x-text="msg.error"></div>
+              <div x-show="msg.error" :class="msg.content ? 'mt-2' : ''" class="p-2.5 rounded-lg bg-red-50 border border-red-200 text-red-800 text-xs font-sans">
+                <div class="whitespace-pre-wrap break-words" x-text="msg.error"></div>
                 <div x-show="!isEscalated && !isResolved && msg.showOperatorFallback" class="mt-2 pt-2 border-t border-red-200">
                   <button
                     type="button"

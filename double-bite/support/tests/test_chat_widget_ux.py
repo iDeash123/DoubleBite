@@ -993,6 +993,57 @@ class ChatWidgetUxV2Test(TestCase):
                     releasePost = () => reject(new Error('Network down'));
                   });
                 }
+                if (currentStep === 6) {
+                  return new Promise((resolve) => {
+                    releasePost = () => resolve({
+                      ok: false,
+                      status: 504,
+                      json: async () => ({ error: 'Gateway timeout' }),
+                    });
+                  });
+                }
+                if (currentStep === 7) {
+                  return new Promise((resolve) => {
+                    releasePost = () => resolve({
+                      ok: true,
+                      status: 201,
+                      json: async () => ({
+                        message: {
+                          id: 75,
+                          role: 'user',
+                          sender: 'user',
+                          content: 'Хендоф 409',
+                          created_at: '19:25',
+                        },
+                        is_working_hours: true,
+                      }),
+                    });
+                  });
+                }
+              }
+              if (url === '/support/chat/history/') {
+                return Promise.resolve({
+                  ok: true,
+                  status: 200,
+                  json: async () => ({
+                    session_uuid: '88888888-8888-8888-8888-888888888888',
+                    status: 'ESCALATED',
+                    is_escalated: true,
+                    operator_connected: false,
+                    is_working_hours: true,
+                    working_hours_label: '10:00–22:00',
+                    last_message_id: 75,
+                    messages: [
+                      {
+                        id: 75,
+                        role: 'user',
+                        sender: 'user',
+                        content: 'Хендоф 409',
+                        created_at: '19:25',
+                      },
+                    ],
+                  }),
+                });
               }
               throw new Error('Unexpected fetch: ' + url);
             };
@@ -1020,6 +1071,7 @@ class ChatWidgetUxV2Test(TestCase):
             await post1;
             const unreadAfterOwnConfirm = widget.hasUnreadBelow;
             const scrollAfterOwnConfirm = msgContainer.scrollTop;
+            const lastIdAfterOwnConfirm = widget.lastMessageId;
             const msg1Confirmed = widget.messages.find(m => m.id === 71);
 
             widget.input = 'Повідомлення 2';
@@ -1086,9 +1138,52 @@ class ChatWidgetUxV2Test(TestCase):
             const scrollAfterNetworkErrWhileReadingUp = msgContainer.scrollTop;
             const errorMsg5 = widget.messages[widget.messages.length - 1]?.error || '';
 
+            widget.input = 'Повідомлення 6';
+            const post6 = widget.sendMessage();
+            msgContainer.scrollTop = 100;
+            widget.handleMessagesScroll();
+            es.emit('message', {
+              type: 'message',
+              session_uuid: widget.sessionUuid,
+              event_id: 74,
+              data: {
+                id: 74,
+                role: 'user',
+                sender: 'user',
+                content: 'Повідомлення 6',
+                created_at: '19:24',
+              },
+            });
+            const msgCountBefore504 = widget.messages.length;
+            releasePost();
+            await post6;
+            const keptConfirmedAfter504 = widget.messages.some(m => m.id === 74);
+            const noExtraErrorAfter504 = widget.messages.length === msgCountBefore504;
+            const unreadAfter504Confirmed = widget.hasUnreadBelow;
+
+            const existingMsg = {
+              _key: 'tmp-existing-409',
+              id: null,
+              role: 'user',
+              sender: 'user',
+              content: 'Хендоф 409',
+              created_at: '',
+              error: '',
+              showOperatorFallback: false,
+              cartUpdated: false,
+            };
+            widget.messages.push(existingMsg);
+            msgContainer.scrollTop = 100;
+            widget.handleMessagesScroll();
+            const post7 = widget.sendOperatorMessage('Хендоф 409', existingMsg);
+            const scrollDuring409Handoff = msgContainer.scrollTop;
+            releasePost();
+            await post7;
+
             process.stdout.write(JSON.stringify({
               unreadAfterOwnConfirm,
               scrollAfterOwnConfirm,
+              lastIdAfterOwnConfirm,
               msg1CreatedAt: msg1Confirmed ? msg1Confirmed.created_at : '',
               unreadAfterSseOwnEcho,
               unreadAfterSseEchoPostResolve,
@@ -1103,11 +1198,16 @@ class ChatWidgetUxV2Test(TestCase):
               unreadAfterNetworkErrWhileReadingUp,
               scrollAfterNetworkErrWhileReadingUp,
               errorMsg5,
+              keptConfirmedAfter504,
+              noExtraErrorAfter504,
+              unreadAfter504Confirmed,
+              scrollDuring409Handoff,
             }));
             """
         )
         self.assertFalse(result['unreadAfterOwnConfirm'])
         self.assertEqual(result['scrollAfterOwnConfirm'], 100)
+        self.assertEqual(result['lastIdAfterOwnConfirm'], 70)
         self.assertEqual(result['msg1CreatedAt'], '19:20')
         self.assertFalse(result['unreadAfterSseOwnEcho'])
         self.assertFalse(result['unreadAfterSseEchoPostResolve'])
@@ -1122,6 +1222,10 @@ class ChatWidgetUxV2Test(TestCase):
         self.assertTrue(result['unreadAfterNetworkErrWhileReadingUp'])
         self.assertEqual(result['scrollAfterNetworkErrWhileReadingUp'], 100)
         self.assertIn('Помилка мережі', result['errorMsg5'])
+        self.assertTrue(result['keptConfirmedAfter504'])
+        self.assertTrue(result['noExtraErrorAfter504'])
+        self.assertFalse(result['unreadAfter504Confirmed'])
+        self.assertEqual(result['scrollDuring409Handoff'], 100)
 
     def test_ac34_reset_chat_restores_focus_inside_open_dialog_and_confirm_cancel(self) -> None:
         self.assertIn('x-ref="resetBtn"', self.rendered)
@@ -1266,6 +1370,257 @@ class ChatWidgetUxV2Test(TestCase):
         self.assertEqual(result['focusWhenClosed'], [])
         self.assertEqual(result['focusWhenHiddenByModal'], [])
         self.assertEqual(result['focusAfterResolvedMobileReset'], ['mobile-dialog'])
+
+    def test_ac34_deferred_xshow_focus_recovery_escalate_quick_chip_and_no_focus_steal(self) -> None:
+        self.assertIn(
+            '@keydown.escape.window="if ($event.isComposing || $event.keyCode === 229) return;',
+            self.rendered,
+        )
+
+        result = self._run_node(
+            """
+            const encoder = new TextEncoder();
+            let releaseStreamDone = null;
+            const fetchImpl = (url) => {
+              if (url === '/support/chat/reset/') {
+                return Promise.resolve({
+                  ok: true,
+                  status: 200,
+                  json: async () => ({
+                    status: 'ok',
+                    session_uuid: '55555555-5555-5555-5555-555555555555',
+                  }),
+                });
+              }
+              if (url === '/support/chat/escalate/') {
+                return Promise.resolve({
+                  ok: true,
+                  status: 200,
+                  json: async () => ({
+                    session_uuid: '66666666-6666-6666-6666-666666666666',
+                    status: 'ESCALATED',
+                    is_escalated: true,
+                    operator_connected: false,
+                    is_working_hours: true,
+                    working_hours_label: '10:00–22:00',
+                    last_message_id: 12,
+                    messages: [
+                      {
+                        id: 12,
+                        role: 'system',
+                        sender: 'system',
+                        content: 'Передано оператору',
+                        created_at: '19:30',
+                      },
+                    ],
+                  }),
+                });
+              }
+              if (url === '/support/chat/stream/') {
+                let step = 0;
+                return Promise.resolve({
+                  ok: true,
+                  status: 200,
+                  body: {
+                    getReader: () => ({
+                      read: () => {
+                        if (step === 0) {
+                          step = 1;
+                          return Promise.resolve({
+                            done: false,
+                            value: encoder.encode(
+                              'data: ' + JSON.stringify({ token: 'Раджу рол' }) + '\\n\\n'
+                            ),
+                          });
+                        }
+                        if (step === 1) {
+                          step = 2;
+                          return new Promise((resolve) => {
+                            releaseStreamDone = () => resolve({
+                              done: false,
+                              value: encoder.encode(
+                                'data: ' + JSON.stringify({ done: true }) + '\\n\\n'
+                              ),
+                            });
+                          });
+                        }
+                        return Promise.resolve({ done: true, value: undefined });
+                      },
+                    }),
+                  },
+                });
+              }
+              throw new Error('Unexpected fetch: ' + url);
+            };
+
+            const rafQueue = new Map();
+            let nextRafId = 1;
+            let cancelledRafCount = 0;
+            const bodyEl = { name: 'body' };
+            const docEl = { name: 'html' };
+            const outsideBtn = { name: 'outside-btn' };
+            const chipEl = { name: 'chip' };
+            const domDoc = {
+              hidden: false,
+              visibilityState: 'visible',
+              body: bodyEl,
+              documentElement: docEl,
+              activeElement: bodyEl,
+              cookie: 'csrftoken=test-csrf-token',
+              querySelector: () => null,
+              getElementById: () => null,
+              addEventListener: () => {},
+              removeEventListener: () => {},
+            };
+
+            let formVisible = false;
+            const refs = {
+              msgContainer: { scrollTop: 0, scrollHeight: 400, clientHeight: 400 },
+              chatDialog: {
+                name: 'dialog',
+                contains: (el) => el === refs.chatDialog || el === refs.chatInput || el === chipEl,
+                focus: () => { domDoc.activeElement = refs.chatDialog; },
+              },
+              chatInput: {
+                name: 'input',
+                style: { height: '' },
+                scrollHeight: 44,
+                disabled: false,
+                focus: () => {
+                  if (formVisible && !refs.chatInput.disabled) {
+                    domDoc.activeElement = refs.chatInput;
+                  }
+                },
+              },
+            };
+
+            const { widget, timers } = makeWidget({
+              fetchImpl,
+              document: domDoc,
+              window: {
+                htmx: null,
+                matchMedia: (q) => ({ matches: q === '(min-width: 640px)' }),
+                requestAnimationFrame: (cb) => {
+                  const id = nextRafId++;
+                  rafQueue.set(id, cb);
+                  return id;
+                },
+                cancelAnimationFrame: (id) => {
+                  if (rafQueue.delete(id)) cancelledRafCount += 1;
+                },
+              },
+              refs,
+            });
+
+            widget.open = true;
+            widget.status = 'RESOLVED';
+            formVisible = false;
+            domDoc.activeElement = bodyEl;
+            await widget.resetChat();
+            const activeBeforeAlpinePaint = domDoc.activeElement.name;
+            const rafPendingAfterHiddenInput = rafQueue.size;
+            formVisible = true;
+            for (const [id, cb] of Array.from(rafQueue.entries())) {
+              rafQueue.delete(id);
+              cb();
+            }
+            const activeAfterAlpinePaint = domDoc.activeElement.name;
+
+            widget.status = 'RESOLVED';
+            formVisible = false;
+            domDoc.activeElement = bodyEl;
+            await widget.resetChat();
+            widget.closeChat(false);
+            const rafRemainingAfterClose = rafQueue.size;
+            const activeAfterCloseCancel = domDoc.activeElement.name;
+
+            widget.open = true;
+            widget.status = 'RESOLVED';
+            formVisible = false;
+            domDoc.activeElement = bodyEl;
+            await widget.resetChat();
+            domDoc.activeElement = outsideBtn;
+            formVisible = true;
+            for (const [id, cb] of Array.from(rafQueue.entries())) {
+              rafQueue.delete(id);
+              cb();
+            }
+            const activeAfterOutsideClickBeforePaint = domDoc.activeElement.name;
+
+            domDoc.visibilityState = 'hidden';
+            widget.status = 'RESOLVED';
+            formVisible = false;
+            domDoc.activeElement = bodyEl;
+            await widget.resetChat();
+            formVisible = true;
+            for (const [id, entry] of Array.from(timers.entries())) {
+              timers.delete(id);
+              entry.fn();
+            }
+            const activeAfterHiddenTabTimeout = domDoc.activeElement.name;
+            domDoc.visibilityState = 'visible';
+
+            domDoc.activeElement = chipEl;
+            widget.sendQuick('Що порадиш на вечерю?');
+            const activeMidQuickStream = domDoc.activeElement.name;
+            await new Promise(r => setImmediate(r));
+            releaseStreamDone();
+            await new Promise(r => setImmediate(r));
+            await new Promise(r => setImmediate(r));
+            const activeAfterQuickStream = domDoc.activeElement.name;
+
+            domDoc.activeElement = refs.chatInput;
+            widget.input = 'Ще запитання';
+            const stream2 = widget.sendMessage();
+            await new Promise(r => setImmediate(r));
+            domDoc.activeElement = outsideBtn;
+            releaseStreamDone();
+            await stream2;
+            const activeAfterOutsideFocusMidStream = domDoc.activeElement.name;
+
+            domDoc.activeElement = bodyEl;
+            await widget.escalateToOperator('HUMAN_REQUESTED', '');
+            const activeAfterDesktopEscalate = domDoc.activeElement.name;
+
+            domDoc.activeElement = refs.chatInput;
+            widget.applySessionState({
+              status: 'RESOLVED',
+              is_escalated: false,
+              operator_connected: false,
+            }, false);
+            const activeAfterSseResolved = domDoc.activeElement.name;
+
+            process.stdout.write(JSON.stringify({
+              activeBeforeAlpinePaint,
+              rafPendingAfterHiddenInput,
+              activeAfterAlpinePaint,
+              cancelledRafCount,
+              rafRemainingAfterClose,
+              activeAfterCloseCancel,
+              activeAfterOutsideClickBeforePaint,
+              activeAfterHiddenTabTimeout,
+              activeMidQuickStream,
+              activeAfterQuickStream,
+              activeAfterOutsideFocusMidStream,
+              activeAfterDesktopEscalate,
+              activeAfterSseResolved,
+            }));
+            """
+        )
+
+        self.assertEqual(result['activeBeforeAlpinePaint'], 'dialog')
+        self.assertEqual(result['rafPendingAfterHiddenInput'], 1)
+        self.assertEqual(result['activeAfterAlpinePaint'], 'input')
+        self.assertGreaterEqual(result['cancelledRafCount'], 1)
+        self.assertEqual(result['rafRemainingAfterClose'], 0)
+        self.assertEqual(result['activeAfterCloseCancel'], 'dialog')
+        self.assertEqual(result['activeAfterOutsideClickBeforePaint'], 'outside-btn')
+        self.assertEqual(result['activeAfterHiddenTabTimeout'], 'input')
+        self.assertEqual(result['activeMidQuickStream'], 'dialog')
+        self.assertEqual(result['activeAfterQuickStream'], 'input')
+        self.assertEqual(result['activeAfterOutsideFocusMidStream'], 'outside-btn')
+        self.assertEqual(result['activeAfterDesktopEscalate'], 'input')
+        self.assertEqual(result['activeAfterSseResolved'], 'dialog')
 
     def test_ac35_local_tailwind_css_rebuilt_csp_nonce_and_markdown_xss_preserved(self) -> None:
         tailwind_css = (
