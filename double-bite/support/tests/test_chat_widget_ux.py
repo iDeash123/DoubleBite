@@ -77,8 +77,8 @@ class ChatWidgetUxV2Test(TestCase):
             }}),
           }}));
           const sandbox = {{
-            document: doc,
-            window: {{ htmx: null }},
+            document: options.document || doc,
+            window: options.window || {{ htmx: null }},
             fetch: fetchImpl,
             AbortController,
             TextDecoder,
@@ -133,6 +133,7 @@ class ChatWidgetUxV2Test(TestCase):
         lowered_widget = self.rendered.lower()
         for forbidden in ('gemini', 'mistral', 'chatgpt', 'openai'):
             self.assertNotIn(forbidden, lowered_widget)
+        self.assertIsNone(re.search(r'\b(?:llm|gpt)\b', lowered_widget))
 
         self.assertIn('x-show="isEscalated || isResolved"', self.rendered)
         self.assertIn('Очікуємо менеджера', self.rendered)
@@ -681,6 +682,221 @@ class ChatWidgetUxV2Test(TestCase):
         self.assertTrue(result['clearedWhenScrolledBackNearBottom'])
         self.assertEqual(result['mergedCount'], 1)
 
+    def test_ac34_focus_handoff_resize_scroll_sync_abort_resilience_and_wcag_contracts(self) -> None:
+        self.assertIn('aria-label="Стоп — зупинити генерацію відповіді"', self.rendered)
+        self.assertIn("Нові повідомлення — прокрутити донизу", self.rendered)
+        self.assertIn("Донизу — прокрутити чат", self.rendered)
+        self.assertIn('aria-label="Новий діалог"', self.rendered)
+        self.assertIn('select-text', self.rendered)
+        self.assertIn('focus-visible:outline-2', self.rendered)
+        self.assertIn('focus-visible:outline-db-crust-dark', self.rendered)
+        self.assertIn('@transitionend="handleDialogTransitionEnd($event)"', self.rendered)
+
+        result = self._run_node(
+            """
+            const focusLog = [];
+            const toggleBtn = { focus: () => { focusLog.push('toggle'); } };
+            const desktopDoc = {
+              hidden: false,
+              cookie: 'csrftoken=test-csrf-token',
+              querySelector: () => null,
+              getElementById: (id) => (id === 'ai-chat-toggle-btn' ? toggleBtn : null),
+              addEventListener: () => {},
+              removeEventListener: () => {},
+            };
+            const chatInputRef = {
+              style: { height: '' },
+              scrollHeight: 60,
+              offsetHeight: 44,
+              clientHeight: 42,
+              disabled: false,
+              focus: () => { focusLog.push('input'); },
+            };
+            const chatDialogRef = {
+              focus: () => { focusLog.push('dialog'); },
+            };
+            const msgContainerRef = { scrollTop: 0, scrollHeight: 616, clientHeight: 464 };
+
+            let rejectReadAsTypeError = null;
+            let readerCancelCount = 0;
+            const fetchImpl = (url) => {
+              if (url === '/support/chat/stream/') {
+                return Promise.resolve({
+                  ok: true,
+                  status: 200,
+                  body: {
+                    getReader: () => ({
+                      cancel: async () => { readerCancelCount += 1; },
+                      read: () => new Promise((_resolve, reject) => {
+                        rejectReadAsTypeError = () => reject(new TypeError('stream cancelled'));
+                      }),
+                    }),
+                  },
+                });
+              }
+              if (url === '/support/chat/reset/') {
+                return Promise.resolve({
+                  ok: true,
+                  status: 200,
+                  json: async () => ({ status: 'ok', session_uuid: '33333333-3333-3333-3333-333333333333' }),
+                });
+              }
+              throw new Error('Unexpected fetch: ' + url);
+            };
+
+            const { widget: wDesktop, timers: desktopTimers } = makeWidget({
+              fetchImpl,
+              document: desktopDoc,
+              window: {
+                htmx: null,
+                matchMedia: (q) => ({ matches: q === '(min-width: 640px)' }),
+              },
+              refs: {
+                msgContainer: msgContainerRef,
+                chatInput: chatInputRef,
+                chatDialog: chatDialogRef,
+              },
+            });
+
+            wDesktop.autoResizeInput();
+            const borderBoxHeightTwoLines = chatInputRef.style.height;
+
+            wDesktop.openChat();
+            const focusedOnDesktopOpen = focusLog[focusLog.length - 1];
+
+            wDesktop.closeChat(false);
+            const focusedOnModalClose = focusLog[focusLog.length - 1];
+
+            wDesktop.closeChat(true);
+            const focusedOnExplicitClose = focusLog[focusLog.length - 1];
+
+            const { widget: wMobile } = makeWidget({
+              document: desktopDoc,
+              window: {
+                htmx: null,
+                matchMedia: () => ({ matches: false }),
+              },
+              refs: {
+                msgContainer: { scrollTop: 0, scrollHeight: 400, clientHeight: 400 },
+                chatInput: {
+                  style: { height: '' },
+                  scrollHeight: 44,
+                  disabled: false,
+                  focus: () => { focusLog.push('mobile-input'); },
+                },
+                chatDialog: { focus: () => { focusLog.push('mobile-dialog'); } },
+              },
+            });
+            wMobile.openChat();
+            const focusedOnMobileOpen = focusLog[focusLog.length - 1];
+
+            wDesktop.open = true;
+            wDesktop.input = 'Тест переривання';
+            const streamPromise = wDesktop.sendMessage();
+            await new Promise(r => setImmediate(r));
+            msgContainerRef.scrollTop = 0;
+            wDesktop.handleMessagesScroll();
+            wDesktop.hasUnreadBelow = false;
+            wDesktop.stopStreaming();
+            const focusedAfterStop = focusLog[focusLog.length - 1];
+            if (rejectReadAsTypeError) rejectReadAsTypeError();
+            await streamPromise;
+            const errorBubbleAfterTypeErrorAbort = wDesktop.messages.some(m => Boolean(m.error));
+            const unreadFalselySetOnAbort = wDesktop.hasUnreadBelow;
+
+            wDesktop.isNearBottom = false;
+            wDesktop.hasUnreadBelow = true;
+            msgContainerRef.clientHeight = 566;
+            msgContainerRef.scrollTop = 0;
+            wDesktop.toggleExpanded();
+            const nearAfterExpandResize = wDesktop.isNearBottom;
+            const unreadAfterExpandResize = wDesktop.hasUnreadBelow;
+            wDesktop.handleDialogTransitionEnd({
+              target: chatDialogRef,
+              propertyName: 'height',
+            });
+            const resizeTimersRemainingAfterTransition = desktopTimers.size;
+
+            msgContainerRef.scrollHeight = 900;
+            msgContainerRef.clientHeight = 420;
+            msgContainerRef.scrollTop = 480;
+            wDesktop.isNearBottom = true;
+            wDesktop.toggleExpanded();
+            const anchoredBottomAfterCollapse = msgContainerRef.scrollTop === 900;
+
+            wDesktop.input = 'Незавершена чернетка\\nРядок 2';
+            await wDesktop.resetChat();
+            const draftClearedAfterReset = wDesktop.input === '';
+
+            const encoder = new TextEncoder();
+            const { widget: wDoneOnly } = makeWidget({
+              fetchImpl: async (url) => {
+                if (url === '/support/chat/stream/') {
+                  const chunks = [
+                    'data: ' + JSON.stringify({ token: 'Привіт' }) + '\\n\\n',
+                    'data: ' + JSON.stringify({ done: true }) + '\\n\\n',
+                  ];
+                  let idx = 0;
+                  return {
+                    ok: true,
+                    status: 200,
+                    body: {
+                      getReader: () => ({
+                        read: async () => {
+                          if (idx === 1) {
+                            wDoneOnly.isNearBottom = false;
+                            wDoneOnly.hasUnreadBelow = false;
+                          }
+                          if (idx >= chunks.length) return { done: true, value: undefined };
+                          return { done: false, value: encoder.encode(chunks[idx++]) };
+                        },
+                      }),
+                    },
+                  };
+                }
+                throw new Error('Unexpected fetch: ' + url);
+              },
+            });
+            wDoneOnly.input = 'Привіт';
+            await wDoneOnly.sendMessage();
+            const doneOnlyDidNotTriggerUnread = !wDoneOnly.hasUnreadBelow;
+
+            process.stdout.write(JSON.stringify({
+              borderBoxHeightTwoLines,
+              focusedOnDesktopOpen,
+              focusedOnModalClose,
+              focusedOnExplicitClose,
+              focusedOnMobileOpen,
+              focusedAfterStop,
+              readerCancelCount,
+              errorBubbleAfterTypeErrorAbort,
+              unreadFalselySetOnAbort,
+              nearAfterExpandResize,
+              unreadAfterExpandResize,
+              resizeTimersRemainingAfterTransition,
+              anchoredBottomAfterCollapse,
+              draftClearedAfterReset,
+              doneOnlyDidNotTriggerUnread,
+            }));
+            """
+        )
+
+        self.assertEqual(result['borderBoxHeightTwoLines'], '62px')
+        self.assertEqual(result['focusedOnDesktopOpen'], 'input')
+        self.assertEqual(result['focusedOnModalClose'], 'input')
+        self.assertEqual(result['focusedOnExplicitClose'], 'toggle')
+        self.assertEqual(result['focusedOnMobileOpen'], 'mobile-dialog')
+        self.assertEqual(result['focusedAfterStop'], 'input')
+        self.assertGreaterEqual(result['readerCancelCount'], 1)
+        self.assertFalse(result['errorBubbleAfterTypeErrorAbort'])
+        self.assertFalse(result['unreadFalselySetOnAbort'])
+        self.assertTrue(result['nearAfterExpandResize'])
+        self.assertFalse(result['unreadAfterExpandResize'])
+        self.assertEqual(result['resizeTimersRemainingAfterTransition'], 0)
+        self.assertTrue(result['anchoredBottomAfterCollapse'])
+        self.assertTrue(result['draftClearedAfterReset'])
+        self.assertTrue(result['doneOnlyDidNotTriggerUnread'])
+
     def test_ac35_local_tailwind_css_rebuilt_csp_nonce_and_markdown_xss_preserved(self) -> None:
         tailwind_css = (
             Path(settings.BASE_DIR) / 'static' / 'css' / 'tailwind.css'
@@ -699,7 +915,11 @@ class ChatWidgetUxV2Test(TestCase):
             'bottom-2',
             'flex-nowrap',
             'resize-none',
+            'select-text',
             r'sm\:min-h-\[34px\]',
+            r'sm\:hidden',
+            r'focus-visible\:outline-2',
+            r'focus-visible\:outline-db-crust-dark',
         )
         for utility in required_utilities:
             self.assertIn(utility, tailwind_css, f'Missing compiled CSS utility: {utility}')
