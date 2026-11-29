@@ -558,9 +558,9 @@ class ChatWidgetUxV2Test(TestCase):
         self.assertTrue(result['nativeClearsInlineHeight'])
         self.assertFalse(result['shiftPrevented'])
         self.assertEqual(result['sentAfterShiftEnter'], 0)
-        self.assertTrue(result['imeComposingPrevented'])
+        self.assertFalse(result['imeComposingPrevented'])
         self.assertEqual(result['sentAfterImeComposing'], 0)
-        self.assertTrue(result['safari229Prevented'])
+        self.assertFalse(result['safari229Prevented'])
         self.assertEqual(result['sentAfterSafari229'], 0)
         self.assertTrue(result['plainEnterPrevented'])
         self.assertTrue(result['inputHeightReset'])
@@ -896,6 +896,376 @@ class ChatWidgetUxV2Test(TestCase):
         self.assertTrue(result['anchoredBottomAfterCollapse'])
         self.assertTrue(result['draftClearedAfterReset'])
         self.assertTrue(result['doneOnlyDidNotTriggerUnread'])
+
+    def test_ac34_escalated_send_scroll_and_sse_echo_respect_reading_history(self) -> None:
+        result = self._run_node(
+            """
+            const instances = [];
+            class FakeEventSource {
+              static CONNECTING = 0;
+              static OPEN = 1;
+              static CLOSED = 2;
+              constructor(url) {
+                this.url = url;
+                this.readyState = FakeEventSource.OPEN;
+                this.handlers = {};
+                this.onopen = null;
+                this.onerror = null;
+                instances.push(this);
+              }
+              addEventListener(type, fn) {
+                (this.handlers[type] ||= []).push(fn);
+              }
+              emitOpen() {
+                this.readyState = FakeEventSource.OPEN;
+                if (this.onopen) this.onopen({});
+              }
+              emit(type, payload) {
+                for (const fn of (this.handlers[type] || [])) {
+                  fn({ data: JSON.stringify(payload) });
+                }
+              }
+              close() {
+                this.readyState = FakeEventSource.CLOSED;
+              }
+            }
+
+            let step = 0;
+            let releasePost = null;
+            const fetchImpl = (url) => {
+              if (url === '/support/chat/message/') {
+                step += 1;
+                const currentStep = step;
+                if (currentStep === 1) {
+                  return new Promise((resolve) => {
+                    releasePost = () => resolve({
+                      ok: true,
+                      status: 201,
+                      json: async () => ({
+                        message: {
+                          id: 71,
+                          role: 'user',
+                          sender: 'user',
+                          content: 'Повідомлення 1',
+                          created_at: '19:20',
+                        },
+                        is_working_hours: true,
+                      }),
+                    });
+                  });
+                }
+                if (currentStep === 2) {
+                  return new Promise((resolve) => {
+                    releasePost = () => resolve({
+                      ok: true,
+                      status: 201,
+                      json: async () => ({
+                        message: {
+                          id: 72,
+                          role: 'user',
+                          sender: 'user',
+                          content: 'Повідомлення 2',
+                          created_at: '19:21',
+                        },
+                        is_working_hours: true,
+                      }),
+                    });
+                  });
+                }
+                if (currentStep === 3) {
+                  return new Promise((resolve) => {
+                    releasePost = () => resolve({
+                      ok: false,
+                      status: 500,
+                      json: async () => ({ error: 'Серверна помилка' }),
+                    });
+                  });
+                }
+                if (currentStep === 4) {
+                  return Promise.resolve({
+                    ok: false,
+                    status: 500,
+                    json: async () => ({ error: 'Помилка біля низу' }),
+                  });
+                }
+                if (currentStep === 5) {
+                  return new Promise((_resolve, reject) => {
+                    releasePost = () => reject(new Error('Network down'));
+                  });
+                }
+              }
+              throw new Error('Unexpected fetch: ' + url);
+            };
+
+            const msgContainer = { scrollTop: 800, scrollHeight: 1200, clientHeight: 400 };
+            const { widget } = makeWidget({
+              fetchImpl,
+              window: { htmx: null, EventSource: FakeEventSource },
+              refs: { msgContainer, chatInput: { style: { height: '' }, scrollHeight: 44 } },
+            });
+            widget.open = true;
+            widget.sessionUuid = '88888888-8888-8888-8888-888888888888';
+            widget.status = 'ESCALATED';
+            widget.isEscalated = true;
+            widget.lastMessageId = 70;
+            widget.startRealtime(false);
+            const es = instances[0];
+            es.emitOpen();
+
+            widget.input = 'Повідомлення 1';
+            const post1 = widget.sendMessage();
+            msgContainer.scrollTop = 100;
+            widget.handleMessagesScroll();
+            releasePost();
+            await post1;
+            const unreadAfterOwnConfirm = widget.hasUnreadBelow;
+            const scrollAfterOwnConfirm = msgContainer.scrollTop;
+            const msg1Confirmed = widget.messages.find(m => m.id === 71);
+
+            widget.input = 'Повідомлення 2';
+            const post2 = widget.sendMessage();
+            msgContainer.scrollTop = 100;
+            widget.handleMessagesScroll();
+            es.emit('message', {
+              type: 'message',
+              session_uuid: widget.sessionUuid,
+              event_id: 72,
+              data: {
+                id: 72,
+                role: 'user',
+                sender: 'user',
+                content: 'Повідомлення 2',
+                created_at: '19:21',
+              },
+            });
+            const unreadAfterSseOwnEcho = widget.hasUnreadBelow;
+            releasePost();
+            await post2;
+            const unreadAfterSseEchoPostResolve = widget.hasUnreadBelow;
+            const countMsg72 = widget.messages.filter(m => m.id === 72 || m.content === 'Повідомлення 2').length;
+
+            es.emit('message', {
+              type: 'message',
+              session_uuid: widget.sessionUuid,
+              event_id: 73,
+              data: {
+                id: 73,
+                role: 'operator',
+                sender: 'operator',
+                content: 'Я вже тут',
+                created_at: '19:22',
+              },
+            });
+            const unreadAfterOperatorMsg = widget.hasUnreadBelow;
+            const scrollAfterOperatorMsg = msgContainer.scrollTop;
+
+            widget.input = 'Повідомлення 3';
+            const post3 = widget.sendMessage();
+            msgContainer.scrollTop = 100;
+            widget.handleMessagesScroll();
+            releasePost();
+            await post3;
+            const unreadAfterErrorWhileReadingUp = widget.hasUnreadBelow;
+            const scrollAfterErrorWhileReadingUp = msgContainer.scrollTop;
+            const errorMsg3 = widget.messages[widget.messages.length - 1]?.error || '';
+
+            msgContainer.scrollTop = 800;
+            widget.handleMessagesScroll();
+            widget.input = 'Повідомлення 4';
+            await widget.sendMessage();
+            const unreadAfterErrorNearBottom = widget.hasUnreadBelow;
+            const scrollAfterErrorNearBottom = msgContainer.scrollTop;
+
+            widget.input = 'Повідомлення 5';
+            const post5 = widget.sendMessage();
+            msgContainer.scrollTop = 100;
+            widget.handleMessagesScroll();
+            releasePost();
+            await post5;
+            const unreadAfterNetworkErrWhileReadingUp = widget.hasUnreadBelow;
+            const scrollAfterNetworkErrWhileReadingUp = msgContainer.scrollTop;
+            const errorMsg5 = widget.messages[widget.messages.length - 1]?.error || '';
+
+            process.stdout.write(JSON.stringify({
+              unreadAfterOwnConfirm,
+              scrollAfterOwnConfirm,
+              msg1CreatedAt: msg1Confirmed ? msg1Confirmed.created_at : '',
+              unreadAfterSseOwnEcho,
+              unreadAfterSseEchoPostResolve,
+              countMsg72,
+              unreadAfterOperatorMsg,
+              scrollAfterOperatorMsg,
+              unreadAfterErrorWhileReadingUp,
+              scrollAfterErrorWhileReadingUp,
+              errorMsg3,
+              unreadAfterErrorNearBottom,
+              scrollAfterErrorNearBottom,
+              unreadAfterNetworkErrWhileReadingUp,
+              scrollAfterNetworkErrWhileReadingUp,
+              errorMsg5,
+            }));
+            """
+        )
+        self.assertFalse(result['unreadAfterOwnConfirm'])
+        self.assertEqual(result['scrollAfterOwnConfirm'], 100)
+        self.assertEqual(result['msg1CreatedAt'], '19:20')
+        self.assertFalse(result['unreadAfterSseOwnEcho'])
+        self.assertFalse(result['unreadAfterSseEchoPostResolve'])
+        self.assertEqual(result['countMsg72'], 1)
+        self.assertTrue(result['unreadAfterOperatorMsg'])
+        self.assertEqual(result['scrollAfterOperatorMsg'], 100)
+        self.assertTrue(result['unreadAfterErrorWhileReadingUp'])
+        self.assertEqual(result['scrollAfterErrorWhileReadingUp'], 100)
+        self.assertEqual(result['errorMsg3'], 'Серверна помилка')
+        self.assertFalse(result['unreadAfterErrorNearBottom'])
+        self.assertEqual(result['scrollAfterErrorNearBottom'], 1200)
+        self.assertTrue(result['unreadAfterNetworkErrWhileReadingUp'])
+        self.assertEqual(result['scrollAfterNetworkErrWhileReadingUp'], 100)
+        self.assertIn('Помилка мережі', result['errorMsg5'])
+
+    def test_ac34_reset_chat_restores_focus_inside_open_dialog_and_confirm_cancel(self) -> None:
+        self.assertIn('x-ref="resetBtn"', self.rendered)
+        self.assertIn('closeResetConfirm(true)', self.rendered)
+
+        result = self._run_node(
+            """
+            let resetFail = false;
+            const fetchImpl = async (url) => {
+              if (url === '/support/chat/reset/') {
+                if (resetFail) {
+                  return {
+                    ok: false,
+                    status: 500,
+                    json: async () => ({ error: 'Не вдалося скинути чат' }),
+                  };
+                }
+                return {
+                  ok: true,
+                  status: 200,
+                  json: async () => ({
+                    status: 'ok',
+                    session_uuid: '77777777-7777-7777-7777-777777777777',
+                  }),
+                };
+              }
+              throw new Error('Unexpected fetch: ' + url);
+            };
+
+            const focusLog = [];
+            const desktopRefs = {
+              msgContainer: { scrollTop: 0, scrollHeight: 400, clientHeight: 400 },
+              chatDialog: { focus: () => { focusLog.push('dialog'); } },
+              resetBtn: { disabled: false, focus: () => { focusLog.push('reset-btn'); } },
+            };
+            const { widget: wDesktop } = makeWidget({
+              fetchImpl,
+              window: {
+                htmx: null,
+                matchMedia: (q) => ({ matches: q === '(min-width: 640px)' }),
+              },
+              refs: desktopRefs,
+            });
+            desktopRefs.chatInput = {
+              style: { height: '' },
+              scrollHeight: 44,
+              get disabled() {
+                return Boolean(
+                  wDesktop.loading || wDesktop.escalating || wDesktop.resetting || wDesktop.isResolved
+                );
+              },
+              focus: () => { focusLog.push('input'); },
+            };
+
+            wDesktop.open = true;
+            wDesktop.status = 'RESOLVED';
+            await wDesktop.resetChat();
+            const focusAfterResolvedDesktopReset = focusLog.slice();
+
+            focusLog.length = 0;
+            wDesktop.status = 'ESCALATED';
+            wDesktop.isEscalated = true;
+            wDesktop.requestResetChat();
+            const confirmOpenedBeforeReset = wDesktop.confirmResetOpen;
+            await wDesktop.resetChat();
+            const focusAfterConfirmDesktopReset = focusLog.slice();
+            const confirmClosedAfterReset = !wDesktop.confirmResetOpen;
+
+            focusLog.length = 0;
+            wDesktop.status = 'ESCALATED';
+            wDesktop.isEscalated = true;
+            wDesktop.requestResetChat();
+            wDesktop.closeResetConfirm(true);
+            const focusAfterCancelConfirm = focusLog.slice();
+            const confirmClosedAfterCancel = !wDesktop.confirmResetOpen;
+
+            focusLog.length = 0;
+            resetFail = true;
+            wDesktop.status = 'ESCALATED';
+            wDesktop.isEscalated = true;
+            wDesktop.requestResetChat();
+            await wDesktop.resetChat();
+            const focusAfterFailedReset = focusLog.slice();
+            resetFail = false;
+
+            focusLog.length = 0;
+            wDesktop.open = false;
+            wDesktop.status = 'RESOLVED';
+            await wDesktop.resetChat();
+            const focusWhenClosed = focusLog.slice();
+
+            focusLog.length = 0;
+            wDesktop.open = true;
+            wDesktop.hiddenByModal = true;
+            wDesktop.status = 'RESOLVED';
+            await wDesktop.resetChat();
+            const focusWhenHiddenByModal = focusLog.slice();
+
+            const mobileFocusLog = [];
+            const { widget: wMobile } = makeWidget({
+              fetchImpl,
+              window: {
+                htmx: null,
+                matchMedia: () => ({ matches: false }),
+              },
+              refs: {
+                msgContainer: { scrollTop: 0, scrollHeight: 400, clientHeight: 400 },
+                chatInput: {
+                  style: { height: '' },
+                  scrollHeight: 44,
+                  disabled: false,
+                  focus: () => { mobileFocusLog.push('mobile-input'); },
+                },
+                chatDialog: { focus: () => { mobileFocusLog.push('mobile-dialog'); } },
+              },
+            });
+            wMobile.open = true;
+            wMobile.status = 'RESOLVED';
+            await wMobile.resetChat();
+
+            process.stdout.write(JSON.stringify({
+              focusAfterResolvedDesktopReset,
+              confirmOpenedBeforeReset,
+              focusAfterConfirmDesktopReset,
+              confirmClosedAfterReset,
+              focusAfterCancelConfirm,
+              confirmClosedAfterCancel,
+              focusAfterFailedReset,
+              focusWhenClosed,
+              focusWhenHiddenByModal,
+              focusAfterResolvedMobileReset: mobileFocusLog,
+            }));
+            """
+        )
+        self.assertEqual(result['focusAfterResolvedDesktopReset'], ['input'])
+        self.assertTrue(result['confirmOpenedBeforeReset'])
+        self.assertEqual(result['focusAfterConfirmDesktopReset'], ['input'])
+        self.assertTrue(result['confirmClosedAfterReset'])
+        self.assertEqual(result['focusAfterCancelConfirm'], ['reset-btn'])
+        self.assertTrue(result['confirmClosedAfterCancel'])
+        self.assertEqual(result['focusAfterFailedReset'], ['dialog'])
+        self.assertEqual(result['focusWhenClosed'], [])
+        self.assertEqual(result['focusWhenHiddenByModal'], [])
+        self.assertEqual(result['focusAfterResolvedMobileReset'], ['mobile-dialog'])
 
     def test_ac35_local_tailwind_css_rebuilt_csp_nonce_and_markdown_xss_preserved(self) -> None:
         tailwind_css = (

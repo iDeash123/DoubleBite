@@ -146,6 +146,7 @@ window.__formatMarkdown = function(text) {
     },
     focusDialogOnOpen() {
       this.$nextTick(() => {
+        if (!this.open || this.hiddenByModal) return;
         const isDesktop =
           typeof window !== 'undefined' &&
           window &&
@@ -163,6 +164,24 @@ window.__formatMarkdown = function(text) {
           dlg.focus();
         }
       });
+    },
+    closeResetConfirm(restoreFocus = false) {
+      if (!this.confirmResetOpen) return;
+      this.confirmResetOpen = false;
+      if (restoreFocus && this.open && !this.hiddenByModal) {
+        this.$nextTick(() => {
+          if (!this.open || this.hiddenByModal) return;
+          const resetBtn = this.$refs && this.$refs.resetBtn;
+          if (resetBtn && !resetBtn.disabled && typeof resetBtn.focus === 'function') {
+            resetBtn.focus();
+            return;
+          }
+          const dlg = this.$refs && this.$refs.chatDialog;
+          if (dlg && typeof dlg.focus === 'function') {
+            dlg.focus();
+          }
+        });
+      }
     },
     autoResizeInput() {
       const el = this.$refs && this.$refs.chatInput;
@@ -193,12 +212,10 @@ window.__formatMarkdown = function(text) {
     },
     handleInputKeydown(event) {
       if (!event) return;
+      if (event.isComposing || event.keyCode === 229) return;
       if (event.key === 'Enter' && !event.shiftKey) {
         if (typeof event.preventDefault === 'function') {
           event.preventDefault();
-        }
-        if (event.isComposing || event.keyCode === 229) {
-          return;
         }
         this.sendMessage();
       }
@@ -356,7 +373,7 @@ window.__formatMarkdown = function(text) {
             target.content = incoming.content || target.content;
             target.created_at = incoming.created_at || target.created_at;
             this.lastMessageId = Math.max(this.lastMessageId, incomingId);
-            return true;
+            return false;
           }
         }
         if (incoming.role === 'assistant') {
@@ -367,7 +384,7 @@ window.__formatMarkdown = function(text) {
               target.id = incomingId;
               target.created_at = incoming.created_at || target.created_at;
               this.lastMessageId = Math.max(this.lastMessageId, incomingId);
-              return true;
+              return false;
             }
           }
           const incomingTrimmed = String(incoming.content || '').trim();
@@ -379,7 +396,7 @@ window.__formatMarkdown = function(text) {
             target.id = incomingId;
             target.created_at = incoming.created_at || target.created_at;
             this.lastMessageId = Math.max(this.lastMessageId, incomingId);
-            return true;
+            return false;
           }
         }
       }
@@ -1011,6 +1028,7 @@ window.__formatMarkdown = function(text) {
         if (ownIdx !== -1) this.messages.splice(ownIdx, 1);
       };
 
+      let shouldScrollInFinally = false;
       try {
         const csrfToken = this.getCsrfToken();
         const res = await fetch('/support/chat/message/', {
@@ -1083,6 +1101,7 @@ window.__formatMarkdown = function(text) {
               showOperatorFallback: false,
               cartUpdated: false
             });
+            shouldScrollInFinally = true;
             if ((this.shouldStreamSse() || this.shouldPoll()) && !this.eventSource && !this.pollTimer) {
               this.startRealtime(false);
             }
@@ -1105,6 +1124,7 @@ window.__formatMarkdown = function(text) {
             showOperatorFallback: false,
             cartUpdated: false
           });
+          shouldScrollInFinally = true;
         }
         if ((this.shouldStreamSse() || this.shouldPoll()) && !this.eventSource && !this.pollTimer) {
           this.startRealtime(false);
@@ -1112,7 +1132,9 @@ window.__formatMarkdown = function(text) {
       } finally {
         this.streaming = false;
         this.loading = false;
-        this.scrollToBottom(false);
+        if (shouldScrollInFinally) {
+          this.scrollToBottom(false);
+        }
       }
     },
     async escalateToOperator(reason = 'HUMAN_REQUESTED', details = '') {
@@ -1197,6 +1219,7 @@ window.__formatMarkdown = function(text) {
     },
     async resetChat() {
       if (this.resetting) return;
+      let resetSucceeded = false;
       this.resetting = true;
       this.confirmResetOpen = false;
       this.stopRealtime();
@@ -1215,6 +1238,7 @@ window.__formatMarkdown = function(text) {
           data = await res.json();
         } catch (e) {}
         if (res.ok && data) {
+          resetSucceeded = true;
           this.sessionUuid = data.session_uuid || null;
           this.status = 'ACTIVE';
           this.isEscalated = false;
@@ -1267,6 +1291,19 @@ window.__formatMarkdown = function(text) {
         this.scrollToBottom(true);
       } finally {
         this.resetting = false;
+        if (this.open && !this.hiddenByModal) {
+          if (resetSucceeded) {
+            this.focusDialogOnOpen();
+          } else {
+            this.$nextTick(() => {
+              if (!this.open || this.hiddenByModal) return;
+              const dlg = this.$refs && this.$refs.chatDialog;
+              if (dlg && typeof dlg.focus === 'function') {
+                dlg.focus();
+              }
+            });
+          }
+        }
       }
     },
     async pollHistory() {
@@ -1329,7 +1366,7 @@ window.__formatMarkdown = function(text) {
   @open-dish-modal.window="hiddenByModal = true; closeChat()"
   @modal-opened.window="hiddenByModal = true; closeChat()"
   @modal-closed.window="hiddenByModal = false"
-  @keydown.escape.window="if (confirmResetOpen) { confirmResetOpen = false; } else if (open) { closeChat(true); }"
+  @keydown.escape.window="if (confirmResetOpen) { closeResetConfirm(true); } else if (open) { closeChat(true); }"
   @open-ai-chat.window="openChat(); if ($event.detail) { const q = typeof $event.detail === 'string' ? $event.detail : ($event.detail.query || $event.detail.message || ''); if (q) { input = q; $nextTick(() => autoResizeInput()); } }"
   class="select-none">
 
@@ -1429,6 +1466,7 @@ window.__formatMarkdown = function(text) {
           </button>
           <button
             type="button"
+            x-ref="resetBtn"
             @click="requestResetChat()"
             :disabled="resetting"
             aria-label="Новий діалог"
@@ -1512,7 +1550,7 @@ window.__formatMarkdown = function(text) {
         </button>
         <button
           type="button"
-          @click="confirmResetOpen = false"
+          @click="closeResetConfirm(true)"
           class="min-h-[44px] px-3 py-1.5 rounded-lg bg-white border border-db-linen text-db-text hover:bg-db-boucle text-xs font-sans font-medium transition-colors cursor-pointer"
         >
           Скасувати
