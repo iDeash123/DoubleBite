@@ -53,6 +53,19 @@ def _to_plain(value: Any) -> Any:
     return value
 
 
+def _has_complete_json_object(bucket: dict[str, Any]) -> bool:
+    if bucket.get('arg_dict') is not None:
+        return True
+    joined = ''.join(bucket.get('arg_parts') or []).strip()
+    if not joined:
+        return False
+    try:
+        parsed = json.loads(joined)
+    except json.JSONDecodeError:
+        return False
+    return isinstance(parsed, dict)
+
+
 class GeminiSupportAgent:
     def __init__(
         self,
@@ -335,42 +348,98 @@ class GeminiSupportAgent:
             else:
                 tc_index = pos
 
-            bucket = tool_calls_by_index.setdefault(
-                tc_index,
-                {
-                    'id': f'call_{round_num}_{tc_index}',
-                    'has_explicit_id': False,
-                    'name': '',
-                    'arg_parts': [],
-                    'arg_dict': None,
-                    'raw_other': None,
-                    'has_raw_other': False,
-                    'extra_content': None,
-                },
+            raw_tc_id = tc.get('id') if is_dict else getattr(tc, 'id', None)
+            tc_id = (
+                raw_tc_id
+                if isinstance(raw_tc_id, str) and raw_tc_id and raw_tc_id != 'null'
+                else None
             )
+
+            fn = tc.get('function') if is_dict else getattr(tc, 'function', None)
+            fn_name: str | None = None
+            fn_args: Any = None
+            if fn is not None:
+                fn_is_dict = isinstance(fn, dict)
+                raw_fn_name = fn.get('name') if fn_is_dict else getattr(fn, 'name', None)
+                if isinstance(raw_fn_name, str) and raw_fn_name:
+                    fn_name = raw_fn_name
+                fn_args = (
+                    fn.get('arguments')
+                    if fn_is_dict
+                    else getattr(fn, 'arguments', None)
+                )
+
+            bucket: dict[str, Any] | None = None
+            if tc_id is not None:
+                for existing in tool_calls_by_index.values():
+                    if existing.get('has_explicit_id') and existing.get('id') == tc_id:
+                        bucket = existing
+                        break
+
+            if bucket is None:
+                candidate: dict[str, Any] | None = None
+                for key in sorted(tool_calls_by_index, reverse=True):
+                    existing = tool_calls_by_index[key]
+                    if existing.get('raw_index', key) == tc_index:
+                        candidate = existing
+                        break
+
+                starts_new_args = isinstance(fn_args, dict) or (
+                    isinstance(fn_args, str) and fn_args.lstrip().startswith('{')
+                )
+                should_open_new = (
+                    candidate is None
+                    or (
+                        tc_id is not None
+                        and bool(candidate.get('has_explicit_id'))
+                        and tc_id != candidate.get('id')
+                    )
+                    or (
+                        bool(candidate.get('name'))
+                        and fn_name is not None
+                        and fn_name != candidate.get('name')
+                    )
+                    or (
+                        _has_complete_json_object(candidate)
+                        and (fn_name is not None or starts_new_args)
+                    )
+                )
+
+                if should_open_new:
+                    slot_idx = (
+                        max(tool_calls_by_index) + 1
+                        if tc_index in tool_calls_by_index
+                        else tc_index
+                    )
+                    bucket = {
+                        'id': f'call_{round_num}_{slot_idx}',
+                        'has_explicit_id': False,
+                        'raw_index': tc_index,
+                        'name': '',
+                        'arg_parts': [],
+                        'arg_dict': None,
+                        'raw_other': None,
+                        'has_raw_other': False,
+                        'extra_content': None,
+                    }
+                    tool_calls_by_index[slot_idx] = bucket
+                else:
+                    bucket = candidate
 
             extra = tc.get('extra_content') if is_dict else getattr(tc, 'extra_content', None)
             if extra and not bucket['extra_content']:
                 bucket['extra_content'] = _to_plain(extra)
 
-            tc_id = tc.get('id') if is_dict else getattr(tc, 'id', None)
-            if isinstance(tc_id, str) and tc_id and tc_id != 'null':
-                if not bucket['has_explicit_id']:
-                    bucket['id'] = tc_id
-                    bucket['has_explicit_id'] = True
+            if tc_id is not None and not bucket['has_explicit_id']:
+                bucket['id'] = tc_id
+                bucket['has_explicit_id'] = True
 
-            fn = tc.get('function') if is_dict else getattr(tc, 'function', None)
             if fn is None:
                 continue
 
-            fn_is_dict = isinstance(fn, dict)
-            fn_name = fn.get('name') if fn_is_dict else getattr(fn, 'name', None)
-            if isinstance(fn_name, str) and fn_name and not bucket['name']:
+            if fn_name is not None and not bucket['name']:
                 bucket['name'] = fn_name
 
-            fn_args = (
-                fn.get('arguments') if fn_is_dict else getattr(fn, 'arguments', None)
-            )
             if isinstance(fn_args, str):
                 if fn_args:
                     bucket['arg_parts'].append(fn_args)
@@ -413,22 +482,28 @@ class GeminiSupportAgent:
         accumulated_calls: list[tuple[dict[str, Any], Any]],
     ) -> dict[str, Any]:
         serialized_calls: list[dict[str, Any]] = []
-        for bucket, raw_args in accumulated_calls:
-            if isinstance(raw_args, (str, dict)):
-                msg_args = raw_args
+        for call_idx, (bucket, raw_args) in enumerate(accumulated_calls):
+            parsed_args, parse_error = GeminiSupportAgent._parse_tool_arguments(raw_args)
+            if parse_error is None and parsed_args is not None:
+                msg_args = json.dumps(parsed_args, ensure_ascii=False)
             else:
-                msg_args = json.dumps(raw_args, ensure_ascii=False)
-            serialized_calls.append({
+                msg_args = '{}'
+            call_payload: dict[str, Any] = {
                 'id': bucket['id'],
                 'type': 'function',
                 'function': {
                     'name': bucket['name'],
                     'arguments': msg_args,
                 },
-                'extra_content': bucket.get('extra_content') or {
+            }
+            extra_content = bucket.get('extra_content')
+            if extra_content:
+                call_payload['extra_content'] = extra_content
+            elif call_idx == 0:
+                call_payload['extra_content'] = {
                     'google': {'thought_signature': 'skip_thought_signature_validator'}
-                },
-            })
+                }
+            serialized_calls.append(call_payload)
         return {
             'role': 'assistant',
             'content': content,
