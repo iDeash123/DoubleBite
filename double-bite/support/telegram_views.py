@@ -13,7 +13,14 @@ from django.http import HttpRequest, HttpResponse, JsonResponse
 from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_POST
 
+from support.media import (
+    MediaValidationError,
+    ValidatedImage,
+    get_max_attachment_bytes,
+    validate_and_convert_image,
+)
 from support.models import (
+    ChatAttachment,
     ChatMessage,
     ChatSessionStatus,
     MessageSource,
@@ -32,6 +39,7 @@ from support.services import (
 )
 from support.telegram import (
     answer_telegram_callback_query,
+    download_telegram_file,
     get_telegram_support_chat_id,
     get_telegram_webhook_secret,
     is_telegram_enabled,
@@ -182,6 +190,42 @@ def _handle_callback_query(
     })
 
 
+def _select_telegram_photo_size(
+    photo_sizes: list[Any],
+    *,
+    max_bytes: int,
+) -> dict[str, Any] | None:
+    within_limit: list[tuple[int, int, int, dict[str, Any]]] = []
+    unsized: list[tuple[int, int, dict[str, Any]]] = []
+    for idx, entry in enumerate(photo_sizes):
+        if not isinstance(entry, dict):
+            continue
+        file_id = str(entry.get('file_id') or '').strip()
+        if not file_id:
+            continue
+        raw_w = entry.get('width')
+        raw_h = entry.get('height')
+        area = (
+            raw_w * raw_h
+            if _is_strict_int(raw_w) and _is_strict_int(raw_h) and raw_w > 0 and raw_h > 0
+            else 0
+        )
+        raw_size = entry.get('file_size')
+        if _is_strict_int(raw_size) and raw_size > 0:
+            if raw_size <= max_bytes:
+                within_limit.append((raw_size, area, idx, entry))
+        else:
+            unsized.append((area, idx, entry))
+
+    if within_limit:
+        within_limit.sort(key=lambda item: (item[0], item[1], item[2]))
+        return within_limit[-1][3]
+    if unsized:
+        unsized.sort(key=lambda item: (item[0], item[1]))
+        return unsized[-1][2]
+    return None
+
+
 def _handle_topic_message(
     message: dict[str, Any],
     *,
@@ -204,14 +248,17 @@ def _handle_topic_message(
     if not _is_strict_int(tg_message_id) or not (1 <= tg_message_id <= _INT64_MAX):
         return JsonResponse({'ok': True, 'ignored': 'invalid_message_id'})
 
+    raw_photos = message.get('photo')
+    has_photo = isinstance(raw_photos, list) and len(raw_photos) > 0
+
     raw_text = message.get('text')
     if not isinstance(raw_text, str):
         raw_text = message.get('caption')
-    if not isinstance(raw_text, str):
+    if not has_photo and not isinstance(raw_text, str):
         return JsonResponse({'ok': True, 'ignored': 'non_text_message'})
 
-    cleaned_text = raw_text.replace('\x00', '').strip()
-    if not cleaned_text:
+    cleaned_text = raw_text.replace('\x00', '').strip() if isinstance(raw_text, str) else ''
+    if not has_photo and not cleaned_text:
         return JsonResponse({'ok': True, 'ignored': 'empty_message'})
     if len(cleaned_text) > MAX_SUPPORT_MESSAGE_LENGTH:
         cleaned_text = cleaned_text[: MAX_SUPPORT_MESSAGE_LENGTH - 1].rstrip() + '…'
@@ -233,6 +280,40 @@ def _handle_topic_message(
     ):
         return JsonResponse({'ok': True, 'ignored': 'ticket_closed'})
 
+    validated_images: list[ValidatedImage] = []
+    file_unique_ids: list[str] = []
+    if has_photo:
+        max_bytes = get_max_attachment_bytes()
+        chosen = _select_telegram_photo_size(raw_photos, max_bytes=max_bytes)
+        if chosen is not None:
+            file_id = str(chosen.get('file_id') or '').strip()
+            file_unique_id = str(chosen.get('file_unique_id') or '').strip()[:128]
+            if (
+                file_unique_id
+                and ChatAttachment.objects.filter(
+                    session_id=ticket.session_id,
+                    telegram_file_unique_id=file_unique_id,
+                ).exists()
+            ):
+                return JsonResponse({'ok': True, 'duplicate': True})
+            raw_bytes, file_path = download_telegram_file(file_id, max_bytes=max_bytes)
+            if raw_bytes:
+                try:
+                    validated = validate_and_convert_image(
+                        raw_bytes,
+                        filename=file_path,
+                    )
+                    validated_images.append(validated)
+                    file_unique_ids.append(file_unique_id)
+                except MediaValidationError as exc:
+                    logger.warning(
+                        'Invalid incoming Telegram photo for session %s: %s',
+                        ticket.session_id,
+                        exc,
+                    )
+        if not validated_images and not cleaned_text:
+            return JsonResponse({'ok': True, 'ignored': 'photo_download_failed'})
+
     operator, actor_name = _resolve_telegram_operator(from_user)
     try:
         saved_msg = SupportDeskService.send_operator_message(
@@ -242,6 +323,8 @@ def _handle_topic_message(
             source=MessageSource.TELEGRAM,
             telegram_message_id=tg_message_id,
             actor_name=actor_name,
+            attachments=validated_images,
+            telegram_file_unique_ids=file_unique_ids,
         )
     except InvalidMessageError:
         return JsonResponse({'ok': True, 'ignored': 'invalid_message'})
@@ -252,6 +335,7 @@ def _handle_topic_message(
         'ok': True,
         'message_id': saved_msg.id,
         'session_uuid': str(ticket.session_id),
+        'attachments_count': len(validated_images),
     })
 
 
