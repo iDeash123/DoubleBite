@@ -29,7 +29,11 @@ from PIL import Image
 from support import realtime
 from support import telegram as tg
 from support.agent.client import GeminiSupportAgent
-from support.agent.gemini import DEFAULT_IMAGE_ONLY_PROMPT, GeminiClient
+from support.agent.gemini import (
+    DEFAULT_IMAGE_ONLY_PROMPT,
+    GeminiClient,
+    resolve_gemini_model,
+)
 from support.agent.tools import execute_agent_tool
 from support.cache import get_static_ai_prefix
 from support.media import (
@@ -451,28 +455,31 @@ class MultimodalEndpointsAndIdorTest(TestCase):
         res_op = op_client.post(
             desk_reply_url,
             {
-                'content': 'Надсилаємо фото заміни',
+                'message': 'Надсилаємо фото заміни',
                 'attachments[]': [_make_uploaded_image('replacement.webp', fmt='WEBP', content_type='image/webp')],
             },
         )
         self.assertEqual(res_op.status_code, 201)
         op_payload = res_op.json()
+        self.assertEqual(op_payload['message']['content'], 'Надсилаємо фото заміни')
         self.assertEqual(len(op_payload['message']['attachments']), 1)
 
         res_op_photo_only = op_client.post(
             desk_reply_url,
             {
-                'content': '',
+                'message': '',
                 'attachments[]': [_make_uploaded_image('only_op.jpg')],
             },
         )
         self.assertEqual(res_op_photo_only.status_code, 201)
+        self.assertEqual(op_payload['message']['content'], 'Надсилаємо фото заміни')
+        self.assertEqual(res_op_photo_only.json()['message']['content'], '')
         self.assertEqual(len(res_op_photo_only.json()['message']['attachments']), 1)
 
         res_op_audio = op_client.post(
             desk_reply_url,
             {
-                'content': '',
+                'message': '',
                 'attachments[]': [
                     SimpleUploadedFile('op.mp3', b'ID3\x03\x00', content_type='audio/mpeg'),
                 ],
@@ -484,7 +491,7 @@ class MultimodalEndpointsAndIdorTest(TestCase):
         res_op_four = op_client.post(
             desk_reply_url,
             {
-                'content': '',
+                'message': '',
                 'attachments[]': [_make_uploaded_image(f'op_{idx}.jpg') for idx in range(4)],
             },
         )
@@ -588,6 +595,33 @@ class MultimodalEndpointsAndIdorTest(TestCase):
         res_missing = owner_client.get(missing_url)
         self.assertEqual(res_missing.status_code, 404)
         self.assertEqual(res_missing.json()['error_code'], 'NOT_FOUND')
+
+    def test_rate_limit_blocks_before_pillow_decoding_on_stream_and_message(self) -> None:
+        client = Client()
+        client.force_login(self.customer_a)
+        with (
+            patch('support.views.consume_rate_limit', return_value=(True, 30)),
+            patch('support.views.validate_uploaded_images') as mock_validate,
+        ):
+            res_stream = client.post(
+                reverse('support:chat_stream'),
+                {
+                    'message': 'Фото',
+                    'attachments[]': [_make_uploaded_image('rl1.jpg')],
+                },
+            )
+            self.assertEqual(res_stream.status_code, 429)
+            mock_validate.assert_not_called()
+
+            res_msg = client.post(
+                reverse('support:chat_message'),
+                {
+                    'message': 'Фото',
+                    'attachments[]': [_make_uploaded_image('rl2.jpg')],
+                },
+            )
+            self.assertEqual(res_msg.status_code, 429)
+            mock_validate.assert_not_called()
 
 
 class GeminiVisionContractAndRecognizeDishTest(TransactionTestCase):
@@ -1147,6 +1181,173 @@ class GeminiVisionContractAndRecognizeDishTest(TransactionTestCase):
         self.assertTrue(res_cached['matched'])
         self.assertEqual(res_cached['dish']['title'], 'Сет Сакура Преміум')
 
+        res_same_att_cached = execute_agent_tool(
+            'recognize_dish_from_attachment',
+            {
+                'attachment_id': att.id,
+                'detected_dish_name': '',
+                'confidence': 0.9,
+                'user_wants_to_order': False,
+            },
+            request=req,
+            session=session,
+        )
+        self.assertTrue(res_same_att_cached['matched'])
+        self.assertEqual(res_same_att_cached['dish']['title'], 'Сет Сакура Преміум')
+
+    def test_recognize_dish_stoplist_exact_match_never_auto_adds_variant_and_respects_disliked_ingredients(
+        self,
+    ) -> None:
+        Dish.objects.create(
+            category=self.cat_sets,
+            title='Сет Сакура',
+            slug='set-sakura-stopped-exact',
+            ingredients='Лосось, рис',
+            price=Decimal('420.00'),
+            weight_grams=500,
+            calories=720,
+            is_available=False,
+        )
+        cat_bowls = Category.objects.create(name='Боули', slug='bowls-vision', display_order=9)
+        Dish.objects.create(
+            category=cat_bowls,
+            title='Боул Лосось',
+            slug='bowl-salmon-vision',
+            ingredients='Лосось, рис',
+            price=Decimal('320.00'),
+            weight_grams=350,
+            calories=490,
+            is_available=True,
+        )
+        CustomerMemory.objects.update_or_create(
+            user=self.user,
+            defaults={
+                'dietary_restrictions': [],
+                'disliked_ingredients': ['імбир'],
+            },
+        )
+        Dish.objects.create(
+            category=self.cat_drinks,
+            title='Лимонад Імбирний',
+            slug='lemonade-ginger-vision',
+            ingredients='Вода, імбир, лимон',
+            price=Decimal('55.00'),
+            weight_grams=300,
+            calories=80,
+            upsell_group=UpsellGroup.DRINK,
+            is_available=True,
+        )
+
+        session = ChatSession.objects.create(user=self.user)
+        validated = validate_and_convert_image(
+            _make_image_bytes(fmt='JPEG', color=(90, 140, 200)),
+            filename='stop.jpg',
+            content_type='image/jpeg',
+        )
+        att = create_chat_attachment(session, validated, uploader_user=self.user)
+        req = self._make_request(self.user)
+
+        res_stopped_exact = execute_agent_tool(
+            'recognize_dish_from_attachment',
+            {
+                'attachment_id': att.id,
+                'detected_dish_name': 'Сет Сакура',
+                'confidence': 0.96,
+                'user_wants_to_order': True,
+            },
+            request=req,
+            session=session,
+        )
+        self.assertFalse(res_stopped_exact['matched'])
+        self.assertFalse(res_stopped_exact['auto_added'])
+        self.assertIsNone(res_stopped_exact['dish'])
+        self.assertEqual(CartService.get_items_count(req), 0)
+        self.assertEqual(
+            [c['title'] for c in res_stopped_exact['candidates']],
+            ['Сет Сакура Преміум'],
+        )
+
+        res_generic_stopword = execute_agent_tool(
+            'recognize_dish_from_attachment',
+            {
+                'attachment_id': att.id,
+                'detected_dish_name': 'Боул',
+                'confidence': 0.95,
+                'user_wants_to_order': True,
+            },
+            request=req,
+            session=session,
+        )
+        self.assertTrue(res_generic_stopword['matched'])
+        self.assertFalse(res_generic_stopword['auto_added'])
+        self.assertTrue(res_generic_stopword['ambiguous'])
+        self.assertEqual(CartService.get_items_count(req), 0)
+
+        stale_session = ChatSession.objects.get(pk=session.pk)
+        res_first_add = execute_agent_tool(
+            'recognize_dish_from_attachment',
+            {
+                'attachment_id': att.id,
+                'detected_dish_name': 'Сет Сакура Преміум',
+                'confidence': 0.95,
+                'user_wants_to_order': True,
+            },
+            request=req,
+            session=session,
+        )
+        self.assertTrue(res_first_add['auto_added'])
+        upsell_titles = [u['title'] for u in res_first_add['upsell_candidates']]
+        self.assertNotIn('Лимонад Імбирний', upsell_titles)
+        self.assertTrue(len(upsell_titles) >= 1)
+
+        res_second_add_stale = execute_agent_tool(
+            'recognize_dish_from_attachment',
+            {
+                'attachment_id': att.id,
+                'detected_dish_name': 'Сет Сакура Преміум',
+                'confidence': 0.95,
+                'user_wants_to_order': True,
+            },
+            request=req,
+            session=stale_session,
+        )
+        self.assertTrue(res_second_add_stale['auto_added'])
+        self.assertEqual(res_second_add_stale['upsell_candidates'], [])
+
+    def test_resolve_gemini_model_ignores_metadata_only_attachments(self) -> None:
+        metadata_only_messages = [
+            {
+                'role': 'user',
+                'content': 'Попереднє повідомлення',
+                'attachments': [{'id': 7, 'width': 400, 'height': 300}],
+            },
+            {'role': 'assistant', 'content': 'Відповідь'},
+            {'role': 'user', 'content': 'Додай до кошика'},
+        ]
+        self.assertEqual(
+            resolve_gemini_model(
+                'gemini-2.5-flash',
+                vision_model='gemini-2.5-pro-vision',
+                messages=metadata_only_messages,
+            ),
+            'gemini-2.5-flash',
+        )
+        with_data_url = [
+            {
+                'role': 'user',
+                'content': 'Що це?',
+                'attachments': [{'id': 8, 'data_url': 'data:image/webp;base64,QUFB'}],
+            }
+        ]
+        self.assertEqual(
+            resolve_gemini_model(
+                'gemini-2.5-flash',
+                vision_model='gemini-2.5-pro-vision',
+                messages=with_data_url,
+            ),
+            'gemini-2.5-pro-vision',
+        )
+
 
 class TelegramBidirectionalPhotoSyncTest(TransactionTestCase):
     def setUp(self) -> None:
@@ -1692,6 +1893,173 @@ class TelegramBidirectionalPhotoSyncTest(TransactionTestCase):
         self.assertEqual(res_wh.status_code, 200)
         self.assertEqual(res_wh.json().get('ignored'), 'photo_download_failed')
 
+    @override_settings(**TEST_TELEGRAM_SETTINGS)
+    def test_telegram_caption_entity_boundary_album_and_sse_attachment_sanitization(self) -> None:
+        prefix = '👤 <b>Олена Сидоренко:</b>\n'
+        entity_heavy = 'A&B<C>D ' * 220
+        caption_html, overflow_html = tg._split_telegram_caption(
+            prefix,
+            entity_heavy,
+            empty_fallback_html='📷 Фото',
+        )
+        self.assertLessEqual(len(caption_html), tg.TELEGRAM_CAPTION_LIMIT)
+        self.assertIsNotNone(overflow_html)
+        self.assertLessEqual(len(overflow_html or ''), tg.TELEGRAM_MESSAGE_LIMIT)
+        self.assertTrue(caption_html.startswith(prefix))
+        self.assertNotRegex(caption_html, r'&(?:amp|lt|gt)?…$')
+        self.assertEqual(caption_html.count('<b>'), caption_html.count('</b>'))
+        self.assertNotRegex(overflow_html or '', r'&(?:amp|lt|gt)?…$')
+
+        long_fallback = '📷 <b>' + ('Опис & <тег> ' * 120) + '</b>'
+        safe_fallback, no_overflow = tg._split_telegram_caption(
+            prefix,
+            '',
+            empty_fallback_html=long_fallback,
+        )
+        self.assertIsNone(no_overflow)
+        self.assertLessEqual(len(safe_fallback), tg.TELEGRAM_CAPTION_LIMIT)
+        self.assertNotIn('<b>', safe_fallback)
+        self.assertNotRegex(safe_fallback, r'&(?:amp|lt|gt)?…$')
+
+        session = ChatSession.objects.create(
+            user=self.customer,
+            status=ChatSessionStatus.ESCALATED,
+            is_escalated=True,
+            assigned_operator=self.operator,
+        )
+        SupportTicket.objects.create(
+            session=session,
+            reason=TicketReason.ORDER_ISSUE,
+            status=TicketStatus.IN_PROGRESS,
+            assigned_operator=self.operator,
+            telegram_thread_id=5099,
+        )
+
+        album_img_1 = _make_image_bytes(fmt='JPEG', size=(300, 200), color=(180, 70, 50))
+        album_img_2 = _make_image_bytes(fmt='JPEG', size=(240, 240), color=(50, 140, 200))
+
+        def fake_post(url, json=None, data=None, files=None, timeout=None):
+            file_id = (json or {}).get('file_id', '')
+            if file_id == 'album_file_1':
+                return _fake_tg_response({
+                    'file_id': file_id,
+                    'file_path': 'photos/a1.jpg',
+                    'file_size': len(album_img_1),
+                })
+            return _fake_tg_response({
+                'file_id': file_id,
+                'file_path': 'photos/a2.jpg',
+                'file_size': len(album_img_2),
+            })
+
+        def fake_get(url, timeout=None):
+            resp = MagicMock()
+            resp.status_code = 200
+            resp.content = album_img_1 if url.endswith('a1.jpg') else album_img_2
+            return resp
+
+        published: list[dict[str, Any]] = []
+
+        def capture_event(session_uuid, event_type, data, *, event_id=None):
+            published.append({'type': event_type, 'data': data, 'event_id': event_id})
+
+        update_1 = {
+            'update_id': 88001,
+            'message': {
+                'message_id': 99101,
+                'media_group_id': 'mg-album-1',
+                'message_thread_id': 5099,
+                'chat': {'id': -1001999888777, 'type': 'supergroup'},
+                'from': {'id': 777001, 'is_bot': False, 'first_name': 'Марія'},
+                'caption': 'Надсилаю два фото кухні',
+                'photo': [
+                    {
+                        'file_id': 'album_file_1',
+                        'file_unique_id': 'uniq-album-1',
+                        'width': 300,
+                        'height': 200,
+                        'file_size': len(album_img_1),
+                    },
+                ],
+            },
+        }
+        update_2 = {
+            'update_id': 88002,
+            'message': {
+                'message_id': 99102,
+                'media_group_id': 'mg-album-1',
+                'message_thread_id': 5099,
+                'chat': {'id': -1001999888777, 'type': 'supergroup'},
+                'from': {'id': 777001, 'is_bot': False, 'first_name': 'Марія'},
+                'photo': [
+                    {
+                        'file_id': 'album_file_2',
+                        'file_unique_id': 'uniq-album-2',
+                        'width': 240,
+                        'height': 240,
+                        'file_size': len(album_img_2),
+                    },
+                ],
+            },
+        }
+
+        client = Client()
+        with (
+            patch('support.telegram.httpx.post', side_effect=fake_post),
+            patch('support.telegram.httpx.get', side_effect=fake_get),
+            patch('support.services.publish_session_event', side_effect=capture_event),
+        ):
+            r1 = client.post(
+                reverse('support:telegram_webhook'),
+                data=json.dumps(update_1),
+                content_type='application/json',
+                HTTP_X_TELEGRAM_BOT_API_SECRET_TOKEN='super-secret-webhook-token',
+            )
+            r2 = client.post(
+                reverse('support:telegram_webhook'),
+                data=json.dumps(update_2),
+                content_type='application/json',
+                HTTP_X_TELEGRAM_BOT_API_SECRET_TOKEN='super-secret-webhook-token',
+            )
+
+        self.assertEqual(r1.status_code, 200)
+        self.assertEqual(r2.status_code, 200)
+        self.assertEqual(ChatAttachment.objects.filter(session=session).count(), 2)
+        msg_events = [e for e in published if e['type'] == 'message']
+        self.assertEqual(len(msg_events), 2)
+        self.assertEqual(msg_events[0]['data']['content'], 'Надсилаю два фото кухні')
+        self.assertEqual(len(msg_events[0]['data']['attachments']), 1)
+        self.assertEqual(msg_events[1]['data']['content'], '')
+        self.assertEqual(len(msg_events[1]['data']['attachments']), 1)
+
+        unsafe_payload = {
+            'type': 'message',
+            'session_uuid': str(session.session_uuid),
+            'event_id': 1,
+            'data': {
+                'id': 1,
+                'role': MessageRole.OPERATOR,
+                'sender': 'operator',
+                'content': 'ok',
+                'attachments': [
+                    {'id': 1, 'url': '/support/chat/attachments/1/', 'width': 100, 'height': 100},
+                    {'id': 2, 'url': 'javascript:alert(1)', 'width': 100, 'height': 100},
+                    {'id': 3, 'url': 'https://evil.example/pixel.png', 'width': 100, 'height': 100},
+                ],
+                'created_at': '12:00',
+            },
+        }
+        sanitized_client = realtime.sanitize_event_for_client(unsafe_payload)
+        self.assertEqual(
+            [a['url'] for a in sanitized_client['data']['attachments']],
+            ['/support/chat/attachments/1/'],
+        )
+        sanitized_desk = realtime.format_event_for_desk(unsafe_payload)
+        self.assertEqual(
+            [a['url'] for a in sanitized_desk['data']['attachments']],
+            ['/support/chat/attachments/1/'],
+        )
+
 
 class MultimodalWidgetAndDeskUiContractTest(TestCase):
     @classmethod
@@ -2008,15 +2376,637 @@ class MultimodalWidgetAndDeskUiContractTest(TestCase):
                 for expected in (
                     'id="desk-image-preview-dialog"',
                     'closedby="any"',
+                    '@cancel.prevent="closeImagePreview()"',
                     'max-w-[520px] w-[calc(100%-2rem)] max-h-[70vh]',
                     'max-w-[160px] max-h-[120px]',
                     'w-[80px] h-[80px]',
                     'w-[56px] h-[56px]',
                     'id="desk-reply-file-input"',
                     'handleReplyPaste',
+                    'handleReplyDragEnter',
                     'handleReplyDrop',
                     reverse('support:chat_attachment', kwargs={'attachment_id': att_single.id}),
                     reverse('support:chat_attachment', kwargs={'attachment_id': att_m1.id}),
                     reverse('support:chat_attachment', kwargs={'attachment_id': att_m2.id}),
                 ):
                     self.assertIn(expected, html)
+
+                past_session = ChatSession.objects.create(
+                    user=customer,
+                    status=ChatSessionStatus.RESOLVED,
+                    is_escalated=False,
+                )
+                past_msg_1 = ChatMessage.objects.create(
+                    session=past_session,
+                    role=MessageRole.USER,
+                    source=MessageSource.WEB,
+                    content='',
+                )
+                past_att_1 = create_chat_attachment(past_session, img, message=past_msg_1, uploader_user=customer)
+                past_msg_2 = ChatMessage.objects.create(
+                    session=past_session,
+                    role=MessageRole.USER,
+                    source=MessageSource.WEB,
+                    content='Два фото з минулого чату',
+                )
+                past_att_2 = create_chat_attachment(past_session, img, message=past_msg_2, uploader_user=customer)
+                past_att_3 = create_chat_attachment(past_session, img, message=past_msg_2, uploader_user=customer)
+
+                past_res = client.get(
+                    reverse(
+                        'support:desk_past_history_partial',
+                        kwargs={'past_session_uuid': past_session.session_uuid},
+                    ),
+                    {'session_uuid': str(session.session_uuid)},
+                )
+                self.assertEqual(past_res.status_code, 200)
+                past_html = past_res.content.decode('utf-8')
+                self.assertIn('max-w-[160px] max-h-[120px]', past_html)
+                self.assertIn('w-[80px] h-[80px]', past_html)
+                self.assertIn(
+                    reverse('support:chat_attachment', kwargs={'attachment_id': past_att_1.id}),
+                    past_html,
+                )
+                self.assertIn(
+                    reverse('support:chat_attachment', kwargs={'attachment_id': past_att_2.id}),
+                    past_html,
+                )
+                self.assertIn(
+                    reverse('support:chat_attachment', kwargs={'attachment_id': past_att_3.id}),
+                    past_html,
+                )
+
+    def test_chat_widget_instant_blob_preview_drag_filter_409_handoff_and_error_recovery(self) -> None:
+        result = self._run_node(
+            """
+            const createdBlobs = [];
+            const revokedBlobs = [];
+            let blobSeq = 0;
+            const fakeURL = {
+              createObjectURL(file) {
+                const u = 'blob:fake/' + (++blobSeq) + '/' + (file.name || 'f');
+                createdBlobs.push(u);
+                return u;
+              },
+              revokeObjectURL(u) {
+                revokedBlobs.push(u);
+              },
+            };
+
+            const calls = [];
+            let streamMode = '409_escalated';
+            const customFetch = async (url, opts) => {
+              calls.push({ url, opts });
+              if (url === '/support/chat/stream/') {
+                if (streamMode === '409_escalated') {
+                  return {
+                    ok: false,
+                    status: 409,
+                    json: async () => ({
+                      error: 'Запит передано оператору.',
+                      error_code: 'SESSION_ESCALATED',
+                      is_escalated: true,
+                      status: 'ESCALATED',
+                    }),
+                  };
+                }
+                if (streamMode === '400_bad') {
+                  return {
+                    ok: false,
+                    status: 400,
+                    json: async () => ({
+                      error: 'Пошкоджений файл.',
+                      error_code: 'UNSUPPORTED_MEDIA_TYPE',
+                    }),
+                  };
+                }
+                if (streamMode === '429_limit') {
+                  return {
+                    ok: false,
+                    status: 429,
+                    json: async () => ({ error: 'Забагато запитів.' }),
+                  };
+                }
+                throw new Error('Network failure');
+              }
+              if (url === '/support/chat/message/') {
+                return {
+                  ok: true,
+                  status: 201,
+                  json: async () => ({
+                    message: {
+                      id: 301,
+                      role: 'user',
+                      sender: 'user',
+                      content: 'Терміново фото',
+                      attachments: [{ id: 77, url: '/support/chat/attachments/77/', width: 200, height: 150 }],
+                      created_at: '14:10',
+                    },
+                  }),
+                };
+              }
+              if (url === '/support/chat/history/') {
+                return {
+                  ok: true,
+                  status: 200,
+                  json: async () => ({
+                    session_uuid: 'sess-409',
+                    status: 'ESCALATED',
+                    is_escalated: true,
+                    operator_connected: false,
+                    last_message_id: 301,
+                    messages: [{
+                      id: 301,
+                      role: 'user',
+                      sender: 'user',
+                      content: 'Терміново фото',
+                      attachments: [{ id: 77, url: '/support/chat/attachments/77/', width: 200, height: 150 }],
+                      created_at: '14:10',
+                    }],
+                  }),
+                };
+              }
+              return { ok: true, status: 200, json: async () => ({}) };
+            };
+
+            const sandbox = {
+              document: {
+                hidden: false,
+                cookie: 'csrftoken=test-csrf',
+                activeElement: null,
+                querySelector: () => null,
+                getElementById: () => null,
+                addEventListener: () => {},
+                removeEventListener: () => {},
+              },
+              window: { htmx: null },
+              URL: fakeURL,
+              fetch: customFetch,
+              FormData: FakeFormData,
+              AbortController,
+              TextDecoder,
+              encodeURIComponent,
+              decodeURIComponent,
+              JSON,
+              Math,
+              Array,
+              Boolean,
+              String,
+              Number,
+              Date,
+              setTimeout: () => 1,
+              clearTimeout: () => {},
+            };
+            const dialogEl = {
+              open: false,
+              showModal() { this.open = true; },
+              close() { this.open = false; },
+              getBoundingClientRect() { return { left: 100, right: 600, top: 100, bottom: 500 }; },
+            };
+            let triggerFocused = false;
+            const thumbTrigger = { isConnected: true, focus() { triggerFocused = true; } };
+            sandbox.document.activeElement = thumbTrigger;
+
+            const w = vm.runInNewContext('(' + """ + json.dumps(self.xdata_expr) + """ + ')', sandbox);
+            w.$nextTick = (cb) => cb();
+            w.$refs = {
+              msgContainer: { scrollTop: 0, scrollHeight: 400, clientHeight: 400 },
+              chatInput: { style: { height: '' }, scrollHeight: 44 },
+              fileInput: { value: '', click() {} },
+              imagePreviewDialog: dialogEl,
+              chatDialog: { focus() {} },
+            };
+            w.open = true;
+
+            w.handleDragEnter({ dataTransfer: { types: ['text/plain'] } });
+            const textDragIgnored = !w.isDragOver && w.dragDepth === 0;
+            w.handleDragEnter({ dataTransfer: { types: ['Files'] } });
+            const fileDragActive = w.isDragOver && w.dragDepth === 1;
+            w.handleDragLeave();
+            const fileDragCleared = !w.isDragOver && w.dragDepth === 0;
+
+            w.addPendingFiles([{ name: 'instant.png', type: 'image/png', size: 1234 }]);
+            const instantBlobUrl = w.pendingAttachments[0]?.previewUrl || '';
+            w.input = 'Терміново фото';
+            await w.sendMessage();
+
+            const handoffUrls = calls.map(c => c.url);
+            const messageCall = calls.find(c => c.url === '/support/chat/message/');
+            const handoffUsedFormData = messageCall?.opts?.body?.constructor?.name === 'FakeFormData';
+            const handoffEntries = (messageCall?.opts?.body?.entries || []).map(e => e[0]);
+            const handoffRevokedBlob = revokedBlobs.includes(instantBlobUrl);
+
+            w.isEscalated = false;
+            w.status = 'ACTIVE';
+            w.messages = [];
+            streamMode = '400_bad';
+            w.addPendingFiles([{ name: 'corrupt.jpg', type: 'image/jpeg', size: 500 }]);
+            const badBlob = w.pendingAttachments[0].previewUrl;
+            w.input = 'Мій текст 400';
+            await w.sendMessage();
+            const after400 = {
+              inputRestored: w.input,
+              pendingCount: w.pendingAttachments.length,
+              userMsgRemoved: !w.messages.some(m => m.role === 'user'),
+              badBlobRevoked: revokedBlobs.includes(badBlob),
+            };
+
+            w.messages = [];
+            streamMode = '429_limit';
+            w.addPendingFiles([{ name: 'retry.jpg', type: 'image/jpeg', size: 500 }]);
+            w.input = 'Мій текст 429';
+            await w.sendMessage();
+            const after429 = {
+              inputRestored: w.input,
+              pendingCount: w.pendingAttachments.length,
+              userMsgRemoved: !w.messages.some(m => m.role === 'user'),
+            };
+
+            w.clearPendingAttachments(true);
+            w.messages = [];
+            streamMode = 'network';
+            w.addPendingFiles([{ name: 'net.jpg', type: 'image/jpeg', size: 500 }]);
+            w.input = 'Мій текст мережа';
+            await w.sendMessage();
+            const afterNetwork = {
+              inputRestored: w.input,
+              pendingCount: w.pendingAttachments.length,
+              userMsgRemoved: !w.messages.some(m => m.role === 'user'),
+            };
+
+            w.openImagePreview('/support/chat/attachments/77/');
+            w.handleImagePreviewClose();
+            const guardActiveAfterCancel = (Date.now() - w.previewClosedAt) < 80;
+            const focusRestoredToTrigger = triggerFocused;
+
+            process.stdout.write(JSON.stringify({
+              textDragIgnored,
+              fileDragActive,
+              fileDragCleared,
+              instantBlobUrl,
+              handoffUrls,
+              handoffUsedFormData,
+              handoffEntries,
+              handoffRevokedBlob,
+              after400,
+              after429,
+              afterNetwork,
+              guardActiveAfterCancel,
+              focusRestoredToTrigger,
+            }));
+            """
+        )
+
+        self.assertTrue(result['textDragIgnored'])
+        self.assertTrue(result['fileDragActive'])
+        self.assertTrue(result['fileDragCleared'])
+        self.assertTrue(result['instantBlobUrl'].startswith('blob:fake/'))
+        self.assertEqual(
+            result['handoffUrls'],
+            ['/support/chat/stream/', '/support/chat/message/', '/support/chat/history/'],
+        )
+        self.assertTrue(result['handoffUsedFormData'])
+        self.assertEqual(result['handoffEntries'], ['message', 'attachments[]'])
+        self.assertTrue(result['handoffRevokedBlob'])
+        self.assertEqual(result['after400']['inputRestored'], 'Мій текст 400')
+        self.assertEqual(result['after400']['pendingCount'], 0)
+        self.assertTrue(result['after400']['userMsgRemoved'])
+        self.assertTrue(result['after400']['badBlobRevoked'])
+        self.assertEqual(result['after429']['inputRestored'], 'Мій текст 429')
+        self.assertEqual(result['after429']['pendingCount'], 1)
+        self.assertTrue(result['after429']['userMsgRemoved'])
+        self.assertEqual(result['afterNetwork']['inputRestored'], 'Мій текст мережа')
+        self.assertEqual(result['afterNetwork']['pendingCount'], 1)
+        self.assertTrue(result['afterNetwork']['userMsgRemoved'])
+        self.assertTrue(result['guardActiveAfterCancel'])
+        self.assertTrue(result['focusRestoredToTrigger'])
+
+    def test_desk_controller_runtime_append_messages_multipart_reply_and_escape_precedence(self) -> None:
+        if not self.node_bin:
+            self.fail('Node.js executable is required for desk JS runtime contract tests.')
+        operator = User.objects.create_user(
+            email='desk-vm-op@example.com',
+            password='Password123!',
+            role=Role.RESTAURANT_ADMIN,
+        )
+        client = Client()
+        client.force_login(operator)
+        res = client.get(reverse('support:desk_index'))
+        self.assertEqual(res.status_code, 200)
+        desk_html = res.content.decode('utf-8')
+        fn_match = re.search(
+            r'<script\b[^>]*>\s*(function supportDeskController\([\s\S]*?)\s*</script>',
+            desk_html,
+        )
+        self.assertIsNotNone(fn_match)
+        controller_src = fn_match.group(1)
+
+        harness = f"""
+        const vm = require('vm');
+        class FakeFormData {{
+          constructor() {{ this.entries = []; }}
+          append(k, v) {{ this.entries.push([k, v]); }}
+        }}
+        class FakeElement {{
+          constructor(tag) {{
+            this.tagName = String(tag).toUpperCase();
+            this.attrs = {{}};
+            this.children = [];
+            this.className = '';
+            this.textContent = '';
+            this.src = '';
+            this.alt = '';
+            this.loading = '';
+            this.type = '';
+            this.listeners = {{}};
+            this.dataset = {{}};
+            this.scrollTop = 0;
+            this.scrollHeight = 200;
+            this.open = false;
+          }}
+          setAttribute(k, v) {{ this.attrs[k] = String(v); }}
+          getAttribute(k) {{ return k in this.attrs ? this.attrs[k] : null; }}
+          appendChild(child) {{ this.children.push(child); return child; }}
+          insertBefore(child, ref) {{
+            const idx = this.children.indexOf(ref);
+            if (idx === -1) this.children.push(child);
+            else this.children.splice(idx, 0, child);
+            return child;
+          }}
+          addEventListener(evt, fn) {{
+            if (!this.listeners[evt]) this.listeners[evt] = [];
+            this.listeners[evt].push(fn);
+          }}
+          removeEventListener() {{}}
+          click() {{
+            for (const fn of (this.listeners.click || [])) fn();
+          }}
+          showModal() {{ this.open = true; }}
+          close() {{ this.open = false; }}
+          getBoundingClientRect() {{ return {{ left: 50, right: 550, top: 50, bottom: 450 }}; }}
+          findAll(pred, acc = []) {{
+            for (const c of this.children) {{
+              if (pred(c)) acc.push(c);
+              if (typeof c.findAll === 'function') c.findAll(pred, acc);
+            }}
+            return acc;
+          }}
+          querySelector(sel) {{
+            const m = /^\\[data-message-id="(\\d+)"\\]$/.exec(sel);
+            if (m) {{
+              return this.findAll(el => el.getAttribute && el.getAttribute('data-message-id') === m[1])[0] || null;
+            }}
+            return null;
+          }}
+          querySelectorAll(sel) {{
+            if (sel === '[data-message-id]') {{
+              return this.findAll(el => el.getAttribute && el.getAttribute('data-message-id') !== null);
+            }}
+            return [];
+          }}
+        }}
+
+        const listEl = new FakeElement('div');
+        const previewDialog = new FakeElement('dialog');
+        const fileInputEl = new FakeElement('input');
+        const docListeners = {{}};
+        const revoked = [];
+        let blobSeq = 0;
+
+        const doc = {{
+          hidden: false,
+          cookie: 'csrftoken=desk-csrf',
+          activeElement: null,
+          body: new FakeElement('body'),
+          getElementById(id) {{
+            if (id === 'desk-messages-list') return listEl;
+            if (id === 'desk-image-preview-dialog') return previewDialog;
+            if (id === 'desk-reply-file-input') return fileInputEl;
+            return null;
+          }},
+          querySelector: () => null,
+          createElement: (tag) => new FakeElement(tag),
+          createElementNS: (_ns, tag) => new FakeElement(tag),
+          createTextNode: (txt) => ({{ textContent: String(txt) }}),
+          addEventListener(evt, fn, capture) {{
+            const key = evt + ':' + (capture ? 'cap' : 'bub');
+            if (!docListeners[key]) docListeners[key] = [];
+            docListeners[key].push(fn);
+          }},
+          removeEventListener() {{}},
+        }};
+
+        const fetchCalls = [];
+        let replyStatus = 201;
+        const fakeFetch = async (url, opts) => {{
+          fetchCalls.push({{ url, opts }});
+          if (replyStatus === 400) {{
+            return {{
+              ok: false,
+              status: 400,
+              json: async () => ({{
+                error: 'Голосові повідомлення не підтримуються — будь ласка, напишіть текстом.',
+                error_code: 'AUDIO_NOT_SUPPORTED',
+              }}),
+            }};
+          }}
+          return {{
+            ok: true,
+            status: 201,
+            json: async () => ({{
+              status: 'ok',
+              message: {{
+                id: 503,
+                sender: 'operator',
+                source: 'WEB',
+                source_badge: 'Web',
+                sender_label: 'Оператор',
+                content: 'Тримайте фото',
+                attachments: [
+                  {{ id: 10, url: '/support/chat/attachments/10/', width: 200, height: 150 }},
+                ],
+                created_at: '15:00',
+              }},
+            }}),
+          }};
+        }};
+
+        const sandbox = {{
+          document: doc,
+          window: {{ innerWidth: 1280, htmx: null, history: null }},
+          URL: {{
+            createObjectURL(f) {{ return 'blob:desk/' + (++blobSeq) + '/' + f.name; }},
+            revokeObjectURL(u) {{ revoked.push(u); }},
+          }},
+          URLSearchParams,
+          FormData: FakeFormData,
+          fetch: fakeFetch,
+          encodeURIComponent,
+          decodeURIComponent,
+          JSON,
+          Math,
+          Array,
+          Boolean,
+          String,
+          Number,
+          Date,
+          setTimeout: () => 1,
+          clearTimeout: () => {{}},
+        }};
+        vm.runInNewContext({json.dumps(controller_src)}, sandbox);
+        const ctrl = sandbox.supportDeskController({{
+          activeTab: 'in_progress',
+          activeSessionUuid: '11111111-1111-1111-1111-111111111111',
+          lastMessageId: 0,
+          sessionStatus: 'ESCALATED',
+          isOwnedByMe: true,
+        }});
+        ctrl.$nextTick = (cb) => cb();
+        ctrl.init();
+
+        (async () => {{
+          ctrl.appendMessages([
+            {{
+              id: 501,
+              sender: 'user',
+              sender_label: 'Клієнт',
+              content: 'Одне фото',
+              attachments: [{{ id: 1, url: '/support/chat/attachments/1/', width: 300, height: 200 }}],
+              created_at: '14:58',
+            }},
+            {{
+              id: 502,
+              sender: 'user',
+              sender_label: 'Клієнт',
+              content: '',
+              attachments: [
+                {{ id: 2, url: '/support/chat/attachments/2/', width: 300, height: 200 }},
+                {{ id: 3, url: '/support/chat/attachments/3/', width: 300, height: 200 }},
+              ],
+              created_at: '14:59',
+            }},
+          ]);
+
+          const imgs = listEl.findAll(el => el.tagName === 'IMG');
+          const singleImgClass = imgs[0]?.className || '';
+          const multiImg1Class = imgs[1]?.className || '';
+          const multiImg2Class = imgs[2]?.className || '';
+          const buttons = listEl.findAll(el => el.tagName === 'BUTTON');
+          buttons[0].click();
+          const previewUrlAfterClick = ctrl.previewImageUrl;
+          const previewOpenAfterClick = ctrl.previewImageOpen && previewDialog.open;
+
+          ctrl.contextDrawerOpen = true;
+          let escPrevented = false;
+          let escStopped = false;
+          for (const fn of (docListeners['keydown:cap'] || [])) {{
+            fn({{
+              key: 'Escape',
+              preventDefault() {{ escPrevented = true; }},
+              stopPropagation() {{ escStopped = true; }},
+            }});
+          }}
+          const afterEscCapture = {{
+            previewClosed: !ctrl.previewImageOpen && !previewDialog.open,
+            drawerStillOpen: ctrl.contextDrawerOpen,
+            escPrevented,
+            escStopped,
+          }};
+
+          ctrl.handleReplyDragEnter({{ dataTransfer: {{ types: ['text/plain'] }} }});
+          const textDragIgnored = !ctrl.replyDragOver;
+          ctrl.handleReplyDragEnter({{ dataTransfer: {{ types: ['Files'] }} }});
+          ctrl.handleReplyDragEnter({{ dataTransfer: {{ types: ['Files'] }} }});
+          ctrl.handleReplyDragLeave();
+          const nestedChildDragStaysActive = ctrl.replyDragOver;
+          ctrl.handleReplyDragLeave();
+          const dragClearedOnFinalLeave = !ctrl.replyDragOver;
+
+          ctrl.handleReplyDrop({{
+            dataTransfer: {{
+              files: [{{ name: 'voice.ogg', type: 'audio/ogg', size: 100 }}],
+            }},
+          }});
+          const audioDropErr = ctrl.errorBanner;
+
+          ctrl.handleReplyPaste({{
+            clipboardData: {{
+              items: [{{
+                kind: 'file',
+                getAsFile: () => ({{ name: 'reply.png', type: 'image/png', size: 800 }}),
+              }}],
+            }},
+            preventDefault() {{}},
+          }});
+          const pastedBlob = ctrl.pendingAttachments[0]?.previewUrl || '';
+          ctrl.replyText = 'Тримайте фото';
+
+          replyStatus = 400;
+          await ctrl.sendReply();
+          const afterReply400 = {{
+            errorBanner: ctrl.errorBanner,
+            pendingPreserved: ctrl.pendingAttachments.length,
+          }};
+
+          replyStatus = 201;
+          await ctrl.sendReply();
+          const replyCalls = fetchCalls.filter(c => String(c.url || '').includes('/reply/'));
+          const lastFetch = replyCalls[replyCalls.length - 1];
+          const afterReply201 = {{
+            usedFormData: lastFetch?.opts?.body?.constructor?.name === 'FakeFormData',
+            entryKeys: (lastFetch?.opts?.body?.entries || []).map(e => e[0]),
+            pendingCleared: ctrl.pendingAttachments.length === 0,
+            blobRevoked: revoked.includes(pastedBlob),
+            appendedReplyMsg: Boolean(listEl.querySelector('[data-message-id="503"]')),
+          }};
+
+          process.stdout.write(JSON.stringify({{
+            singleImgClass,
+            multiImg1Class,
+            multiImg2Class,
+            previewUrlAfterClick,
+            previewOpenAfterClick,
+            afterEscCapture,
+            textDragIgnored,
+            nestedChildDragStaysActive,
+            dragClearedOnFinalLeave,
+            audioDropErr,
+            pastedBlob,
+            afterReply400,
+            afterReply201,
+          }}));
+        }})().catch(err => {{
+          console.error(err);
+          process.exit(1);
+        }});
+        """
+        proc = subprocess.run(  # noqa: S603
+            [self.node_bin, '-'],
+            input=harness,
+            capture_output=True,
+            text=True,
+            encoding='utf-8',
+            check=True,
+        )
+        out = json.loads(proc.stdout)
+        self.assertIn('max-w-[160px] max-h-[120px]', out['singleImgClass'])
+        self.assertIn('w-[80px] h-[80px]', out['multiImg1Class'])
+        self.assertIn('w-[80px] h-[80px]', out['multiImg2Class'])
+        self.assertEqual(out['previewUrlAfterClick'], '/support/chat/attachments/1/')
+        self.assertTrue(out['previewOpenAfterClick'])
+        self.assertTrue(out['afterEscCapture']['previewClosed'])
+        self.assertTrue(out['afterEscCapture']['drawerStillOpen'])
+        self.assertTrue(out['afterEscCapture']['escPrevented'])
+        self.assertTrue(out['afterEscCapture']['escStopped'])
+        self.assertTrue(out['textDragIgnored'])
+        self.assertTrue(out['nestedChildDragStaysActive'])
+        self.assertTrue(out['dragClearedOnFinalLeave'])
+        self.assertEqual(out['audioDropErr'], AUDIO_NOT_SUPPORTED_MESSAGE)
+        self.assertTrue(out['pastedBlob'].startswith('blob:desk/'))
+        self.assertEqual(out['afterReply400']['errorBanner'], AUDIO_NOT_SUPPORTED_MESSAGE)
+        self.assertEqual(out['afterReply400']['pendingPreserved'], 1)
+        self.assertTrue(out['afterReply201']['usedFormData'])
+        self.assertEqual(out['afterReply201']['entryKeys'], ['message', 'attachments[]'])
+        self.assertTrue(out['afterReply201']['pendingCleared'])
+        self.assertTrue(out['afterReply201']['blobRevoked'])
+        self.assertTrue(out['afterReply201']['appendedReplyMsg'])
