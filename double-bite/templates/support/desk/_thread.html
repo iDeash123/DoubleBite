@@ -162,7 +162,48 @@
                   <span class="font-sans font-semibold text-db-text">{{ msg.sender_label }}</span>
                   <span class="font-mono tabular-nums">{{ msg.created_at_str }}</span>
                 </div>
-                <div class="font-sans text-sm leading-relaxed break-words">{{ msg.content|linebreaksbr }}</div>
+                {% if msg.attachments %}
+                  {% if msg.attachments|length == 1 %}
+                    <div class="{% if msg.content %}mb-2{% endif %}">
+                      {% for att in msg.attachments %}
+                        <button
+                          type="button"
+                          @click="openImagePreview('{{ att.url|escapejs }}')"
+                          aria-label="Переглянути фото"
+                          class="block p-0 border-0 bg-transparent rounded-xl overflow-hidden cursor-zoom-in"
+                        >
+                          <img
+                            src="{{ att.url }}"
+                            alt="Вкладене фото"
+                            loading="lazy"
+                            class="max-w-[160px] max-h-[120px] object-cover rounded-xl border border-db-linen cursor-zoom-in block"
+                          >
+                        </button>
+                      {% endfor %}
+                    </div>
+                  {% else %}
+                    <div class="flex flex-wrap gap-1.5 {% if msg.content %}mb-2{% endif %}">
+                      {% for att in msg.attachments %}
+                        <button
+                          type="button"
+                          @click="openImagePreview('{{ att.url|escapejs }}')"
+                          aria-label="Переглянути фото"
+                          class="block p-0 border-0 bg-transparent rounded-lg overflow-hidden cursor-zoom-in"
+                        >
+                          <img
+                            src="{{ att.url }}"
+                            alt="Вкладене фото"
+                            loading="lazy"
+                            class="w-[80px] h-[80px] object-cover rounded-lg border border-db-linen cursor-zoom-in block"
+                          >
+                        </button>
+                      {% endfor %}
+                    </div>
+                  {% endif %}
+                {% endif %}
+                {% if msg.content %}
+                  <div class="font-sans text-sm leading-relaxed break-words">{{ msg.content|linebreaksbr }}</div>
+                {% endif %}
               </div>
             </div>
           {% elif msg.sender == 'ai' %}
@@ -175,7 +216,48 @@
                   </span>
                   <span class="font-mono tabular-nums">{{ msg.created_at_str }}</span>
                 </div>
-                <div class="font-sans text-sm leading-relaxed break-words">{{ msg.content|linebreaksbr }}</div>
+                {% if msg.attachments %}
+                  {% if msg.attachments|length == 1 %}
+                    <div class="{% if msg.content %}mb-2{% endif %}">
+                      {% for att in msg.attachments %}
+                        <button
+                          type="button"
+                          @click="openImagePreview('{{ att.url|escapejs }}')"
+                          aria-label="Переглянути фото"
+                          class="block p-0 border-0 bg-transparent rounded-xl overflow-hidden cursor-zoom-in"
+                        >
+                          <img
+                            src="{{ att.url }}"
+                            alt="Вкладене фото"
+                            loading="lazy"
+                            class="max-w-[160px] max-h-[120px] object-cover rounded-xl border border-db-linen cursor-zoom-in block"
+                          >
+                        </button>
+                      {% endfor %}
+                    </div>
+                  {% else %}
+                    <div class="flex flex-wrap gap-1.5 {% if msg.content %}mb-2{% endif %}">
+                      {% for att in msg.attachments %}
+                        <button
+                          type="button"
+                          @click="openImagePreview('{{ att.url|escapejs }}')"
+                          aria-label="Переглянути фото"
+                          class="block p-0 border-0 bg-transparent rounded-lg overflow-hidden cursor-zoom-in"
+                        >
+                          <img
+                            src="{{ att.url }}"
+                            alt="Вкладене фото"
+                            loading="lazy"
+                            class="w-[80px] h-[80px] object-cover rounded-lg border border-db-linen cursor-zoom-in block"
+                          >
+                        </button>
+                      {% endfor %}
+                    </div>
+                  {% endif %}
+                {% endif %}
+                {% if msg.content %}
+                  <div class="font-sans text-sm leading-relaxed break-words">{{ msg.content|linebreaksbr }}</div>
+                {% endif %}
               </div>
             </div>
           {% else %}
@@ -204,7 +286,48 @@
                   </span>
                   <span class="font-mono tabular-nums">{{ msg.created_at_str }}</span>
                 </div>
-                <div class="font-sans text-sm leading-relaxed break-words">{{ msg.content|linebreaksbr }}</div>
+                {% if msg.attachments %}
+                  {% if msg.attachments|length == 1 %}
+                    <div class="{% if msg.content %}mb-2{% endif %}">
+                      {% for att in msg.attachments %}
+                        <button
+                          type="button"
+                          @click="openImagePreview('{{ att.url|escapejs }}')"
+                          aria-label="Переглянути фото"
+                          class="block p-0 border-0 bg-transparent rounded-xl overflow-hidden cursor-zoom-in"
+                        >
+                          <img
+                            src="{{ att.url }}"
+                            alt="Вкладене фото"
+                            loading="lazy"
+                            class="max-w-[160px] max-h-[120px] object-cover rounded-xl border border-db-linen cursor-zoom-in block"
+                          >
+                        </button>
+                      {% endfor %}
+                    </div>
+                  {% else %}
+                    <div class="flex flex-wrap gap-1.5 {% if msg.content %}mb-2{% endif %}">
+                      {% for att in msg.attachments %}
+                        <button
+                          type="button"
+                          @click="openImagePreview('{{ att.url|escapejs }}')"
+                          aria-label="Переглянути фото"
+                          class="block p-0 border-0 bg-transparent rounded-lg overflow-hidden cursor-zoom-in"
+                        >
+                          <img
+                            src="{{ att.url }}"
+                            alt="Вкладене фото"
+                            loading="lazy"
+                            class="w-[80px] h-[80px] object-cover rounded-lg border border-db-linen cursor-zoom-in block"
+                          >
+                        </button>
+                      {% endfor %}
+                    </div>
+                  {% endif %}
+                {% endif %}
+                {% if msg.content %}
+                  <div class="font-sans text-sm leading-relaxed break-words">{{ msg.content|linebreaksbr }}</div>
+                {% endif %}
               </div>
             </div>
           {% endif %}
@@ -228,11 +351,68 @@
 
     <footer class="p-3.5 sm:p-4 desk-safe-bottom border-t border-db-linen bg-db-paper shrink-0">
       {% if thread.can_reply %}
-        <form @submit.prevent="sendReply()" class="space-y-2">
+        <input
+          id="desk-reply-file-input"
+          type="file"
+          multiple
+          accept="image/jpeg,image/png,image/webp"
+          @change="handleReplyFileChange($event)"
+          class="sr-only"
+          tabindex="-1"
+          aria-hidden="true"
+        >
+        <form
+          @submit.prevent="sendReply()"
+          @dragover.prevent="handleReplyDragOver($event)"
+          @dragleave="handleReplyDragLeave()"
+          @drop.prevent="handleReplyDrop($event)"
+          :class="replyDragOver ? 'ring-2 ring-db-crust rounded-xl p-1 -m-1 bg-white/80' : ''"
+          class="space-y-2 transition-shadow"
+        >
+          <div x-show="pendingAttachments.length > 0" x-cloak class="flex items-center gap-2 overflow-x-auto pb-1">
+            <template x-for="att in pendingAttachments" :key="att.key">
+              <div class="relative shrink-0 w-[56px] h-[56px] rounded-lg border border-db-linen bg-white overflow-hidden">
+                <img
+                  x-show="att.previewUrl"
+                  :src="att.previewUrl"
+                  :alt="att.name"
+                  class="w-[56px] h-[56px] object-cover block"
+                >
+                <div
+                  x-show="!att.previewUrl"
+                  class="w-[56px] h-[56px] flex items-center justify-center bg-db-boucle text-db-subtle text-[10px] font-mono"
+                >
+                  IMG
+                </div>
+                <button
+                  type="button"
+                  @click="removePendingAttachment(att.key)"
+                  aria-label="Видалити фото"
+                  title="Видалити фото"
+                  class="absolute top-0.5 right-0.5 w-5 h-5 rounded-full bg-db-noir/85 text-white hover:bg-db-noir text-xs leading-none inline-flex items-center justify-center cursor-pointer"
+                >
+                  ×
+                </button>
+              </div>
+            </template>
+          </div>
           <div class="flex items-end gap-2 sm:gap-2.5">
+            <button
+              type="button"
+              @click="openReplyFilePicker()"
+              :disabled="sending || pendingAttachments.length >= 3"
+              aria-label="Прикріпити фото"
+              title="Прикріпити фото (до 3 шт.)"
+              class="min-h-[48px] min-w-[44px] inline-flex items-center justify-center rounded-xl border border-db-linen bg-white text-db-muted hover:text-db-text hover:border-db-crust-dark transition-colors cursor-pointer disabled:opacity-50 shrink-0"
+            >
+              <svg class="w-4 h-4 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"></path>
+              </svg>
+            </button>
             <textarea
               x-model="replyText"
               @keydown="handleReplyKeydown($event)"
+              @paste="handleReplyPaste($event)"
               rows="2"
               maxlength="2000"
               aria-label="Повідомлення клієнту"
@@ -241,7 +421,7 @@
             ></textarea>
             <button
               type="submit"
-              :disabled="sending || !replyText.trim()"
+              :disabled="sending || (!replyText.trim() && pendingAttachments.length === 0)"
               class="min-h-[48px] min-w-[44px] px-4 sm:px-5 py-2.5 rounded-xl bg-db-noir hover:bg-db-ink text-white font-sans text-sm font-medium transition-colors cursor-pointer disabled:opacity-50 shrink-0"
             >
               Надіслати

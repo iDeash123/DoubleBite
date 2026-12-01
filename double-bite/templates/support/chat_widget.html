@@ -86,6 +86,14 @@ window.__formatMarkdown = function(text) {
     focusRetryFrame: null,
     cartItemsCount: {{ cart_items_count|default:0 }},
     abortController: null,
+    pendingAttachments: [],
+    attachmentError: '',
+    isDragOver: false,
+    dragDepth: 0,
+    previewImageUrl: '',
+    previewImageOpen: false,
+    previewPressedOutside: false,
+    attKeySeq: 0,
     messages: [],
     get isResolved() {
       return this.status === 'RESOLVED';
@@ -95,6 +103,215 @@ window.__formatMarkdown = function(text) {
     },
     get showQuickChips() {
       return !this.isEscalated && !this.isResolved && !this.hasUserMessages;
+    },
+    isAudioFile(file) {
+      if (!file) return false;
+      const mime = String(file.type || '').split(';')[0].trim().toLowerCase();
+      if (mime.startsWith('audio/') || mime === 'video/webm' || mime === 'application/ogg') {
+        return true;
+      }
+      const name = String(file.name || '').toLowerCase();
+      const dot = name.lastIndexOf('.');
+      if (dot === -1) return false;
+      const ext = name.slice(dot);
+      return ['.ogg', '.oga', '.opus', '.mp3', '.wav', '.m4a', '.aac', '.flac', '.wma', '.amr', '.webm'].includes(ext);
+    },
+    isSupportedImageFile(file) {
+      if (!file) return false;
+      const mime = String(file.type || '').split(';')[0].trim().toLowerCase();
+      if (mime === 'image/jpeg' || mime === 'image/jpg' || mime === 'image/png' || mime === 'image/webp') {
+        return true;
+      }
+      if (!mime) {
+        const name = String(file.name || '').toLowerCase();
+        const dot = name.lastIndexOf('.');
+        if (dot !== -1) {
+          const ext = name.slice(dot);
+          return ['.jpg', '.jpeg', '.png', '.webp'].includes(ext);
+        }
+      }
+      return false;
+    },
+    addPendingFiles(fileList) {
+      if (!fileList || this.isResolved) return;
+      const files = Array.from(fileList);
+      if (files.length === 0) return;
+      this.attachmentError = '';
+      const maxCount = 3;
+      const maxBytes = 5 * 1024 * 1024;
+      for (const file of files) {
+        if (this.isAudioFile(file)) {
+          this.attachmentError = 'Голосові повідомлення не підтримуються — будь ласка, напишіть текстом.';
+          continue;
+        }
+        if (!this.isSupportedImageFile(file)) {
+          this.attachmentError = 'Підтримуються лише зображення у форматах JPEG, PNG або WebP.';
+          continue;
+        }
+        if (typeof file.size === 'number' && file.size > maxBytes) {
+          this.attachmentError = 'Розмір файлу перевищує 5 МБ.';
+          continue;
+        }
+        if (this.pendingAttachments.length >= maxCount) {
+          this.attachmentError = 'Можна прикріпити не більше 3 зображень за одне повідомлення.';
+          break;
+        }
+        const key = 'att-' + (++this.attKeySeq);
+        const item = {
+          key,
+          file,
+          name: file.name || 'photo',
+          previewUrl: ''
+        };
+        this.pendingAttachments.push(item);
+        if (typeof FileReader === 'function') {
+          try {
+            const reader = new FileReader();
+            reader.onload = () => {
+              const target = this.pendingAttachments.find(a => a.key === key);
+              if (target && typeof reader.result === 'string') {
+                target.previewUrl = reader.result;
+              }
+            };
+            reader.readAsDataURL(file);
+          } catch (e) {}
+        }
+      }
+    },
+    removePendingAttachment(key) {
+      this.pendingAttachments = this.pendingAttachments.filter(a => a.key !== key);
+      this.attachmentError = '';
+    },
+    clearPendingAttachments() {
+      this.pendingAttachments = [];
+      this.attachmentError = '';
+      const inputEl = this.$refs && this.$refs.fileInput;
+      if (inputEl) {
+        try {
+          inputEl.value = '';
+        } catch (e) {}
+      }
+    },
+    openFilePicker() {
+      if (this.loading || this.escalating || this.resetting || this.isResolved || this.pendingAttachments.length >= 3) {
+        return;
+      }
+      const inputEl = this.$refs && this.$refs.fileInput;
+      if (inputEl && typeof inputEl.click === 'function') {
+        inputEl.click();
+      }
+    },
+    handleFileInputChange(event) {
+      if (!event || !event.target) return;
+      const files = event.target.files;
+      if (files && files.length > 0) {
+        this.addPendingFiles(files);
+      }
+      try {
+        event.target.value = '';
+      } catch (e) {}
+    },
+    handleInputPaste(event) {
+      if (!event || !event.clipboardData || this.isResolved) return;
+      const extracted = [];
+      if (event.clipboardData.items && event.clipboardData.items.length > 0) {
+        for (const item of Array.from(event.clipboardData.items)) {
+          if (item && item.kind === 'file' && typeof item.getAsFile === 'function') {
+            const f = item.getAsFile();
+            if (f) extracted.push(f);
+          }
+        }
+      } else if (event.clipboardData.files && event.clipboardData.files.length > 0) {
+        extracted.push(...Array.from(event.clipboardData.files));
+      }
+      if (extracted.length > 0) {
+        this.addPendingFiles(extracted);
+        const plainText = typeof event.clipboardData.getData === 'function'
+          ? event.clipboardData.getData('text/plain')
+          : '';
+        if (!plainText && typeof event.preventDefault === 'function') {
+          event.preventDefault();
+        }
+      }
+    },
+    handleDragEnter(event) {
+      if (this.isResolved || !event || !event.dataTransfer) return;
+      this.dragDepth += 1;
+      this.isDragOver = true;
+    },
+    handleDragOver(event) {
+      if (this.isResolved) return;
+      this.isDragOver = true;
+    },
+    handleDragLeave() {
+      this.dragDepth = Math.max(0, this.dragDepth - 1);
+      if (this.dragDepth === 0) {
+        this.isDragOver = false;
+      }
+    },
+    handleDrop(event) {
+      this.dragDepth = 0;
+      this.isDragOver = false;
+      if (this.isResolved || this.loading || this.escalating || this.resetting) return;
+      if (event && event.dataTransfer && event.dataTransfer.files && event.dataTransfer.files.length > 0) {
+        this.addPendingFiles(event.dataTransfer.files);
+      }
+    },
+    openImagePreview(url) {
+      if (!url) return;
+      this.previewImageUrl = String(url);
+      this.previewImageOpen = true;
+      this.$nextTick(() => {
+        const dlg = this.$refs && this.$refs.imagePreviewDialog;
+        if (dlg && typeof dlg.showModal === 'function' && !dlg.open) {
+          try {
+            dlg.showModal();
+          } catch (e) {}
+        }
+      });
+    },
+    closeImagePreview() {
+      const dlg = this.$refs && this.$refs.imagePreviewDialog;
+      if (dlg && dlg.open && typeof dlg.close === 'function') {
+        try {
+          dlg.close();
+        } catch (e) {}
+      }
+      this.previewImageOpen = false;
+      this.previewImageUrl = '';
+      this.previewPressedOutside = false;
+    },
+    handleImagePreviewClose() {
+      this.previewImageOpen = false;
+      this.previewImageUrl = '';
+      this.previewPressedOutside = false;
+    },
+    supportsDialogClosedBy() {
+      return typeof HTMLDialogElement !== 'undefined' && 'closedBy' in HTMLDialogElement.prototype;
+    },
+    isPointOutsidePreviewDialog(event, dlg) {
+      if (!event || !dlg || typeof dlg.getBoundingClientRect !== 'function') return false;
+      const r = dlg.getBoundingClientRect();
+      return (
+        event.clientX < r.left ||
+        event.clientX > r.right ||
+        event.clientY < r.top ||
+        event.clientY > r.bottom
+      );
+    },
+    handleImagePreviewPointerDown(event) {
+      if (this.supportsDialogClosedBy()) return;
+      const dlg = this.$refs && this.$refs.imagePreviewDialog;
+      this.previewPressedOutside = this.isPointOutsidePreviewDialog(event, dlg);
+    },
+    handleImagePreviewPointerUp(event) {
+      if (this.supportsDialogClosedBy()) return;
+      const dlg = this.$refs && this.$refs.imagePreviewDialog;
+      const shouldClose = this.previewPressedOutside && this.isPointOutsidePreviewDialog(event, dlg);
+      this.previewPressedOutside = false;
+      if (shouldClose) {
+        this.closeImagePreview();
+      }
     },
     readExpandedPref() {
       try {
@@ -335,6 +552,7 @@ window.__formatMarkdown = function(text) {
         role: 'assistant',
         sender: 'ai',
         content: text,
+        attachments: [],
         created_at: '',
         error: '',
         showOperatorFallback: false,
@@ -348,6 +566,7 @@ window.__formatMarkdown = function(text) {
         role: m.role,
         sender: m.sender || (m.role === 'user' ? 'user' : (m.role === 'operator' ? 'operator' : (m.role === 'system' ? 'system' : 'ai'))),
         content: m.content || '',
+        attachments: Array.isArray(m.attachments) ? m.attachments : [],
         created_at: m.created_at || '',
         error: '',
         showOperatorFallback: false,
@@ -456,6 +675,9 @@ window.__formatMarkdown = function(text) {
             const target = this.messages[pendingIdx];
             target.id = incomingId;
             target.content = incoming.content || target.content;
+            if (Array.isArray(incoming.attachments) && incoming.attachments.length > 0) {
+              target.attachments = incoming.attachments;
+            }
             target.created_at = incoming.created_at || target.created_at;
             this.lastMessageId = Math.max(this.lastMessageId, incomingId);
             return false;
@@ -726,7 +948,10 @@ window.__formatMarkdown = function(text) {
     closeChat(restoreFocus = false) {
       this.clearResizeScrollTimer();
       this.clearFocusRetry();
+      this.closeImagePreview();
       this.confirmResetOpen = false;
+      this.isDragOver = false;
+      this.dragDepth = 0;
       this.stopRealtime();
       this.abortActiveStream();
       this.open = false;
@@ -850,21 +1075,26 @@ window.__formatMarkdown = function(text) {
     },
     async sendMessage() {
       const query = this.input.trim();
-      if (!query || this.loading || this.escalating || this.resetting || this.isResolved) return;
+      const attachmentsSnapshot = this.pendingAttachments.slice();
+      if ((!query && attachmentsSnapshot.length === 0) || this.loading || this.escalating || this.resetting || this.isResolved) return;
       if (this.isEscalated) {
-        await this.sendOperatorMessage(query);
+        await this.sendOperatorMessage(query, null, attachmentsSnapshot);
         return;
       }
       const hadFocusInside = this.isFocusInsideDialog();
       this.abortActiveStream();
       const controller = new AbortController();
       this.abortController = controller;
+      const optimisticAttachments = attachmentsSnapshot
+        .map(item => ({ id: null, url: item.previewUrl || '', width: null, height: null }))
+        .filter(item => Boolean(item.url));
       const userMsg = {
         _key: 'tmp-' + (++this.msgKeySeq),
         id: null,
         role: 'user',
         sender: 'user',
         content: query,
+        attachments: optimisticAttachments,
         created_at: '',
         error: '',
         showOperatorFallback: false,
@@ -872,6 +1102,7 @@ window.__formatMarkdown = function(text) {
       };
       this.messages.push(userMsg);
       this.input = '';
+      this.clearPendingAttachments();
       this.resetInputHeight();
       this.loading = true;
       this.streaming = true;
@@ -893,15 +1124,35 @@ window.__formatMarkdown = function(text) {
       let shouldScrollInFinally = false;
       try {
         const csrfToken = this.getCsrfToken();
-        const res = await fetch('/support/chat/stream/', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'X-CSRFToken': csrfToken
-          },
-          body: JSON.stringify({ message: query }),
-          signal: controller.signal
-        });
+        let fetchOptions = null;
+        if (attachmentsSnapshot.length > 0 && typeof FormData === 'function') {
+          const formData = new FormData();
+          formData.append('message', query);
+          for (const item of attachmentsSnapshot) {
+            if (item && item.file) {
+              formData.append('attachments[]', item.file);
+            }
+          }
+          fetchOptions = {
+            method: 'POST',
+            headers: {
+              'X-CSRFToken': csrfToken
+            },
+            body: formData,
+            signal: controller.signal
+          };
+        } else {
+          fetchOptions = {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'X-CSRFToken': csrfToken
+            },
+            body: JSON.stringify({ message: query }),
+            signal: controller.signal
+          };
+        }
+        const res = await fetch('/support/chat/stream/', fetchOptions);
 
         if (res.ok && res.body) {
           const hdrUuid = res.headers && typeof res.headers.get === 'function'
@@ -921,6 +1172,7 @@ window.__formatMarkdown = function(text) {
             role: 'assistant',
             sender: 'ai',
             content: '',
+            attachments: [],
             created_at: '',
             error: '',
             showOperatorFallback: false,
@@ -1051,17 +1303,22 @@ window.__formatMarkdown = function(text) {
             this.isEscalated = true;
             this.status = errData.status || 'ESCALATED';
             this.streaming = false;
-            await this.sendOperatorMessage(query, userMsg);
+            await this.sendOperatorMessage(query, userMsg, attachmentsSnapshot);
           } else {
+            if (res.status === 400 && attachmentsSnapshot.length > 0) {
+              const userIdx = this.messages.findIndex(m => m._key === userMsg._key);
+              if (userIdx !== -1) this.messages.splice(userIdx, 1);
+            }
             this.messages.push({
               _key: 'err-' + (++this.msgKeySeq),
               id: null,
               role: 'assistant',
               sender: 'ai',
               content: '',
+              attachments: [],
               created_at: '',
               error: errMsg,
-              showOperatorFallback: true,
+              showOperatorFallback: res.status !== 400,
               cartUpdated: false
             });
             shouldScrollInFinally = true;
@@ -1105,10 +1362,16 @@ window.__formatMarkdown = function(text) {
         }
       }
     },
-    async sendOperatorMessage(query, existingUserMsg = null) {
+    async sendOperatorMessage(query, existingUserMsg = null, attachmentsList = null) {
       const hadFocusInside = this.isFocusInsideDialog();
       this.abortActivePoll();
       this.streaming = false;
+      const attachmentsSnapshot = Array.isArray(attachmentsList)
+        ? attachmentsList.slice()
+        : this.pendingAttachments.slice();
+      const optimisticAttachments = attachmentsSnapshot
+        .map(item => ({ id: null, url: item.previewUrl || '', width: null, height: null }))
+        .filter(item => Boolean(item.url));
       const msgKey = existingUserMsg && existingUserMsg._key
         ? existingUserMsg._key
         : ('tmp-' + (++this.msgKeySeq));
@@ -1119,12 +1382,14 @@ window.__formatMarkdown = function(text) {
           role: 'user',
           sender: 'user',
           content: query,
+          attachments: optimisticAttachments,
           created_at: '',
           error: '',
           showOperatorFallback: false,
           cartUpdated: false
         });
         this.input = '';
+        this.clearPendingAttachments();
         this.resetInputHeight();
         this.scrollToBottom(true);
       }
@@ -1138,14 +1403,33 @@ window.__formatMarkdown = function(text) {
       let shouldScrollInFinally = false;
       try {
         const csrfToken = this.getCsrfToken();
-        const res = await fetch('/support/chat/message/', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'X-CSRFToken': csrfToken
-          },
-          body: JSON.stringify({ message: query })
-        });
+        let fetchOptions = null;
+        if (attachmentsSnapshot.length > 0 && typeof FormData === 'function') {
+          const formData = new FormData();
+          formData.append('message', query);
+          for (const item of attachmentsSnapshot) {
+            if (item && item.file) {
+              formData.append('attachments[]', item.file);
+            }
+          }
+          fetchOptions = {
+            method: 'POST',
+            headers: {
+              'X-CSRFToken': csrfToken
+            },
+            body: formData
+          };
+        } else {
+          fetchOptions = {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'X-CSRFToken': csrfToken
+            },
+            body: JSON.stringify({ message: query })
+          };
+        }
+        const res = await fetch('/support/chat/message/', fetchOptions);
         let data = null;
         try {
           data = await res.json();
@@ -1170,6 +1454,9 @@ window.__formatMarkdown = function(text) {
               const target = this.messages[ownIdx];
               target.id = data.message.id;
               target.content = data.message.content;
+              target.attachments = Array.isArray(data.message.attachments)
+                ? data.message.attachments
+                : target.attachments;
               target.created_at = data.message.created_at || '';
             }
           }
@@ -1192,11 +1479,17 @@ window.__formatMarkdown = function(text) {
               }
               if (data.status === 'ACTIVE') {
                 this.input = query;
+                if (attachmentsSnapshot.length > 0) {
+                  this.pendingAttachments = attachmentsSnapshot;
+                }
                 this.$nextTick(() => this.autoResizeInput());
               }
               await this.loadHistory();
             } else {
               this.input = query;
+              if (attachmentsSnapshot.length > 0 && res.status !== 400) {
+                this.pendingAttachments = attachmentsSnapshot;
+              }
               this.$nextTick(() => this.autoResizeInput());
               const errMsg = (data && data.error) || 'Не вдалося надіслати повідомлення. Спробуйте ще раз.';
               this.messages.push({
@@ -1205,6 +1498,7 @@ window.__formatMarkdown = function(text) {
                 role: 'system',
                 sender: 'system',
                 content: '',
+                attachments: [],
                 created_at: '',
                 error: errMsg,
                 showOperatorFallback: false,
@@ -1224,6 +1518,9 @@ window.__formatMarkdown = function(text) {
         if (confirmedIdx === -1) {
           removeOptimistic();
           this.input = query;
+          if (attachmentsSnapshot.length > 0) {
+            this.pendingAttachments = attachmentsSnapshot;
+          }
           this.$nextTick(() => this.autoResizeInput());
           this.messages.push({
             _key: 'err-' + (++this.msgKeySeq),
@@ -1231,6 +1528,7 @@ window.__formatMarkdown = function(text) {
             role: 'system',
             sender: 'system',
             content: '',
+            attachments: [],
             created_at: '',
             error: 'Помилка мережі. Перевірте зʼєднання та спробуйте ще раз.',
             showOperatorFallback: false,
@@ -1368,6 +1666,8 @@ window.__formatMarkdown = function(text) {
             this.makeWelcomeMsg('Контекст діалогу очищено. Чим я можу вам допомогти сьогодні?')
           ];
           this.input = '';
+          this.clearPendingAttachments();
+          this.closeImagePreview();
           this.resetInputHeight();
           if (this.shouldStreamSse()) {
             this.startRealtime(false);
@@ -1484,7 +1784,7 @@ window.__formatMarkdown = function(text) {
   @open-dish-modal.window="hiddenByModal = true; closeChat()"
   @modal-opened.window="hiddenByModal = true; closeChat()"
   @modal-closed.window="hiddenByModal = false"
-  @keydown.escape.window="if ($event.isComposing || $event.keyCode === 229) return; if (confirmResetOpen) { closeResetConfirm(true); } else if (open) { closeChat(true); }"
+  @keydown.escape.window="if ($event.isComposing || $event.keyCode === 229) return; if (previewImageOpen) { closeImagePreview(); } else if (confirmResetOpen) { closeResetConfirm(true); } else if (open) { closeChat(true); }"
   @open-ai-chat.window="openChat(); if ($event.detail) { const q = typeof $event.detail === 'string' ? $event.detail : ($event.detail.query || $event.detail.message || ''); if (q) { input = q; $nextTick(() => autoResizeInput()); } }"
   class="select-none">
 
@@ -1527,11 +1827,28 @@ window.__formatMarkdown = function(text) {
     x-transition:leave-start="opacity-100 translate-y-0"
     x-transition:leave-end="opacity-0 translate-y-4"
     @transitionend="handleDialogTransitionEnd($event)"
+    @dragenter.prevent="handleDragEnter($event)"
+    @dragover.prevent="handleDragOver($event)"
+    @dragleave="handleDragLeave()"
+    @drop.prevent="handleDrop($event)"
     role="dialog"
     aria-label="Чат підтримки Double Bite"
-    :class="expanded ? 'sm:w-[560px] sm:h-[78svh]' : 'sm:w-[420px] sm:h-[600px]'"
-    class="fixed inset-x-2 bottom-2 sm:inset-x-auto sm:bottom-20 sm:right-6 z-50 bg-white border border-db-linen shadow-2xl rounded-2xl overflow-hidden flex flex-col h-[85svh] max-h-[calc(100svh-1rem)] sm:max-h-[calc(100svh-5.5rem)] sm:max-w-[calc(100vw-3rem)] transition-[width,height] duration-200 focus:outline-none"
+    :class="[expanded ? 'sm:w-[560px] sm:h-[78svh]' : 'sm:w-[420px] sm:h-[600px]', isDragOver ? 'ring-2 ring-db-crust border-db-crust' : 'border-db-linen']"
+    class="fixed inset-x-2 bottom-2 sm:inset-x-auto sm:bottom-20 sm:right-6 z-50 bg-white border shadow-2xl rounded-2xl overflow-hidden flex flex-col h-[85svh] max-h-[calc(100svh-1rem)] sm:max-h-[calc(100svh-5.5rem)] sm:max-w-[calc(100vw-3rem)] transition-[width,height] duration-200 focus:outline-none"
   >
+    <div
+      x-show="isDragOver && !isResolved"
+      x-cloak
+      class="pointer-events-none absolute inset-0 z-30 bg-db-paper/90 border-2 border-dashed border-db-crust rounded-2xl flex flex-col items-center justify-center gap-2 p-6 text-center"
+    >
+      <svg class="w-8 h-8 text-db-crust-dark" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <rect x="3" y="3" width="18" height="18" rx="2" ry="2"></rect>
+        <circle cx="8.5" cy="8.5" r="1.5"></circle>
+        <polyline points="21 15 16 10 5 21"></polyline>
+      </svg>
+      <p class="font-sans text-sm font-semibold text-db-text">Відпустіть фото, щоб прикріпити</p>
+      <p class="font-sans text-xs text-db-muted">JPEG, PNG або WebP · до 3 фото · до 5 МБ кожне</p>
+    </div>
     <div class="px-3 sm:px-4 py-2.5 border-b border-db-linen bg-db-paper/70 shrink-0">
       <div class="flex items-center justify-between gap-2">
         <div class="flex items-center gap-1.5 min-w-0">
@@ -1742,6 +2059,40 @@ window.__formatMarkdown = function(text) {
                 <span x-text="msg.sender === 'user' ? 'Ви' : (msg.sender === 'operator' ? 'Адміністратор ресторану' : (msg.sender === 'system' ? 'Система' : 'Double Bite Консьєрж'))"></span>
                 <span x-show="msg.created_at" class="font-mono text-[10px] tabular-nums" x-text="msg.created_at"></span>
               </div>
+              <div x-show="msg.attachments && msg.attachments.length === 1" :class="msg.content ? 'mb-2' : ''">
+                <template x-for="(att, attIdx) in (msg.attachments && msg.attachments.length === 1 ? msg.attachments : [])" :key="att.id || ('s-' + attIdx)">
+                  <button
+                    type="button"
+                    @click="openImagePreview(att.url)"
+                    aria-label="Переглянути фото"
+                    class="block p-0 border-0 bg-transparent rounded-xl overflow-hidden cursor-zoom-in focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-db-crust-dark"
+                  >
+                    <img
+                      :src="att.url"
+                      alt="Вкладене фото"
+                      loading="lazy"
+                      class="max-w-[160px] max-h-[120px] object-cover rounded-xl border border-db-linen cursor-zoom-in block"
+                    >
+                  </button>
+                </template>
+              </div>
+              <div x-show="msg.attachments && msg.attachments.length > 1" :class="msg.content ? 'mb-2' : ''" class="flex flex-wrap gap-1.5">
+                <template x-for="(att, attIdx) in (msg.attachments && msg.attachments.length > 1 ? msg.attachments : [])" :key="att.id || ('m-' + attIdx)">
+                  <button
+                    type="button"
+                    @click="openImagePreview(att.url)"
+                    aria-label="Переглянути фото"
+                    class="block p-0 border-0 bg-transparent rounded-lg overflow-hidden cursor-zoom-in focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-db-crust-dark"
+                  >
+                    <img
+                      :src="att.url"
+                      alt="Вкладене фото"
+                      loading="lazy"
+                      class="w-[80px] h-[80px] object-cover rounded-lg border border-db-linen cursor-zoom-in block"
+                    >
+                  </button>
+                </template>
+              </div>
               <div x-show="msg.content" class="whitespace-pre-wrap break-words" x-effect="$el.innerHTML = window.__formatMarkdown(msg.content)"></div>
               <div x-show="msg.error" :class="msg.content ? 'mt-2' : ''" class="p-2.5 rounded-lg bg-red-50 border border-red-200 text-red-800 text-xs font-sans">
                 <div class="whitespace-pre-wrap break-words" x-text="msg.error"></div>
@@ -1798,7 +2149,79 @@ window.__formatMarkdown = function(text) {
       </button>
     </div>
 
-    <form x-show="!isResolved" @submit.prevent="sendMessage()" class="p-3 border-t border-db-linen bg-db-paper flex items-end gap-2 shrink-0">
+    <input
+      type="file"
+      x-ref="fileInput"
+      multiple
+      accept="image/jpeg,image/png,image/webp"
+      @change="handleFileInputChange($event)"
+      class="sr-only"
+      tabindex="-1"
+      aria-hidden="true"
+    >
+
+    <div
+      x-show="!isResolved && (pendingAttachments.length > 0 || attachmentError)"
+      x-cloak
+      class="px-3 pt-2.5 pb-1.5 border-t border-db-linen bg-db-paper space-y-1.5 shrink-0"
+    >
+      <div
+        x-show="attachmentError"
+        role="alert"
+        class="px-2.5 py-1.5 rounded-lg bg-red-50 border border-red-200 text-red-800 text-xs font-sans flex items-center justify-between gap-2"
+      >
+        <span x-text="attachmentError"></span>
+        <button
+          type="button"
+          @click="attachmentError = ''"
+          aria-label="Закрити повідомлення про помилку"
+          class="text-red-700 hover:text-red-900 font-semibold px-1 cursor-pointer shrink-0"
+        >
+          ×
+        </button>
+      </div>
+      <div x-show="pendingAttachments.length > 0" class="flex items-center gap-2 overflow-x-auto pb-0.5">
+        <template x-for="att in pendingAttachments" :key="att.key">
+          <div class="relative shrink-0 w-[56px] h-[56px] rounded-lg border border-db-linen bg-white overflow-hidden">
+            <img
+              x-show="att.previewUrl"
+              :src="att.previewUrl"
+              :alt="att.name"
+              class="w-[56px] h-[56px] object-cover block"
+            >
+            <div
+              x-show="!att.previewUrl"
+              class="w-[56px] h-[56px] flex items-center justify-center bg-db-boucle text-db-subtle text-[10px] font-mono"
+            >
+              IMG
+            </div>
+            <button
+              type="button"
+              @click="removePendingAttachment(att.key)"
+              aria-label="Видалити прикріплене фото"
+              title="Видалити фото"
+              class="absolute top-0.5 right-0.5 w-5 h-5 rounded-full bg-db-noir/85 text-white hover:bg-db-noir text-xs leading-none inline-flex items-center justify-center cursor-pointer"
+            >
+              ×
+            </button>
+          </div>
+        </template>
+      </div>
+    </div>
+
+    <form x-show="!isResolved" @submit.prevent="sendMessage()" :class="(pendingAttachments.length > 0 || attachmentError) ? 'pt-1.5 pb-3 px-3' : 'p-3 border-t border-db-linen'" class="bg-db-paper flex items-end gap-2 shrink-0">
+      <button
+        type="button"
+        @click="openFilePicker()"
+        :disabled="loading || escalating || resetting || isResolved || pendingAttachments.length >= 3"
+        aria-label="Прикріпити фото"
+        title="Прикріпити фото (до 3 шт.)"
+        class="min-w-[44px] min-h-[44px] inline-flex items-center justify-center rounded-xl bg-white border border-db-linen text-db-muted hover:text-db-text hover:border-db-crust transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed shrink-0"
+      >
+        <svg class="w-4 h-4 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"></path>
+        </svg>
+      </button>
       <label for="ai-chat-input" class="sr-only" x-text="isEscalated ? 'Повідомлення для адміністратора' : 'Повідомлення для консьєржа'"></label>
       <textarea
         id="ai-chat-input"
@@ -1808,6 +2231,7 @@ window.__formatMarkdown = function(text) {
         maxlength="2000"
         @input="autoResizeInput()"
         @keydown="handleInputKeydown($event)"
+        @paste="handleInputPaste($event)"
         :disabled="loading || escalating || resetting || isResolved"
         :placeholder="isEscalated ? 'Напишіть адміністратору…' : 'Запитайте про меню…'"
         class="flex-1 w-full min-w-0 min-h-[44px] max-h-[112px] px-3.5 py-2.5 text-base sm:text-sm leading-5 font-sans bg-white border border-db-linen text-db-text placeholder:text-db-subtle focus:outline-none focus:border-db-crust-dark focus:ring-2 focus:ring-db-crust/20 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-db-crust-dark rounded-xl transition-colors resize-none overflow-y-auto disabled:bg-db-boucle disabled:cursor-not-allowed chat-auto-textarea"
@@ -1815,7 +2239,7 @@ window.__formatMarkdown = function(text) {
       <button
         x-show="!streaming"
         type="submit"
-        :disabled="loading || escalating || resetting || isResolved || !input.trim()"
+        :disabled="loading || escalating || resetting || isResolved || (!input.trim() && pendingAttachments.length === 0)"
         aria-label="Надіслати повідомлення"
         title="Надіслати"
         class="min-w-[44px] min-h-[44px] px-3.5 py-2 bg-db-noir text-white hover:bg-db-ink text-sm font-sans font-medium inline-flex items-center justify-center gap-1.5 transition-colors rounded-xl whitespace-nowrap cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed shrink-0"
@@ -1856,4 +2280,39 @@ window.__formatMarkdown = function(text) {
       </button>
     </div>
   </div>
+
+  <dialog
+    x-ref="imagePreviewDialog"
+    closedby="any"
+    aria-label="Перегляд фото"
+    @close="handleImagePreviewClose()"
+    @pointerdown="handleImagePreviewPointerDown($event)"
+    @pointerup="handleImagePreviewPointerUp($event)"
+    class="db-photo-dialog fixed inset-0 m-auto z-[60] max-w-[520px] w-[calc(100%-2rem)] max-h-[70vh] bg-white rounded-2xl p-2 shadow-2xl border border-db-linen overflow-hidden backdrop:bg-black/55"
+  >
+    <div class="flex flex-col max-h-[calc(70vh-1rem)]">
+      <div class="flex items-center justify-end pb-1.5 shrink-0">
+        <button
+          type="button"
+          autofocus
+          @click="closeImagePreview()"
+          aria-label="Закрити перегляд фото"
+          class="min-w-[44px] min-h-[44px] inline-flex items-center justify-center rounded-xl text-db-muted hover:text-db-text hover:bg-db-boucle transition-colors cursor-pointer"
+        >
+          <svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <line x1="18" y1="6" x2="6" y2="18"></line>
+            <line x1="6" y1="6" x2="18" y2="18"></line>
+          </svg>
+        </button>
+      </div>
+      <div class="flex-1 min-h-0 flex items-center justify-center overflow-hidden">
+        <img
+          x-show="previewImageUrl"
+          :src="previewImageUrl"
+          alt="Перегляд вкладеного фото"
+          class="max-h-[calc(70vh-3.5rem)] w-auto max-w-full mx-auto object-contain rounded-xl block"
+        >
+      </div>
+    </div>
+  </dialog>
 </div>

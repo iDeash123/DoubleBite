@@ -241,6 +241,16 @@
   }
 }
 
+dialog.db-photo-dialog:modal {
+  overscroll-behavior: contain;
+}
+
+dialog.db-photo-dialog::backdrop {
+  background-color: rgba(0, 0, 0, 0.55);
+  overflow: hidden;
+  overscroll-behavior: contain;
+}
+
 [x-cloak] {
   display: none !important;
 }
