@@ -524,6 +524,7 @@ function supportDeskController(initial) {
       this.activeSessionUuid = uuid;
       this.errorBanner = '';
       this.replyText = '';
+      this.resetReplyHeight();
       this.clearPendingAttachments();
       this.closeImagePreview();
       this.closeContextDrawer({ restoreFocus: false });
@@ -599,6 +600,22 @@ function supportDeskController(initial) {
         }
       } finally {
         this.actionLoading = false;
+      }
+    },
+
+    autoResizeReply() {
+      if (typeof document === 'undefined' || typeof document.getElementById !== 'function') return;
+      const el = document.getElementById('desk-reply-input');
+      if (!el || !el.style) return;
+      el.style.height = 'auto';
+      el.style.height = Math.min(el.scrollHeight || 48, 144) + 'px';
+    },
+
+    resetReplyHeight() {
+      if (typeof document === 'undefined' || typeof document.getElementById !== 'function') return;
+      const el = document.getElementById('desk-reply-input');
+      if (el && el.style) {
+        el.style.height = '';
       }
     },
 
@@ -986,6 +1003,7 @@ function supportDeskController(initial) {
 
         if (res.ok && data && data.message) {
           this.replyText = '';
+          this.resetReplyHeight();
           this.clearPendingAttachments();
           this.appendMessages([data.message], { advanceCursor: false });
           if (!this.sseConnected) {
@@ -1147,15 +1165,15 @@ function supportDeskController(initial) {
           if (attachments.length > 0) {
             const attWrap = document.createElement('div');
             attWrap.className = attachments.length === 1
-              ? (msg.content ? 'mb-2' : '')
-              : ('flex flex-wrap gap-1.5' + (msg.content ? ' mb-2' : ''));
+              ? ('max-w-full' + (msg.content ? ' mb-2' : ''))
+              : ('flex flex-wrap gap-1.5 max-w-full' + (msg.content ? ' mb-2' : ''));
             for (const att of attachments) {
               const btn = document.createElement('button');
               btn.type = 'button';
               btn.setAttribute('aria-label', 'Переглянути фото');
               btn.className = attachments.length === 1
-                ? 'block p-0 border-0 bg-transparent rounded-xl overflow-hidden cursor-zoom-in'
-                : 'block p-0 border-0 bg-transparent rounded-lg overflow-hidden cursor-zoom-in';
+                ? 'block max-w-full p-0 border-0 bg-transparent rounded-xl overflow-hidden cursor-zoom-in'
+                : 'block shrink-0 p-0 border-0 bg-transparent rounded-lg overflow-hidden cursor-zoom-in';
               btn.addEventListener('click', () => this.openImagePreview(att.url));
 
               const img = document.createElement('img');
@@ -1163,8 +1181,8 @@ function supportDeskController(initial) {
               img.alt = 'Вкладене фото';
               img.loading = 'lazy';
               img.className = attachments.length === 1
-                ? 'max-w-[160px] max-h-[120px] object-cover rounded-xl border border-db-linen cursor-zoom-in block'
-                : 'w-[80px] h-[80px] object-cover rounded-lg border border-db-linen cursor-zoom-in block';
+                ? 'max-w-[160px] max-h-[120px] w-auto h-auto object-cover rounded-xl border border-db-linen cursor-zoom-in block'
+                : 'w-[80px] h-[80px] max-w-[80px] max-h-[80px] object-cover rounded-lg border border-db-linen cursor-zoom-in block';
               btn.appendChild(img);
               attWrap.appendChild(btn);
             }

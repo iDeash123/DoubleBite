@@ -2193,36 +2193,36 @@ window.__formatMarkdown = function(text) {
                 <span x-text="msg.sender === 'user' ? 'Ви' : (msg.sender === 'operator' ? 'Адміністратор ресторану' : (msg.sender === 'system' ? 'Система' : 'Double Bite Консьєрж'))"></span>
                 <span x-show="msg.created_at" class="font-mono text-[10px] tabular-nums" x-text="msg.created_at"></span>
               </div>
-              <div x-show="msg.attachments && msg.attachments.length === 1" :class="msg.content ? 'mb-2' : ''">
+              <div x-show="msg.attachments && msg.attachments.length === 1" :class="msg.content ? 'mb-2' : ''" class="max-w-full">
                 <template x-for="(att, attIdx) in (msg.attachments && msg.attachments.length === 1 ? msg.attachments : [])" :key="att.id || ('s-' + attIdx)">
                   <button
                     type="button"
                     @click="openImagePreview(att.url)"
                     aria-label="Переглянути фото"
-                    class="block p-0 border-0 bg-transparent rounded-xl overflow-hidden cursor-zoom-in focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-db-crust-dark"
+                    class="block max-w-full p-0 border-0 bg-transparent rounded-xl overflow-hidden cursor-zoom-in focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-db-crust-dark"
                   >
                     <img
                       :src="att.url"
                       alt="Вкладене фото"
                       loading="lazy"
-                      class="max-w-[160px] max-h-[120px] object-cover rounded-xl border border-db-linen cursor-zoom-in block"
+                      class="max-w-[160px] max-h-[120px] w-auto h-auto object-cover rounded-xl border border-db-linen cursor-zoom-in block"
                     >
                   </button>
                 </template>
               </div>
-              <div x-show="msg.attachments && msg.attachments.length > 1" :class="msg.content ? 'mb-2' : ''" class="flex flex-wrap gap-1.5">
+              <div x-show="msg.attachments && msg.attachments.length > 1" :class="msg.content ? 'mb-2' : ''" class="flex flex-wrap gap-1.5 max-w-full">
                 <template x-for="(att, attIdx) in (msg.attachments && msg.attachments.length > 1 ? msg.attachments : [])" :key="att.id || ('m-' + attIdx)">
                   <button
                     type="button"
                     @click="openImagePreview(att.url)"
                     aria-label="Переглянути фото"
-                    class="block p-0 border-0 bg-transparent rounded-lg overflow-hidden cursor-zoom-in focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-db-crust-dark"
+                    class="block shrink-0 p-0 border-0 bg-transparent rounded-lg overflow-hidden cursor-zoom-in focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-db-crust-dark"
                   >
                     <img
                       :src="att.url"
                       alt="Вкладене фото"
                       loading="lazy"
-                      class="w-[80px] h-[80px] object-cover rounded-lg border border-db-linen cursor-zoom-in block"
+                      class="w-[80px] h-[80px] max-w-[80px] max-h-[80px] object-cover rounded-lg border border-db-linen cursor-zoom-in block"
                     >
                   </button>
                 </template>
@@ -2316,16 +2316,18 @@ window.__formatMarkdown = function(text) {
       </div>
       <div x-show="pendingAttachments.length > 0" class="flex items-center gap-2 overflow-x-auto pb-0.5">
         <template x-for="att in pendingAttachments" :key="att.key">
-          <div class="relative shrink-0 w-[56px] h-[56px] rounded-lg border border-db-linen bg-white overflow-hidden">
+          <div class="relative shrink-0 w-[56px] h-[56px] max-w-[56px] max-h-[56px] rounded-lg border border-db-linen bg-white overflow-hidden">
             <img
               x-show="att.previewUrl"
               :src="att.previewUrl"
               :alt="att.name"
-              class="w-[56px] h-[56px] object-cover block"
+              width="56"
+              height="56"
+              class="w-[56px] h-[56px] max-w-[56px] max-h-[56px] object-cover block"
             >
             <div
               x-show="!att.previewUrl"
-              class="w-[56px] h-[56px] flex items-center justify-center bg-db-boucle text-db-subtle text-[10px] font-mono"
+              class="w-[56px] h-[56px] max-w-[56px] max-h-[56px] flex items-center justify-center bg-db-boucle text-db-subtle text-[10px] font-mono"
             >
               IMG
             </div>

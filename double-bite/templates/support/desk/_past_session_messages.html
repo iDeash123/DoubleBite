@@ -1,14 +1,14 @@
-<div class="mt-2.5 rounded-xl bg-white border border-db-linen overflow-hidden">
-  <div class="px-3 py-2 bg-db-boucle/70 border-b border-db-linen flex items-center justify-between gap-2">
-    <span class="font-sans text-xs font-semibold text-db-text">
+<div class="mt-2.5 rounded-xl bg-white border border-db-linen overflow-hidden min-w-0 max-w-full">
+  <div class="px-3 py-2 bg-db-boucle/70 border-b border-db-linen flex items-center justify-between gap-2 min-w-0">
+    <span class="font-sans text-xs font-semibold text-db-text truncate">
       {% if ticket %}Тікет #{{ ticket.id }} · {{ ticket.get_reason_display }}{% else %}Минулий діалог{% endif %}
     </span>
     {% if date_label %}
-      <span class="font-mono tabular-nums text-[11px] text-db-subtle">{{ date_label }}</span>
+      <span class="font-mono tabular-nums text-[11px] text-db-subtle shrink-0">{{ date_label }}</span>
     {% endif %}
   </div>
 
-  <div class="max-h-60 overflow-y-auto overscroll-contain p-3 space-y-2" data-lenis-prevent>
+  <div class="max-h-72 overflow-y-auto overflow-x-hidden overscroll-contain p-3 space-y-2 min-w-0" data-lenis-prevent>
     {% if messages %}
       {% for msg in messages %}
         {% if msg.sender == 'system' %}
@@ -18,7 +18,7 @@
             </span>
           </div>
         {% else %}
-          <div class="rounded-lg px-2.5 py-2 text-xs font-sans {% if msg.sender == 'operator' %}bg-db-noir text-white{% elif msg.sender == 'ai' %}bg-db-paper border border-db-linen text-db-text{% else %}bg-db-boucle/70 border border-db-linen text-db-text{% endif %}">
+          <div class="rounded-lg px-2.5 py-2 text-xs font-sans min-w-0 max-w-full {% if msg.sender == 'operator' %}bg-db-noir text-white{% elif msg.sender == 'ai' %}bg-db-paper border border-db-linen text-db-text{% else %}bg-db-boucle/70 border border-db-linen text-db-text{% endif %}">
             <div class="flex items-center justify-between gap-2 mb-0.5 text-[10px] {% if msg.sender == 'operator' %}text-white/75{% else %}text-db-subtle{% endif %}">
               <span class="font-semibold truncate">
                 {{ msg.sender_label }}{% if msg.source_badge %} · {{ msg.source_badge }}{% endif %}
@@ -27,37 +27,37 @@
             </div>
             {% if msg.attachments %}
               {% if msg.attachments|length == 1 %}
-                <div class="{% if msg.content %}mb-1.5{% endif %}">
+                <div class="min-w-0 max-w-full {% if msg.content %}mb-1.5{% endif %}">
                   {% for att in msg.attachments %}
                     <button
                       type="button"
                       @click="openImagePreview('{{ att.url|escapejs }}')"
                       aria-label="Переглянути фото"
-                      class="block p-0 border-0 bg-transparent rounded-xl overflow-hidden cursor-zoom-in"
+                      class="block max-w-full p-0 border-0 bg-transparent rounded-xl overflow-hidden cursor-zoom-in"
                     >
                       <img
                         src="{{ att.url }}"
                         alt="Вкладене фото"
                         loading="lazy"
-                        class="max-w-[160px] max-h-[120px] object-cover rounded-xl border border-db-linen cursor-zoom-in block"
+                        class="max-w-[160px] max-h-[120px] w-auto h-auto object-cover rounded-xl border border-db-linen cursor-zoom-in block"
                       >
                     </button>
                   {% endfor %}
                 </div>
               {% else %}
-                <div class="flex flex-wrap gap-1.5 {% if msg.content %}mb-1.5{% endif %}">
+                <div class="flex flex-wrap gap-1.5 min-w-0 max-w-full {% if msg.content %}mb-1.5{% endif %}">
                   {% for att in msg.attachments %}
                     <button
                       type="button"
                       @click="openImagePreview('{{ att.url|escapejs }}')"
                       aria-label="Переглянути фото"
-                      class="block p-0 border-0 bg-transparent rounded-lg overflow-hidden cursor-zoom-in"
+                      class="block shrink-0 p-0 border-0 bg-transparent rounded-lg overflow-hidden cursor-zoom-in"
                     >
                       <img
                         src="{{ att.url }}"
                         alt="Вкладене фото"
                         loading="lazy"
-                        class="w-[80px] h-[80px] object-cover rounded-lg border border-db-linen cursor-zoom-in block"
+                        class="w-[80px] h-[80px] max-w-[80px] max-h-[80px] object-cover rounded-lg border border-db-linen cursor-zoom-in block"
                       >
                     </button>
                   {% endfor %}

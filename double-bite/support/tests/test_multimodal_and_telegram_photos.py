@@ -2374,13 +2374,20 @@ class MultimodalWidgetAndDeskUiContractTest(TestCase):
                 html = res.content.decode('utf-8')
 
                 for expected in (
+                    'tailwind.css?v=',
                     'id="desk-image-preview-dialog"',
                     'closedby="any"',
                     '@cancel.prevent="closeImagePreview()"',
                     'max-w-[520px] w-[calc(100%-2rem)] max-h-[70vh]',
-                    'max-w-[160px] max-h-[120px]',
-                    'w-[80px] h-[80px]',
-                    'w-[56px] h-[56px]',
+                    'max-w-[160px] max-h-[120px] w-auto h-auto',
+                    'w-[80px] h-[80px] max-w-[80px] max-h-[80px]',
+                    'w-[56px] h-[56px] max-w-[56px] max-h-[56px]',
+                    'w-12 h-12 min-h-[48px] min-w-[48px]',
+                    'id="desk-reply-input"',
+                    'chat-auto-textarea',
+                    'lg:max-w-[320px]',
+                    'xl:max-w-[360px]',
+                    'overflow-x-hidden',
                     'id="desk-reply-file-input"',
                     'handleReplyPaste',
                     'handleReplyDragEnter',
@@ -2421,8 +2428,9 @@ class MultimodalWidgetAndDeskUiContractTest(TestCase):
                 )
                 self.assertEqual(past_res.status_code, 200)
                 past_html = past_res.content.decode('utf-8')
-                self.assertIn('max-w-[160px] max-h-[120px]', past_html)
-                self.assertIn('w-[80px] h-[80px]', past_html)
+                self.assertIn('overflow-x-hidden', past_html)
+                self.assertIn('max-w-[160px] max-h-[120px] w-auto h-auto', past_html)
+                self.assertIn('w-[80px] h-[80px] max-w-[80px] max-h-[80px]', past_html)
                 self.assertIn(
                     reverse('support:chat_attachment', kwargs={'attachment_id': past_att_1.id}),
                     past_html,
