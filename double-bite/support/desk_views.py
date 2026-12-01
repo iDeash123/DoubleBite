@@ -15,6 +15,12 @@ from django.http import (
 from django.shortcuts import get_object_or_404, render
 from django.views.decorators.http import require_GET, require_http_methods, require_POST
 
+from support.media import (
+    MediaValidationError,
+    ValidatedImage,
+    extract_uploaded_files,
+    validate_uploaded_images,
+)
 from support.models import (
     ChatMessage,
     ChatSession,
@@ -61,6 +67,7 @@ def _serialize_message_dict(msg_view: DeskMessageView) -> dict[str, Any]:
         'source': msg_view.source,
         'source_badge': msg_view.source_badge,
         'content': msg_view.content,
+        'attachments': list(msg_view.attachments),
         'created_at': msg_view.created_at_str,
     }
 
@@ -295,8 +302,10 @@ def desk_messages_api_view(
     if session.assigned_operator_id == request.user.id:
         SupportDeskService.mark_session_read(session, request.user)
 
-    visible_qs = session.messages.exclude(role=MessageRole.TOOL).select_related(
-        'sender_user'
+    visible_qs = (
+        session.messages.exclude(role=MessageRole.TOOL)
+        .select_related('sender_user')
+        .prefetch_related('attachments')
     )
     if after_id is not None:
         msg_objs = list(visible_qs.filter(id__gt=after_id).order_by('created_at', 'id'))
@@ -448,15 +457,22 @@ def desk_reply_view(
         )
 
     content_type = (request.content_type or '').lower()
-    if content_type in (
-        'application/x-www-form-urlencoded',
-        'multipart/form-data',
-    ):
+    uploaded_files: list[Any] = []
+    if content_type.startswith('multipart/form-data'):
+        raw_message: Any = request.POST.get('message', '')
+        uploaded_files = extract_uploaded_files(request)
+    elif content_type == 'application/x-www-form-urlencoded':
         raw_message = request.POST.get('message')
     else:
         raw_body = request.body
         if not raw_body or not raw_body.strip():
-            return _no_store_json({'error': 'Повідомлення не може бути порожнім.'}, status=400)
+            return _no_store_json(
+                {
+                    'error': 'Повідомлення не може бути порожнім.',
+                    'error_code': 'EMPTY_MESSAGE',
+                },
+                status=400,
+            )
         try:
             parsed = json.loads(raw_body.decode('utf-8'))
         except (json.JSONDecodeError, UnicodeDecodeError):
@@ -465,21 +481,36 @@ def desk_reply_view(
             return _no_store_json({'error': 'Невірний формат JSON.'}, status=400)
         raw_message = parsed.get('message')
 
+    validated_images: list[ValidatedImage] = []
+    if uploaded_files:
+        try:
+            validated_images = validate_uploaded_images(uploaded_files)
+        except MediaValidationError as exc:
+            return _no_store_json(
+                {'error': str(exc), 'error_code': exc.error_code},
+                status=400,
+            )
+
     try:
         msg = SupportDeskService.send_operator_message(
             session_uuid,
             request.user,
             raw_message,
             source=MessageSource.WEB,
+            attachments=validated_images,
         )
     except InvalidMessageError as exc:
-        return _no_store_json({'error': str(exc)}, status=400)
+        return _no_store_json(
+            {'error': str(exc), 'error_code': 'EMPTY_MESSAGE'},
+            status=400,
+        )
     except SessionNotFoundError as exc:
         return _no_store_json({'error': str(exc)}, status=404)
     except SessionOwnershipConflictError as exc:
         return _no_store_json(
             {
                 'error': str(exc),
+                'error_code': 'NOT_ASSIGNED_OPERATOR',
                 'owner_id': exc.owner.id if exc.owner else None,
                 'owner_name': (
                     get_operator_display_name(exc.owner) if exc.owner else None

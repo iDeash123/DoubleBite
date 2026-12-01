@@ -1,3 +1,4 @@
+import math
 import re
 from decimal import Decimal, InvalidOperation
 from typing import Any
@@ -5,8 +6,13 @@ from typing import Any
 from config.constants import DEFAULT_RESTAURANT_HOTLINE
 from django.conf import settings
 from django.http import Http404, HttpRequest
-from menu.models import Dish
-from menu.selectors import get_active_promotions_for_agent, search_dishes_for_agent
+from menu.models import Dish, DishOption, UpsellGroup
+from menu.selectors import (
+    filter_dishes,
+    get_active_promotions_for_agent,
+    search_dishes_for_agent,
+    serialize_dish_for_agent,
+)
 from orders.exceptions import (
     CartEmptyError,
     CartForbiddenError,
@@ -16,7 +22,13 @@ from orders.exceptions import (
 )
 from orders.services import CartService
 
-from support.models import ChatSession, TicketReason
+from support.media import user_can_access_attachment
+from support.models import (
+    ChatAttachment,
+    ChatSession,
+    CustomerMemory,
+    TicketReason,
+)
 from support.services import (
     ChatSessionService,
     SupportDeskError,
@@ -43,6 +55,15 @@ _DISH_STOP_WORDS = frozenset({
     'на',
 })
 _PUNCT_STRIP = '.,!?:;"\'«»()[]{}'
+VISION_AUTO_ADD_CONFIDENCE_THRESHOLD = 0.85
+_CONFLICTING_SIZE_RE = re.compile(
+    r'\b\d+(?:[.,]\d+)?\s*(?:см|cm|мл|ml|л|l)\b',
+    re.IGNORECASE,
+)
+_CONFLICTING_VARIANT_RE = re.compile(
+    r'\b(?:маленьк\w*|середн\w*|велик\w*|стандарт\w*|на\s+вибір|small|medium|large)\b',
+    re.IGNORECASE,
+)
 
 
 def _parse_strict_int(
@@ -360,6 +381,60 @@ SUPPORT_AGENT_TOOLS: list[dict[str, Any]] = [
                         'description': 'Максимальна кількість результатів (1–20, за замовчуванням 10)',
                     },
                 },
+            },
+        },
+    },
+    {
+        'type': 'function',
+        'function': {
+            'name': 'recognize_dish_from_attachment',
+            'description': (
+                'Зіставити розпізнану на фото/скріншоті клієнта страву з доступним '
+                'меню Double Bite. Якщо клієнт явно хоче замовити '
+                '(user_wants_to_order=true), впевненість confidence >= 0.85 і '
+                'знайдено рівно одну доступну страву без конфліктуючих опцій — '
+                'одразу додає її в кошик і повертає upsell_candidates; якщо '
+                'фото без тексту, питання «Що це?», confidence < 0.85 або '
+                'знайдено 2+ кандидати — повертає точні позиції з цінами з БД '
+                'для підтвердження клієнтом.'
+            ),
+            'parameters': {
+                'type': 'object',
+                'properties': {
+                    'attachment_id': {
+                        'type': 'integer',
+                        'description': 'ID прикріпленого фото з поточного повідомлення клієнта',
+                    },
+                    'detected_dish_name': {
+                        'type': 'string',
+                        'description': 'Розпізнана назва страви або сету із зображення',
+                    },
+                    'detected_keywords': {
+                        'type': 'array',
+                        'items': {'type': 'string'},
+                        'description': 'Ключові слова та інгредієнти, видимі на фото',
+                    },
+                    'confidence': {
+                        'type': 'number',
+                        'minimum': 0,
+                        'maximum': 1,
+                        'description': 'Рівень впевненості розпізнавання від 0.0 до 1.0',
+                    },
+                    'user_wants_to_order': {
+                        'type': 'boolean',
+                        'description': (
+                            'true, якщо клієнт явно просить додати чи замовити цю '
+                            'страву («Хочу цей сет», «Додай», «Замовлю це»); false, '
+                            'якщо прислано просто фото без тексту або питання «Що це?»'
+                        ),
+                    },
+                },
+                'required': [
+                    'attachment_id',
+                    'detected_dish_name',
+                    'confidence',
+                    'user_wants_to_order',
+                ],
             },
         },
     },
@@ -739,6 +814,518 @@ def _handle_search_dishes(arguments: dict[str, Any]) -> dict[str, Any]:
     return {
         'count': len(dishes),
         'dishes': dishes,
+    }
+
+
+def _has_conflicting_options(options: list[DishOption]) -> bool:
+    if len(options) < 2:
+        return False
+    zero_delta_count = sum(
+        1 for opt in options if opt.price_delta == Decimal('0.00')
+    )
+    if zero_delta_count >= 2:
+        return True
+    size_matches = sum(
+        1 for opt in options if _CONFLICTING_SIZE_RE.search(opt.name or '')
+    )
+    if size_matches >= 2:
+        return True
+    variant_matches = sum(
+        1 for opt in options if _CONFLICTING_VARIANT_RE.search(opt.name or '')
+    )
+    return variant_matches >= 2
+
+
+def _get_customer_dietary_restrictions(
+    session: ChatSession | None,
+) -> tuple[list[str], bool, bool, bool]:
+    if session is None:
+        return [], False, False, False
+    memory: CustomerMemory | None = None
+    if session.user_id is not None:
+        memory = CustomerMemory.objects.filter(user_id=session.user_id).first()
+    elif session.guest_token:
+        memory = CustomerMemory.objects.filter(
+            user__isnull=True,
+            guest_token=session.guest_token,
+        ).first()
+    if memory is None or not isinstance(memory.dietary_restrictions, list):
+        return [], False, False, False
+
+    exclude_allergens: list[str] = []
+    safe_for_pregnancy = False
+    is_vegan = False
+    is_vegetarian = False
+    for raw in memory.dietary_restrictions:
+        restriction = str(raw or '').strip().lower()
+        if not restriction:
+            continue
+        if restriction in ('pregnancy_safe', 'pregnant', 'safe_for_pregnancy'):
+            safe_for_pregnancy = True
+        elif restriction == 'vegan':
+            is_vegan = True
+        elif restriction == 'vegetarian':
+            is_vegetarian = True
+        elif restriction.startswith('no_'):
+            exclude_allergens.append(restriction[3:])
+        else:
+            exclude_allergens.append(restriction)
+    return exclude_allergens, safe_for_pregnancy, is_vegan, is_vegetarian
+
+
+def _get_upsell_candidates(
+    request: HttpRequest | None,
+    session: ChatSession | None,
+    *,
+    added_dish: Dish,
+    limit: int = 2,
+) -> list[dict[str, Any]]:
+    if session is not None and session.upsell_offered_in_order_cycle:
+        return []
+
+    cart_dish_ids: set[int] = {added_dish.id}
+    cart_upsell_groups: set[str] = {added_dish.upsell_group}
+    if request is not None:
+        cart = CartService.get_cart(request)
+        if cart is not None:
+            for cart_item in cart.items.select_related('dish').all():
+                if cart_item.dish_id:
+                    cart_dish_ids.add(cart_item.dish_id)
+                if cart_item.dish is not None:
+                    cart_upsell_groups.add(cart_item.dish.upsell_group)
+
+    preferred_groups = [
+        group
+        for group in (
+            UpsellGroup.DRINK,
+            UpsellGroup.SALAD_STARTER,
+            UpsellGroup.DESSERT,
+        )
+        if group not in cart_upsell_groups
+    ]
+    if not preferred_groups:
+        return []
+
+    exclude_allergens, safe_for_pregnancy, is_vegan, is_vegetarian = (
+        _get_customer_dietary_restrictions(session)
+    )
+    qs = filter_dishes(
+        exclude_allergens=exclude_allergens or None,
+        safe_for_pregnancy=True if safe_for_pregnancy else None,
+        is_vegan=True if is_vegan else None,
+        is_vegetarian=True if is_vegetarian else None,
+        only_available=True,
+    ).filter(upsell_group__in=preferred_groups).exclude(id__in=cart_dish_ids)
+
+    candidates_by_group: dict[str, list[Dish]] = {g: [] for g in preferred_groups}
+    for dish in qs.order_by('price', 'id'):
+        if dish.upsell_group in candidates_by_group:
+            candidates_by_group[dish.upsell_group].append(dish)
+
+    picked: list[Dish] = []
+    for group in preferred_groups:
+        if candidates_by_group[group] and len(picked) < limit:
+            picked.append(candidates_by_group[group][0])
+    if len(picked) < limit:
+        picked_ids = {d.id for d in picked}
+        for group in preferred_groups:
+            for dish in candidates_by_group[group]:
+                if dish.id not in picked_ids and len(picked) < limit:
+                    picked.append(dish)
+                    picked_ids.add(dish.id)
+
+    if session is not None and picked:
+        session.upsell_offered_in_order_cycle = True
+        ChatSession.objects.filter(pk=session.pk).update(
+            upsell_offered_in_order_cycle=True
+        )
+
+    return [
+        {
+            'dish_id': dish.id,
+            'title': dish.title,
+            'price': float(dish.price),
+            'upsell_group': dish.upsell_group,
+        }
+        for dish in picked[:limit]
+    ]
+
+
+def _match_dishes_for_vision(
+    detected_dish_name: str,
+    detected_keywords: list[str],
+) -> tuple[Dish | None, list[Dish], bool]:
+    available_dishes = list(
+        Dish.objects.filter(is_available=True, category__is_active=True)
+        .select_related('category')
+        .prefetch_related('options')
+        .order_by('id')
+    )
+    if not available_dishes:
+        return None, [], False
+
+    cleaned_name = ' '.join(detected_dish_name.strip().split())
+    target_cf = cleaned_name.casefold()
+
+    if target_cf:
+        exact_matches = [
+            dish for dish in available_dishes if dish.title.strip().casefold() == target_cf
+        ]
+        if len(exact_matches) == 1:
+            return exact_matches[0], exact_matches, False
+        if len(exact_matches) > 1:
+            return None, exact_matches[:5], True
+
+        substring_matches = [
+            dish
+            for dish in available_dishes
+            if target_cf in dish.title.casefold()
+            or (len(dish.title.strip()) >= 4 and dish.title.strip().casefold() in target_cf)
+        ]
+        if len(substring_matches) == 1:
+            return substring_matches[0], substring_matches, False
+        if len(substring_matches) > 1:
+            substring_matches.sort(key=lambda d: (len(d.title), d.id))
+            return None, substring_matches[:5], True
+
+    name_keywords = _extract_meaningful_keywords(target_cf) if target_cf else []
+    extra_keywords: list[str] = []
+    for raw_kw in detected_keywords:
+        for token in _extract_meaningful_keywords(raw_kw.casefold()):
+            if token not in name_keywords and token not in extra_keywords:
+                extra_keywords.append(token)
+    all_keywords = [*name_keywords, *extra_keywords]
+
+    if all_keywords:
+        scored: list[tuple[int, bool, int, Dish]] = []
+        for dish in available_dishes:
+            title_cf = dish.title.casefold()
+            body_cf = ' '.join(
+                filter(
+                    None,
+                    (
+                        dish.description.casefold(),
+                        dish.ingredients.casefold(),
+                        dish.category.name.casefold(),
+                    ),
+                )
+            )
+            score = 0
+            all_name_in_title = bool(name_keywords) and all(
+                kw in title_cf for kw in name_keywords
+            )
+            if all_name_in_title:
+                score += 10
+            for kw in name_keywords:
+                if kw in title_cf:
+                    score += 4
+                elif kw in body_cf:
+                    score += 1
+            for kw in extra_keywords:
+                if kw in title_cf:
+                    score += 3
+                elif kw in body_cf:
+                    score += 1
+            if score > 0:
+                scored.append((score, all_name_in_title, len(dish.title), dish))
+
+        if scored:
+            scored.sort(key=lambda item: (-item[0], not item[1], item[2], item[3].id))
+            top_score, top_all_title, _, top_dish = scored[0]
+            if len(scored) == 1:
+                return top_dish, [top_dish], False
+            second_score = scored[1][0]
+            if top_all_title and top_score >= second_score + 4:
+                return top_dish, [top_dish], False
+            return None, [item[3] for item in scored[:5]], True
+
+    fallback_query = ' '.join(filter(None, [cleaned_name, *detected_keywords])).strip()
+    if fallback_query:
+        agent_results = search_dishes_for_agent(query=fallback_query, limit=5)
+        if agent_results:
+            by_id = {dish.id: dish for dish in available_dishes}
+            ordered = [by_id[row['id']] for row in agent_results if row.get('id') in by_id]
+            if len(ordered) == 1:
+                return ordered[0], ordered, False
+            if len(ordered) > 1:
+                return None, ordered[:5], True
+
+    return None, [], False
+
+
+def _handle_recognize_dish_from_attachment(
+    arguments: dict[str, Any],
+    request: HttpRequest | None,
+    session: ChatSession | None,
+) -> dict[str, Any]:
+    attachment_id = _parse_strict_int(arguments.get('attachment_id'), min_value=1)
+    if attachment_id is None:
+        return {
+            'matched': False,
+            'auto_added': False,
+            'ambiguous': False,
+            'confidence': 0.0,
+            'candidates': [],
+            'upsell_candidates': [],
+            'error': 'Некоректний ідентифікатор вкладення.',
+        }
+
+    attachment = (
+        ChatAttachment.objects.select_related('session', 'session__user')
+        .filter(pk=attachment_id)
+        .first()
+    )
+    if attachment is None:
+        return {
+            'matched': False,
+            'auto_added': False,
+            'ambiguous': False,
+            'confidence': 0.0,
+            'candidates': [],
+            'upsell_candidates': [],
+            'error': 'Вкладення не знайдено.',
+        }
+
+    if session is not None and attachment.session_id != session.session_uuid:
+        return {
+            'matched': False,
+            'auto_added': False,
+            'ambiguous': False,
+            'confidence': 0.0,
+            'candidates': [],
+            'upsell_candidates': [],
+            'error': 'Доступ до вкладення заборонено.',
+        }
+    if session is None and request is not None and not user_can_access_attachment(request, attachment):
+        return {
+            'matched': False,
+            'auto_added': False,
+            'ambiguous': False,
+            'confidence': 0.0,
+            'candidates': [],
+            'upsell_candidates': [],
+            'error': 'Доступ до вкладення заборонено.',
+        }
+
+    raw_confidence = arguments.get('confidence')
+    if raw_confidence is None or isinstance(raw_confidence, bool):
+        return {
+            'matched': False,
+            'auto_added': False,
+            'ambiguous': False,
+            'confidence': 0.0,
+            'candidates': [],
+            'upsell_candidates': [],
+            'error': 'Некоректне значення confidence.',
+        }
+    try:
+        confidence = float(raw_confidence)
+    except (TypeError, ValueError):
+        return {
+            'matched': False,
+            'auto_added': False,
+            'ambiguous': False,
+            'confidence': 0.0,
+            'candidates': [],
+            'upsell_candidates': [],
+            'error': 'Некоректне значення confidence.',
+        }
+    if not math.isfinite(confidence) or not (0.0 <= confidence <= 1.0):
+        return {
+            'matched': False,
+            'auto_added': False,
+            'ambiguous': False,
+            'confidence': 0.0,
+            'candidates': [],
+            'upsell_candidates': [],
+            'error': 'Некоректне значення confidence.',
+        }
+
+    user_wants_to_order, wants_err = _parse_optional_bool(
+        arguments.get('user_wants_to_order'),
+        'user_wants_to_order',
+    )
+    if wants_err or user_wants_to_order is None:
+        return {
+            'matched': False,
+            'auto_added': False,
+            'ambiguous': False,
+            'confidence': confidence,
+            'candidates': [],
+            'upsell_candidates': [],
+            'error': wants_err or 'Некоректне значення user_wants_to_order.',
+        }
+
+    detected_dish_name = str(arguments.get('detected_dish_name') or '').strip()
+    raw_keywords = arguments.get('detected_keywords')
+    detected_keywords: list[str] = []
+    if isinstance(raw_keywords, (list, tuple)):
+        detected_keywords = [
+            str(item).strip()
+            for item in raw_keywords
+            if isinstance(item, str) and item.strip()
+        ]
+    elif isinstance(raw_keywords, str) and raw_keywords.strip():
+        detected_keywords = [
+            part.strip() for part in re.split(r'[,;]', raw_keywords) if part.strip()
+        ]
+
+    if not detected_dish_name and attachment.sha256_hash:
+        cached_att = (
+            ChatAttachment.objects.filter(
+                sha256_hash=attachment.sha256_hash,
+                vision_analysis__isnull=False,
+            )
+            .exclude(pk=attachment.pk)
+            .order_by('-created_at', '-id')
+            .first()
+        )
+        if cached_att is not None and isinstance(cached_att.vision_analysis, dict):
+            cached_name = str(
+                cached_att.vision_analysis.get('detected_dish_name') or ''
+            ).strip()
+            if cached_name:
+                detected_dish_name = cached_name
+            if not detected_keywords and isinstance(
+                cached_att.vision_analysis.get('detected_keywords'), list
+            ):
+                detected_keywords = [
+                    str(k).strip()
+                    for k in cached_att.vision_analysis['detected_keywords']
+                    if isinstance(k, str) and k.strip()
+                ]
+
+    matched_dish, candidate_dishes, ambiguous = _match_dishes_for_vision(
+        detected_dish_name,
+        detected_keywords,
+    )
+    serialized_candidates = [serialize_dish_for_agent(d) for d in candidate_dishes]
+    serialized_dish = (
+        serialize_dish_for_agent(matched_dish)
+        if matched_dish is not None and not ambiguous
+        else None
+    )
+
+    has_conflicting_options = (
+        _has_conflicting_options(list(matched_dish.options.all()))
+        if matched_dish is not None
+        else False
+    )
+
+    can_auto_add = bool(
+        matched_dish is not None
+        and not ambiguous
+        and confidence >= VISION_AUTO_ADD_CONFIDENCE_THRESHOLD
+        and user_wants_to_order
+        and not has_conflicting_options
+        and request is not None
+    )
+
+    if can_auto_add and matched_dish is not None and request is not None:
+        try:
+            cart_item = CartService.add_dish(
+                request=request,
+                dish_id=matched_dish.id,
+                quantity=1,
+            )
+            if hasattr(request, 'session'):
+                request.session.save()
+            cart = CartService.get_cart(request)
+            total_amount = float(cart.total_amount) if cart else 0.0
+            items_count = CartService.get_items_count(request)
+            upsell_candidates = _get_upsell_candidates(
+                request,
+                session or attachment.session,
+                added_dish=matched_dish,
+            )
+            attachment.vision_analysis = {
+                'detected_dish_name': detected_dish_name,
+                'detected_keywords': detected_keywords,
+                'confidence': confidence,
+                'matched_dish_id': matched_dish.id,
+                'matched_dish_title': matched_dish.title,
+                'auto_added': True,
+            }
+            attachment.save(update_fields=['vision_analysis'])
+            return {
+                'matched': True,
+                'auto_added': True,
+                'ambiguous': False,
+                'confidence': confidence,
+                'dish': serialized_dish,
+                'candidates': [serialized_dish] if serialized_dish else [],
+                'upsell_candidates': upsell_candidates,
+                'action': 'add_to_cart',
+                'dish_id': matched_dish.id,
+                'dish_title': cart_item.dish.title,
+                'unit_price': float(cart_item.unit_price),
+                'total_amount': total_amount,
+                'cart_items_count': items_count,
+                'message': (
+                    f'Страву «{cart_item.dish.title}» '
+                    f'({float(cart_item.unit_price):.2f} грн) розпізнано та '
+                    'додано до кошика.'
+                ),
+            }
+        except (
+            Http404,
+            CartEmptyError,
+            CartForbiddenError,
+            DishNotFoundError,
+            DishUnavailableError,
+            InvalidOptionError,
+        ) as exc:
+            return {
+                'matched': True,
+                'auto_added': False,
+                'ambiguous': False,
+                'confidence': confidence,
+                'dish': serialized_dish,
+                'candidates': serialized_candidates,
+                'upsell_candidates': [],
+                'error': str(exc),
+            }
+
+    attachment.vision_analysis = {
+        'detected_dish_name': detected_dish_name,
+        'detected_keywords': detected_keywords,
+        'confidence': confidence,
+        'matched_dish_id': matched_dish.id if matched_dish is not None else None,
+        'ambiguous': ambiguous,
+        'auto_added': False,
+    }
+    attachment.save(update_fields=['vision_analysis'])
+
+    if not candidate_dishes:
+        return {
+            'matched': False,
+            'auto_added': False,
+            'ambiguous': False,
+            'confidence': confidence,
+            'dish': None,
+            'candidates': [],
+            'upsell_candidates': [],
+            'message': 'На жаль, точної відповідності у доступному меню не знайдено.',
+        }
+
+    return {
+        'matched': True,
+        'auto_added': False,
+        'ambiguous': ambiguous,
+        'confidence': confidence,
+        'dish': serialized_dish,
+        'candidates': serialized_candidates,
+        'upsell_candidates': [],
+        'requires_option_choice': has_conflicting_options,
+        'message': (
+            'Знайдено кілька схожих позицій — уточніть у клієнта точний вибір.'
+            if ambiguous
+            else (
+                'Страва має кілька обовʼязкових варіантів опцій — уточніть вибір.'
+                if has_conflicting_options
+                else 'Страву знайдено в меню — назвіть точну назву, ціну та запитайте підтвердження.'
+            )
+        ),
     }
 
 
@@ -1127,6 +1714,8 @@ def execute_agent_tool(
         return _handle_check_order_status(arguments, request)
     if tool_name == 'search_dishes':
         return _handle_search_dishes(arguments)
+    if tool_name == 'recognize_dish_from_attachment':
+        return _handle_recognize_dish_from_attachment(arguments, request, session)
     if tool_name == 'get_active_promotions':
         return _handle_get_active_promotions(arguments, request)
     if tool_name == 'get_faq_answer':

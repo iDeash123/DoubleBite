@@ -1,12 +1,107 @@
-"""Minimal async Gemini client (OpenAI-compatible endpoint) for streaming chat."""
-
 import json
+from collections.abc import Sequence
+from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import Any
 
 import httpx
 
 GEMINI_OPENAI_BASE_URL = 'https://generativelanguage.googleapis.com/v1beta/openai'
+DEFAULT_IMAGE_ONLY_PROMPT = (
+    'Клієнт надіслав(ла) фото без тексту. Розпізнай страву на зображенні.'
+)
+
+
+@dataclass(frozen=True)
+class GeminiUsage:
+    prompt_tokens: int = 0
+    cached_tokens: int = 0
+    completion_tokens: int = 0
+    total_tokens: int = 0
+
+
+def build_multimodal_user_content(
+    text: str,
+    image_data_urls: Sequence[str],
+) -> str | list[dict[str, Any]]:
+    cleaned_urls = [
+        str(url).strip()
+        for url in image_data_urls
+        if isinstance(url, str) and str(url).strip().startswith('data:image/')
+    ]
+    cleaned_text = str(text or '').strip()
+    if not cleaned_urls:
+        return cleaned_text
+    effective_text = cleaned_text or DEFAULT_IMAGE_ONLY_PROMPT
+    parts: list[dict[str, Any]] = [{'type': 'text', 'text': effective_text}]
+    for data_url in cleaned_urls:
+        parts.append({
+            'type': 'image_url',
+            'image_url': {'url': data_url},
+        })
+    return parts
+
+
+def message_contains_images(message: dict[str, Any]) -> bool:
+    content = message.get('content')
+    if isinstance(content, list):
+        for part in content:
+            if isinstance(part, dict) and part.get('type') == 'image_url':
+                return True
+    raw_attachments = message.get('attachments')
+    return isinstance(raw_attachments, list) and len(raw_attachments) > 0
+
+
+def messages_contain_images(messages: Sequence[dict[str, Any]]) -> bool:
+    return any(
+        isinstance(msg, dict) and message_contains_images(msg) for msg in messages
+    )
+
+
+def resolve_gemini_model(
+    default_model: str,
+    *,
+    vision_model: str = '',
+    messages: Sequence[dict[str, Any]] | None = None,
+) -> str:
+    cleaned_vision = str(vision_model or '').strip()
+    if cleaned_vision and messages and messages_contain_images(messages):
+        return cleaned_vision
+    return default_model
+
+
+def _normalize_outgoing_messages(
+    messages: Sequence[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    normalized: list[dict[str, Any]] = []
+    for msg in messages:
+        if not isinstance(msg, dict):
+            continue
+        item = dict(msg)
+        raw_attachments = item.pop('attachments', None)
+        if raw_attachments and isinstance(raw_attachments, list):
+            data_urls: list[str] = []
+            for entry in raw_attachments:
+                if isinstance(entry, str) and entry.startswith('data:image/'):
+                    data_urls.append(entry)
+                elif isinstance(entry, dict):
+                    candidate = entry.get('data_url') or entry.get('url') or ''
+                    if isinstance(candidate, str) and candidate.startswith('data:image/'):
+                        data_urls.append(candidate)
+            if data_urls:
+                content = item.get('content')
+                if isinstance(content, list):
+                    parts = list(content)
+                    for url in data_urls:
+                        parts.append({'type': 'image_url', 'image_url': {'url': url}})
+                    item['content'] = parts
+                else:
+                    item['content'] = build_multimodal_user_content(
+                        str(content or ''),
+                        data_urls,
+                    )
+        normalized.append(item)
+    return normalized
 
 
 class GeminiAPIError(Exception):
@@ -66,10 +161,17 @@ class _GeminiChat:
         max_tokens: int | None = None,
         timeout_ms: int | None = None,
         reasoning_effort: str | None = None,
+        vision_model: str | None = None,
     ) -> _GeminiStream:
+        outgoing_messages = _normalize_outgoing_messages(messages)
+        resolved_model = resolve_gemini_model(
+            model,
+            vision_model=vision_model or '',
+            messages=outgoing_messages,
+        )
         body: dict[str, Any] = {
-            'model': model,
-            'messages': messages,
+            'model': resolved_model,
+            'messages': outgoing_messages,
             'stream': True,
             'stream_options': {'include_usage': True},
         }

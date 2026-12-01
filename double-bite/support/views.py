@@ -4,7 +4,7 @@ import json
 import logging
 import queue
 import threading
-from collections.abc import AsyncGenerator, Iterator
+from collections.abc import AsyncGenerator, Iterator, Sequence
 from typing import Any
 
 from asgiref.sync import sync_to_async
@@ -14,7 +14,7 @@ from config.security import (
     rate_limit_429_response,
 )
 from config.transactions import schedule_on_commit
-from django.db import close_old_connections, connections
+from django.db import close_old_connections, connections, transaction
 from django.http import (
     HttpRequest,
     HttpResponse,
@@ -27,7 +27,18 @@ from orders.middleware import get_guest_token
 
 from support import services as support_services
 from support.agent.client import GeminiSupportAgent
+from support.media import (
+    MediaValidationError,
+    ValidatedImage,
+    attachment_to_data_url,
+    create_chat_attachment,
+    extract_uploaded_files,
+    serialize_message_attachments,
+    user_can_access_attachment,
+    validate_uploaded_images,
+)
 from support.models import (
+    ChatAttachment,
     ChatMessage,
     ChatSession,
     ChatSessionStatus,
@@ -81,49 +92,66 @@ def _save_message(
     role: str,
     content: str,
     source: str | None = None,
+    attachments: Sequence[ValidatedImage] | None = None,
 ) -> ChatMessage:
     _close_non_atomic_connections()
-    session = ChatSession.objects.select_related('user').get(
-        session_uuid=session_uuid
-    )
-    resolved_source = source
-    if resolved_source is None:
-        if role == MessageRole.ASSISTANT:
-            resolved_source = MessageSource.AI
-        elif role in (MessageRole.SYSTEM, MessageRole.TOOL):
-            resolved_source = MessageSource.SYSTEM
-        else:
-            resolved_source = MessageSource.WEB
-    msg = ChatMessage.objects.create(
-        session=session,
-        role=role,
-        source=resolved_source,
-        content=content,
-    )
-    ChatSession.objects.filter(pk=session.pk).update(
-        last_message_at=msg.created_at,
-        updated_at=msg.created_at,
-    )
-    if role != MessageRole.TOOL:
-        schedule_on_commit(
-            publish_session_event,
-            session.session_uuid,
-            'message',
-            build_message_event_data(msg, session=session),
-            event_id=msg.id,
+    validated_images = list(attachments or ())
+    with transaction.atomic():
+        session = ChatSession.objects.select_related('user').get(
+            session_uuid=session_uuid
         )
-        schedule_on_commit(
-            publish_desk_event,
-            'queue_update',
-            {
-                'reason': 'ai_chat_message',
-                'session_uuid': str(session.session_uuid),
-                'message_id': msg.id,
-                'status': session.status,
-            },
-            session_uuid=session.session_uuid,
+        resolved_source = source
+        if resolved_source is None:
+            if role == MessageRole.ASSISTANT:
+                resolved_source = MessageSource.AI
+            elif role in (MessageRole.SYSTEM, MessageRole.TOOL):
+                resolved_source = MessageSource.SYSTEM
+            else:
+                resolved_source = MessageSource.WEB
+        msg = ChatMessage.objects.create(
+            session=session,
+            role=role,
+            source=resolved_source,
+            content=content,
         )
-    return msg
+        created_attachments: list[ChatAttachment] = [
+            create_chat_attachment(
+                session,
+                validated_img,
+                message=msg,
+                uploader_user=session.user if role == MessageRole.USER else None,
+                guest_token=session.guest_token if role == MessageRole.USER else '',
+            )
+            for validated_img in validated_images
+        ]
+        ChatSession.objects.filter(pk=session.pk).update(
+            last_message_at=msg.created_at,
+            updated_at=msg.created_at,
+        )
+        if role != MessageRole.TOOL:
+            schedule_on_commit(
+                publish_session_event,
+                session.session_uuid,
+                'message',
+                build_message_event_data(
+                    msg,
+                    session=session,
+                    attachments=created_attachments,
+                ),
+                event_id=msg.id,
+            )
+            schedule_on_commit(
+                publish_desk_event,
+                'queue_update',
+                {
+                    'reason': 'ai_chat_message',
+                    'session_uuid': str(session.session_uuid),
+                    'message_id': msg.id,
+                    'status': session.status,
+                },
+                session_uuid=session.session_uuid,
+            )
+        return msg
 
 
 def _get_history(session_uuid: Any) -> list[dict[str, Any]]:
@@ -135,15 +163,42 @@ def _get_history(session_uuid: Any) -> list[dict[str, Any]]:
                 MessageRole.ASSISTANT,
                 MessageRole.OPERATOR,
             ],
-        ).order_by('-created_at', '-id')[:20]
+        )
+        .prefetch_related('attachments')
+        .order_by('-created_at', '-id')[:20]
     )
     msgs.reverse()
+
+    trailing_user_indices: set[int] = set()
+    for idx in range(len(msgs) - 1, -1, -1):
+        if msgs[idx].role == MessageRole.USER:
+            trailing_user_indices.add(idx)
+        else:
+            break
+
     history: list[dict[str, Any]] = []
-    for m in msgs:
+    for idx, m in enumerate(msgs):
         content = m.content
         if m.role == MessageRole.OPERATOR:
             content = f'{OPERATOR_HISTORY_PREFIX}{content}'
-        history.append({'role': m.role, 'content': content})
+        entry: dict[str, Any] = {'role': m.role, 'content': content}
+        att_list = list(m.attachments.all())
+        if att_list:
+            include_bytes = idx in trailing_user_indices
+            serialized_atts: list[dict[str, Any]] = []
+            for att in att_list:
+                att_info: dict[str, Any] = {
+                    'id': att.id,
+                    'width': att.width,
+                    'height': att.height,
+                }
+                if include_bytes:
+                    data_url = attachment_to_data_url(att)
+                    if data_url:
+                        att_info['data_url'] = data_url
+                serialized_atts.append(att_info)
+            entry['attachments'] = serialized_atts
+        history.append(entry)
     return history
 
 
@@ -217,7 +272,7 @@ def _iter_async_gen_threaded(async_gen: AsyncGenerator[Any, None]) -> Iterator[A
                         break
                     if stop_event.is_set() or not _put((_KIND_ITEM, item)):
                         break
-            except BaseException as exc:  # noqa: BLE001 - propagate any worker error to caller thread
+            except BaseException as exc:  # noqa: BLE001
                 if not stop_event.is_set():
                     _put((_KIND_ERR, exc))
             finally:
@@ -226,7 +281,7 @@ def _iter_async_gen_threaded(async_gen: AsyncGenerator[Any, None]) -> Iterator[A
                     aclose = getattr(async_gen, 'aclose', None)
                     if callable(aclose):
                         await aclose()
-                except BaseException as close_exc:  # noqa: BLE001 - propagate close failure to caller thread
+                except BaseException as close_exc:  # noqa: BLE001
                     if not stop_event.is_set() and finished_normally:
                         _put((_KIND_ERR, close_exc))
                         finished_normally = False
@@ -302,14 +357,41 @@ async def chat_stream_view(request: HttpRequest) -> HttpResponse:
     if request.method != 'POST':
         return HttpResponse('Method Not Allowed', status=405)
 
-    try:
-        data = json.loads(request.body.decode('utf-8'))
-    except (json.JSONDecodeError, UnicodeDecodeError):
-        return JsonResponse({'error': 'Невірний формат JSON.'}, status=400)
+    content_type = (request.content_type or '').lower()
+    uploaded_files: list[Any] = []
+    if content_type.startswith('multipart/form-data'):
+        raw_message = request.POST.get('message', '')
+        user_text = str(raw_message or '').replace('\x00', '').strip()
+        uploaded_files = extract_uploaded_files(request)
+    else:
+        try:
+            data = json.loads(request.body.decode('utf-8'))
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            return JsonResponse({'error': 'Невірний формат JSON.'}, status=400)
+        if not isinstance(data, dict):
+            return JsonResponse({'error': 'Невірний формат JSON.'}, status=400)
+        user_text = str(data.get('message', '') or '').replace('\x00', '').strip()
 
-    user_text = str(data.get('message', '')).strip()
-    if not user_text:
-        return JsonResponse({'error': 'Повідомлення не може бути порожнім.'}, status=400)
+    if not user_text and not uploaded_files:
+        return JsonResponse(
+            {
+                'error': 'Повідомлення не може бути порожнім.',
+                'error_code': 'EMPTY_MESSAGE',
+            },
+            status=400,
+        )
+
+    validated_images: list[ValidatedImage] = []
+    if uploaded_files:
+        try:
+            validated_images = await sync_to_async(
+                validate_uploaded_images, thread_sensitive=True
+            )(uploaded_files)
+        except MediaValidationError as exc:
+            return JsonResponse(
+                {'error': str(exc), 'error_code': exc.error_code},
+                status=400,
+            )
 
     if len(user_text) > 2000:
         user_text = user_text[:2000]
@@ -345,6 +427,7 @@ async def chat_stream_view(request: HttpRequest) -> HttpResponse:
         return JsonResponse(
             {
                 'error': 'Запит передано оператору, очікуйте або почніть новий чат.',
+                'error_code': 'SESSION_ESCALATED',
                 'is_escalated': True,
                 'status': session.status,
             },
@@ -354,7 +437,10 @@ async def chat_stream_view(request: HttpRequest) -> HttpResponse:
     session_uuid = session.session_uuid
 
     await sync_to_async(_save_message, thread_sensitive=True)(
-        session_uuid, MessageRole.USER, user_text
+        session_uuid,
+        MessageRole.USER,
+        user_text,
+        attachments=validated_images,
     )
 
     history = await sync_to_async(_get_history, thread_sensitive=True)(session_uuid)
@@ -435,6 +521,7 @@ def _serialize_client_message(msg: ChatMessage) -> dict[str, Any]:
         'role': msg.role,
         'sender': _resolve_message_sender(msg.role),
         'content': msg.content,
+        'attachments': serialize_message_attachments(msg),
         'created_at': created_at.strftime('%H:%M'),
     }
 
@@ -594,7 +681,9 @@ def chat_escalate_view(request: HttpRequest) -> HttpResponse:
     working_hours_label = support_services.get_working_hours_label()
     off_hours_notice = support_services.format_off_hours_notice()
     msg_objs = list(
-        session.messages.exclude(role=MessageRole.TOOL).order_by('created_at', 'id')
+        session.messages.exclude(role=MessageRole.TOOL)
+        .prefetch_related('attachments')
+        .order_by('created_at', 'id')
     )
     messages = [_serialize_client_message(m) for m in msg_objs]
     last_message_id = max((m.id for m in msg_objs), default=0)
@@ -617,14 +706,37 @@ def chat_escalate_view(request: HttpRequest) -> HttpResponse:
 
 @require_POST
 def chat_message_view(request: HttpRequest) -> HttpResponse:
-    data, error_response = _parse_json_body(request, allow_empty=False)
-    if error_response is not None or data is None:
-        return error_response or JsonResponse({'error': 'Невірний формат JSON.'}, status=400)
+    content_type = (request.content_type or '').lower()
+    uploaded_files: list[Any] = []
+    if content_type.startswith('multipart/form-data'):
+        raw_message: Any = request.POST.get('message', '')
+        uploaded_files = extract_uploaded_files(request)
+    else:
+        data, error_response = _parse_json_body(request, allow_empty=False)
+        if error_response is not None or data is None:
+            return error_response or JsonResponse({'error': 'Невірний формат JSON.'}, status=400)
+        raw_message = data.get('message')
+
+    validated_images: list[ValidatedImage] = []
+    if uploaded_files:
+        try:
+            validated_images = validate_uploaded_images(uploaded_files)
+        except MediaValidationError as exc:
+            return JsonResponse(
+                {'error': str(exc), 'error_code': exc.error_code},
+                status=400,
+            )
 
     try:
-        cleaned_text = support_services.validate_message_content(data.get('message'))
+        cleaned_text = support_services.validate_message_content(
+            raw_message,
+            allow_empty=bool(validated_images),
+        )
     except InvalidMessageError as exc:
-        return JsonResponse({'error': str(exc)}, status=400)
+        return JsonResponse(
+            {'error': str(exc), 'error_code': 'EMPTY_MESSAGE'},
+            status=400,
+        )
 
     ip = get_client_ip(request)
     session_identity = _resolve_rate_limit_identity(request, create_guest=False)
@@ -654,6 +766,7 @@ def chat_message_view(request: HttpRequest) -> HttpResponse:
                         'Звернення завершено. Натисніть «Новий діалог», '
                         'щоб почати нову розмову.'
                     ),
+                    'error_code': 'SESSION_NOT_ESCALATED',
                     'is_escalated': False,
                     'status': ChatSessionStatus.RESOLVED,
                 },
@@ -664,6 +777,7 @@ def chat_message_view(request: HttpRequest) -> HttpResponse:
         response = JsonResponse(
             {
                 'error': 'Повідомлення оператору можна надсилати лише в ескальованій сесії.',
+                'error_code': 'SESSION_NOT_ESCALATED',
                 'is_escalated': False,
                 'status': ChatSessionStatus.ACTIVE,
             },
@@ -676,6 +790,7 @@ def chat_message_view(request: HttpRequest) -> HttpResponse:
         response = JsonResponse(
             {
                 'error': 'Повідомлення оператору можна надсилати лише в ескальованій сесії.',
+                'error_code': 'SESSION_NOT_ESCALATED',
                 'is_escalated': False,
                 'status': session.status,
             },
@@ -692,14 +807,19 @@ def chat_message_view(request: HttpRequest) -> HttpResponse:
             session,
             cleaned_text,
             source=MessageSource.WEB,
+            attachments=validated_images,
         )
     except InvalidMessageError as exc:
-        return JsonResponse({'error': str(exc)}, status=400)
+        return JsonResponse(
+            {'error': str(exc), 'error_code': 'EMPTY_MESSAGE'},
+            status=400,
+        )
     except (InvalidSessionStateError, SessionNotFoundError) as exc:
         current = ChatSession.objects.filter(pk=session.pk).first()
         response = JsonResponse(
             {
                 'error': str(exc),
+                'error_code': 'SESSION_NOT_ESCALATED',
                 'is_escalated': bool(current and current.is_escalated),
                 'status': current.status if current else ChatSessionStatus.RESOLVED,
             },
@@ -776,7 +896,9 @@ def chat_history_view(request: HttpRequest) -> JsonResponse:
         response['Cache-Control'] = 'no-store'
         return response
 
-    visible_qs = session.messages.exclude(role=MessageRole.TOOL)
+    visible_qs = session.messages.exclude(role=MessageRole.TOOL).prefetch_related(
+        'attachments'
+    )
     if after_id is not None:
         msg_objs = list(visible_qs.filter(id__gt=after_id).order_by('created_at', 'id'))
         if msg_objs:
@@ -843,4 +965,52 @@ async def chat_events_view(request: HttpRequest) -> HttpResponse:
     )
     response['Cache-Control'] = 'no-cache'
     response['X-Accel-Buffering'] = 'no'
+    return response
+
+
+@require_GET
+def chat_attachment_view(request: HttpRequest, attachment_id: int) -> HttpResponse:
+    attachment = (
+        ChatAttachment.objects.select_related('session', 'session__user')
+        .filter(pk=attachment_id)
+        .first()
+    )
+    if attachment is None:
+        not_found = JsonResponse(
+            {'error': 'Вкладення не знайдено.', 'error_code': 'NOT_FOUND'},
+            status=404,
+        )
+        not_found['Cache-Control'] = 'no-store'
+        return not_found
+
+    if not user_can_access_attachment(request, attachment):
+        forbidden = JsonResponse(
+            {'error': 'Доступ заборонено.', 'error_code': 'FORBIDDEN'},
+            status=403,
+        )
+        forbidden['Cache-Control'] = 'no-store'
+        return forbidden
+
+    if not attachment.file or not attachment.file.name:
+        missing = JsonResponse(
+            {'error': 'Файл вкладення не знайдено.', 'error_code': 'NOT_FOUND'},
+            status=404,
+        )
+        missing['Cache-Control'] = 'no-store'
+        return missing
+
+    try:
+        with attachment.file.open('rb') as fp:
+            payload = fp.read()
+    except (OSError, ValueError):
+        missing = JsonResponse(
+            {'error': 'Файл вкладення не знайдено.', 'error_code': 'NOT_FOUND'},
+            status=404,
+        )
+        missing['Cache-Control'] = 'no-store'
+        return missing
+
+    response = HttpResponse(payload, content_type='image/webp')
+    response['Cache-Control'] = 'private, max-age=3600'
+    response['X-Content-Type-Options'] = 'nosniff'
     return response

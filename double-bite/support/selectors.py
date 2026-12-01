@@ -10,6 +10,7 @@ from orders.codes import normalize_order_code, strip_order_code_separators
 from orders.models import Cart, Order
 from orders.services import CartService, CartSummary
 
+from support.media import serialize_message_attachments
 from support.models import (
     ChatMessage,
     ChatSession,
@@ -114,6 +115,7 @@ class DeskMessageView:
     content: str
     created_at_str: str
     show_divider_before: bool
+    attachments: tuple[dict[str, Any], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -340,7 +342,9 @@ def get_desk_queue(
             if row['last_id'] is not None
         ]
         if last_msg_ids:
-            for msg in ChatMessage.objects.filter(id__in=last_msg_ids):
+            for msg in ChatMessage.objects.filter(id__in=last_msg_ids).prefetch_related(
+                'attachments'
+            ):
                 last_msg_map[msg.session_id] = msg
 
         unread_rows = (
@@ -389,6 +393,13 @@ def get_desk_queue(
             else 0
         )
 
+        if last_msg is not None:
+            preview_text = _truncate_preview(last_msg.content)
+            if not preview_text and list(last_msg.attachments.all()):
+                preview_text = 'Фото'
+        else:
+            preview_text = 'Немає повідомлень'
+
         items.append(
             DeskQueueItem(
                 session=s,
@@ -399,11 +410,7 @@ def get_desk_queue(
                 ticket_id=ticket.id if ticket else None,
                 reason=ticket.reason if ticket else None,
                 reason_display=ticket.get_reason_display() if ticket else None,
-                last_message_preview=(
-                    _truncate_preview(last_msg.content)
-                    if last_msg is not None
-                    else 'Немає повідомлень'
-                ),
+                last_message_preview=preview_text,
                 last_activity_at=last_activity,
                 waiting_since=waiting_since,
                 waiting_label=format_waiting_duration(waiting_since, now),
@@ -471,6 +478,7 @@ def serialize_desk_message(
         content=msg.content,
         created_at_str=created_str,
         show_divider_before=show_divider_before,
+        attachments=tuple(serialize_message_attachments(msg)),
     )
 
 
@@ -594,6 +602,7 @@ def get_desk_session_context(
     raw_messages = list(
         session.messages.exclude(role=MessageRole.TOOL)
         .select_related('sender_user')
+        .prefetch_related('attachments')
         .order_by('created_at', 'id')
     )
 
@@ -749,6 +758,7 @@ def get_past_session_for_desk(
     raw_messages = list(
         past_session.messages.exclude(role=MessageRole.TOOL)
         .select_related('sender_user')
+        .prefetch_related('attachments')
         .order_by('created_at', 'id')
     )
     messages = [

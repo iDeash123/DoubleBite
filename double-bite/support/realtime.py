@@ -6,7 +6,7 @@ import os
 import threading
 import time
 import uuid
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Sequence
 from typing import Any
 
 import redis
@@ -22,7 +22,9 @@ from django.db.models import Count, Max, Q, Sum
 from django.utils import timezone
 from redis.exceptions import RedisError
 
+from support.media import serialize_message_attachments
 from support.models import (
+    ChatAttachment,
     ChatMessage,
     ChatSession,
     ChatSessionStatus,
@@ -157,8 +159,6 @@ def _begin_sync_publish_attempt(
         now = time.monotonic()
         if now < until:
             return False, False, generation, until
-        # Reserve a single-flight probe lease so concurrent threads do not stampede
-        # an unreachable Redis while this caller checks recovery.
         _SYNC_PUBLISH_BACKOFF_UNTIL[redis_url] = now + cooldown
         return True, True, generation, until
 
@@ -271,6 +271,7 @@ def build_message_event_data(
     session: ChatSession | None = None,
     customer_name: str | None = None,
     operator_name: str | None = None,
+    attachments: Sequence[ChatAttachment] | None = None,
 ) -> dict[str, Any]:
     created_local = (
         timezone.localtime(msg.created_at)
@@ -289,6 +290,7 @@ def build_message_event_data(
         'sender': sender,
         'source': msg.source,
         'content': msg.content,
+        'attachments': serialize_message_attachments(msg, attachments=attachments),
         'created_at': created_str,
     }
     if msg.role == MessageRole.OPERATOR:
@@ -366,6 +368,25 @@ def build_status_event_data(
     return data
 
 
+def _sanitize_attachment_list(raw_attachments: Any) -> list[dict[str, Any]]:
+    if not isinstance(raw_attachments, list):
+        return []
+    cleaned: list[dict[str, Any]] = []
+    for item in raw_attachments:
+        if not isinstance(item, dict):
+            continue
+        url = str(item.get('url') or '').strip()
+        if not url:
+            continue
+        cleaned.append({
+            'id': item.get('id'),
+            'url': url,
+            'width': item.get('width'),
+            'height': item.get('height'),
+        })
+    return cleaned
+
+
 def sanitize_event_for_client(payload: dict[str, Any]) -> dict[str, Any]:
     """Strip all operator PII / internal desk metadata before sending to customer SSE."""
     ev_type = str(payload.get('type') or '')
@@ -391,6 +412,7 @@ def sanitize_event_for_client(payload: dict[str, Any]) -> dict[str, Any]:
             'sender_label': sender_label,
             'source': raw_data.get('source', MessageSource.WEB),
             'content': raw_data.get('content', ''),
+            'attachments': _sanitize_attachment_list(raw_data.get('attachments')),
             'created_at': raw_data.get('created_at', ''),
         }
     elif ev_type == 'operator_joined':
@@ -445,6 +467,7 @@ def format_event_for_desk(payload: dict[str, Any]) -> dict[str, Any]:
         role = raw_data.get('role', '')
         sender = raw_data.get('sender') or _resolve_sender_kind(str(role))
         raw_data['sender'] = sender
+        raw_data['attachments'] = _sanitize_attachment_list(raw_data.get('attachments'))
         if sender == 'operator':
             raw_data.setdefault('sender_label', OPERATOR_PUBLIC_LABEL)
             raw_data.setdefault('operator_name', OPERATOR_PUBLIC_LABEL)
@@ -475,8 +498,6 @@ def format_sse_event(payload: dict[str, Any]) -> str:
     ev_type = str(payload.get('type') or 'message').replace('\r', '').replace('\n', '')
     event_id = payload.get('event_id')
     lines: list[str] = []
-    # Only emit SSE `id:` for positive integer message IDs so browser Last-Event-ID
-    # remains strictly aligned with ChatMessage.id across reconnects.
     if (
         ev_type == 'message'
         and isinstance(event_id, int)
@@ -584,8 +605,10 @@ def _fetch_session_snapshot_sync(
         if session is None:
             return None
 
-        visible_qs = session.messages.exclude(role=MessageRole.TOOL).select_related(
-            'sender_user'
+        visible_qs = (
+            session.messages.exclude(role=MessageRole.TOOL)
+            .select_related('sender_user')
+            .prefetch_related('attachments')
         )
         customer_name = _format_customer_name(session)
         messages_data: list[dict[str, Any]] = []
@@ -841,8 +864,6 @@ async def subscribe_client_session_events(
     pubsub: Any = None
 
     try:
-        # Subscribe BEFORE reading DB catch-up and BEFORE yielding `retry:` so
-        # no event can be missed once EventSource.onopen fires on the client.
         redis_client, pubsub = await _open_redis_pubsub([channel])
 
         snapshot = await sync_to_async(
@@ -914,7 +935,6 @@ async def subscribe_client_session_events(
             yield format_sse_event(status_ev)
             last_activity = time.monotonic()
 
-        # Primary mode: Redis Pub/Sub
         redis_used = pubsub is not None
         while pubsub is not None:
             elapsed = time.monotonic() - last_activity
@@ -986,7 +1006,6 @@ async def subscribe_client_session_events(
                 yield ': ping\n\n'
                 last_activity = time.monotonic()
 
-        # Fallback mode: DB polling (no Redis or Redis disconnected mid-stream)
         poll_cursor = dedup.floor_id if redis_used else dedup.max_id
         while True:
             elapsed = time.monotonic() - last_activity
@@ -1116,8 +1135,6 @@ async def subscribe_desk_events(
     pubsub: Any = None
 
     try:
-        # Subscribe and capture initial DB snapshot BEFORE yielding `retry:` so
-        # live pub/sub events are guaranteed to arrive as soon as the stream opens.
         redis_client, pubsub = await _open_redis_pubsub(channels)
 
         queue_fingerprint, _ = await sync_to_async(
@@ -1188,7 +1205,6 @@ async def subscribe_desk_events(
                 yield format_sse_event(ev)
                 last_activity = time.monotonic()
 
-        # Primary mode: Redis Pub/Sub
         redis_used = pubsub is not None
         while pubsub is not None:
             elapsed = time.monotonic() - last_activity
@@ -1266,7 +1282,6 @@ async def subscribe_desk_events(
                 yield ': ping\n\n'
                 last_activity = time.monotonic()
 
-        # Fallback mode: DB polling (no Redis or Redis disconnected mid-stream)
         poll_cursor = dedup.floor_id if redis_used else dedup.max_id
         while True:
             elapsed = time.monotonic() - last_activity

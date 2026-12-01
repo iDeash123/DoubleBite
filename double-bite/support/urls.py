@@ -11,6 +11,11 @@ urlpatterns = [
     path('chat/reset/', views.chat_reset_view, name='chat_reset'),
     path('chat/history/', views.chat_history_view, name='chat_history'),
     path('chat/events/', views.chat_events_view, name='chat_events'),
+    path(
+        'chat/attachments/<int:attachment_id>/',
+        views.chat_attachment_view,
+        name='chat_attachment',
+    ),
     path('telegram/webhook/', telegram_views.telegram_webhook_view, name='telegram_webhook'),
     path('desk/', desk_views.desk_index_view, name='desk_index'),
     path('desk/events/', desk_views.desk_events_view, name='desk_events'),

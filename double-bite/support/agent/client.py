@@ -16,6 +16,7 @@ from config.constants import (
     DEFAULT_GEMINI_REASONING_EFFORT,
     DEFAULT_GEMINI_TEMPERATURE,
     DEFAULT_GEMINI_TIMEOUT_MS,
+    DEFAULT_GEMINI_VISION_MODEL,
     DEFAULT_RESTAURANT_HOTLINE,
 )
 from django.conf import settings
@@ -24,9 +25,15 @@ from django.db import DatabaseError
 from django.http import HttpRequest
 
 from support.cache import get_static_ai_prefix
-from support.models import ChatSession
+from support.media import attachment_to_data_url
+from support.models import ChatAttachment, ChatSession
 
-from .gemini import GeminiClient
+from .gemini import (
+    DEFAULT_IMAGE_ONLY_PROMPT,
+    GeminiClient,
+    build_multimodal_user_content,
+    resolve_gemini_model,
+)
 from .tools import SUPPORT_AGENT_TOOLS, execute_agent_tool
 
 logger = logging.getLogger('support')
@@ -75,6 +82,7 @@ class GeminiSupportAgent:
         max_tokens: int | None = None,
         timeout_ms: int | None = None,
         max_rounds: int = DEFAULT_MAX_ROUNDS,
+        vision_model: str | None = None,
     ):
         if api_key is not None:
             self.api_key = str(api_key).strip()
@@ -89,6 +97,14 @@ class GeminiSupportAgent:
             or _env_stripped('GEMINI_MODEL')
             or str(getattr(settings, 'GEMINI_MODEL', DEFAULT_GEMINI_MODEL) or '').strip()
             or DEFAULT_GEMINI_MODEL
+        )
+        self.vision_model = (
+            (vision_model.strip() if isinstance(vision_model, str) else '')
+            or _env_stripped('GEMINI_VISION_MODEL')
+            or str(
+                getattr(settings, 'GEMINI_VISION_MODEL', DEFAULT_GEMINI_VISION_MODEL)
+                or ''
+            ).strip()
         )
         raw_temp = (
             temperature
@@ -200,7 +216,109 @@ class GeminiSupportAgent:
         return f'[КОНТЕКСТ ПОТОЧНОГО КЛІЄНТА]\n{joined}\n[/КОНТЕКСТ]'
 
     @staticmethod
+    def _extract_message_media(
+        msg: dict[str, Any],
+    ) -> tuple[str, list[str], list[int]]:
+        raw_content = msg.get('content', '')
+        text_parts: list[str] = []
+        image_urls: list[str] = []
+        attachment_ids: list[int] = []
+
+        if isinstance(raw_content, list):
+            for part in raw_content:
+                if isinstance(part, dict):
+                    part_type = part.get('type')
+                    if part_type == 'text':
+                        txt = str(part.get('text') or '').strip()
+                        if txt:
+                            text_parts.append(txt)
+                    elif part_type == 'image_url':
+                        img_obj = part.get('image_url')
+                        url = (
+                            img_obj.get('url')
+                            if isinstance(img_obj, dict)
+                            else img_obj
+                        )
+                        if isinstance(url, str) and url.strip().startswith('data:image/'):
+                            image_urls.append(url.strip())
+        elif raw_content is not None:
+            txt = str(raw_content).strip()
+            if txt:
+                text_parts.append(txt)
+
+        raw_attachments = msg.get('attachments')
+        if isinstance(raw_attachments, list):
+            for att in raw_attachments:
+                if isinstance(att, ChatAttachment):
+                    if att.id:
+                        attachment_ids.append(att.id)
+                    data_url = attachment_to_data_url(att)
+                    if data_url:
+                        image_urls.append(data_url)
+                elif isinstance(att, dict):
+                    raw_id = att.get('id')
+                    if isinstance(raw_id, int) and not isinstance(raw_id, bool) and raw_id > 0:
+                        attachment_ids.append(raw_id)
+                    candidate = att.get('data_url') or att.get('url') or ''
+                    if isinstance(candidate, str) and candidate.strip().startswith('data:image/'):
+                        image_urls.append(candidate.strip())
+                elif isinstance(att, str) and att.strip().startswith('data:image/'):
+                    image_urls.append(att.strip())
+
+        text = '\n'.join(text_parts).strip()
+        return text, image_urls, attachment_ids
+
+    @staticmethod
+    def _merge_message_contents(
+        prev_content: str | list[dict[str, Any]],
+        next_content: str | list[dict[str, Any]],
+    ) -> str | list[dict[str, Any]]:
+        if isinstance(prev_content, str) and isinstance(next_content, str):
+            return f'{prev_content}\n\n{next_content}' if prev_content else next_content
+
+        prev_parts: list[dict[str, Any]] = (
+            list(prev_content)
+            if isinstance(prev_content, list)
+            else ([{'type': 'text', 'text': prev_content}] if prev_content else [])
+        )
+        next_parts: list[dict[str, Any]] = (
+            list(next_content)
+            if isinstance(next_content, list)
+            else ([{'type': 'text', 'text': next_content}] if next_content else [])
+        )
+        combined_text: list[str] = []
+        combined_images: list[dict[str, Any]] = []
+        for part in (*prev_parts, *next_parts):
+            if part.get('type') == 'text':
+                txt = str(part.get('text') or '').strip()
+                if txt:
+                    combined_text.append(txt)
+            elif part.get('type') == 'image_url':
+                combined_images.append(part)
+
+        merged_text = '\n\n'.join(combined_text).strip() or DEFAULT_IMAGE_ONLY_PROMPT
+        if not combined_images:
+            return merged_text
+        return [{'type': 'text', 'text': merged_text}, *combined_images]
+
+    @staticmethod
+    def _prepend_context_to_content(
+        existing: str | list[dict[str, Any]],
+        context_text: str,
+    ) -> str | list[dict[str, Any]]:
+        if isinstance(existing, list):
+            updated = [dict(part) for part in existing]
+            for part in updated:
+                if part.get('type') == 'text':
+                    old_text = str(part.get('text') or '')
+                    part['text'] = f'{context_text}\n\n{old_text}' if old_text else context_text
+                    return updated
+            return [{'type': 'text', 'text': context_text}, *updated]
+        return f'{context_text}\n\n{existing}' if existing else context_text
+
+    @classmethod
     def _normalize_gemini_messages(
+        cls,
         static_prefix: str,
         chat_history: list[dict[str, Any]],
         dynamic_context: str = '',
@@ -214,16 +332,33 @@ class GeminiSupportAgent:
                 role = 'assistant'
             if role not in ('user', 'assistant'):
                 continue
-            content = str(msg.get('content', '') or '').strip()
-            if not content:
+
+            text, image_urls, attachment_ids = cls._extract_message_media(msg)
+            has_media = bool(image_urls or attachment_ids)
+            if not text and not has_media:
                 continue
             if len(messages) == 1 and role == 'assistant':
                 continue
-            if messages[-1]['role'] == role:
-                prev = messages[-1]['content']
-                messages[-1]['content'] = f'{prev}\n\n{content}' if prev else content
+
+            if role == 'user' and has_media:
+                effective_text = text or DEFAULT_IMAGE_ONLY_PROMPT
+                if attachment_ids:
+                    ids_str = ', '.join(f'attachment_id={att_id}' for att_id in attachment_ids)
+                    effective_text = f'{effective_text}\n[Прикріплені фото: {ids_str}]'
+                content_value: str | list[dict[str, Any]] = build_multimodal_user_content(
+                    effective_text,
+                    image_urls,
+                )
             else:
-                messages.append({'role': role, 'content': content})
+                content_value = text or DEFAULT_IMAGE_ONLY_PROMPT
+
+            if messages[-1]['role'] == role:
+                messages[-1]['content'] = cls._merge_message_contents(
+                    messages[-1]['content'],
+                    content_value,
+                )
+            else:
+                messages.append({'role': role, 'content': content_value})
 
         cleaned_context = dynamic_context.strip()
         if cleaned_context:
@@ -233,8 +368,10 @@ class GeminiSupportAgent:
                     target_idx = idx
                     break
             if target_idx is not None:
-                existing_text = messages[target_idx]['content']
-                messages[target_idx]['content'] = f'{cleaned_context}\n\n{existing_text}'
+                messages[target_idx]['content'] = cls._prepend_context_to_content(
+                    messages[target_idx]['content'],
+                    cleaned_context,
+                )
             else:
                 messages.append({'role': 'user', 'content': cleaned_context})
         return messages
@@ -534,13 +671,18 @@ class GeminiSupportAgent:
         pending_cart_mutations: list[dict[str, Any]] = []
         pending_tool_calls = False
         hotline = self._get_hotline()
+        active_model = resolve_gemini_model(
+            self.model,
+            vision_model=self.vision_model,
+            messages=messages,
+        )
 
         async with GeminiClient(api_key=self.api_key, timeout_ms=self.timeout_ms) as client:
             for _round_idx in range(self.max_rounds):
                 rounds_used += 1
                 stream = await self._call_with_retry(
                     client.chat.stream_async,
-                    model=self.model,
+                    model=active_model,
                     messages=messages,
                     tools=SUPPORT_AGENT_TOOLS,
                     temperature=self.temperature,
@@ -635,8 +777,14 @@ class GeminiSupportAgent:
                             }
 
                         if (
-                            fn_name in CART_MUTATION_TOOLS
-                            and tool_res.get('success')
+                            (
+                                fn_name in CART_MUTATION_TOOLS
+                                and tool_res.get('success')
+                            )
+                            or (
+                                fn_name == 'recognize_dish_from_attachment'
+                                and tool_res.get('auto_added')
+                            )
                         ):
                             pending_cart_mutations.append({
                                 'cart_mutation': True,
@@ -644,7 +792,7 @@ class GeminiSupportAgent:
                                     'cart_items_count', 0
                                 ),
                                 'total_amount': tool_res.get('total_amount', 0.0),
-                                'action': tool_res.get('action'),
+                                'action': tool_res.get('action') or 'add_to_cart',
                                 'dish_id': tool_res.get('dish_id'),
                             })
 
@@ -661,7 +809,7 @@ class GeminiSupportAgent:
                 rounds_used += 1
                 final_stream = await self._call_with_retry(
                     client.chat.stream_async,
-                    model=self.model,
+                    model=active_model,
                     messages=messages,
                     temperature=self.temperature,
                     max_tokens=self.max_tokens,
@@ -702,13 +850,13 @@ class GeminiSupportAgent:
         logger.info(
             'Gemini chat completed: model=%s rounds=%d latency_ms=%.1f '
             'tools_called=%s usage=%s',
-            self.model,
+            active_model,
             rounds_used,
             latency_ms,
             tools_called,
             json.dumps(usage_totals),
             extra={
-                'model': self.model,
+                'model': active_model,
                 'rounds': rounds_used,
                 'latency_ms': latency_ms,
                 'tools_called': tools_called,
@@ -747,7 +895,13 @@ class GeminiSupportAgent:
                         logger.error(
                             'Gemini 400 request debug: %s',
                             [
-                                (m.get('role'), len(str(m.get('content') or '')), bool(m.get('tool_calls')))
+                                (
+                                    m.get('role'),
+                                    len(m.get('content'))
+                                    if isinstance(m.get('content'), list)
+                                    else len(str(m.get('content') or '')),
+                                    bool(m.get('tool_calls')),
+                                )
                                 for m in (kwargs.get('messages') or [])
                             ],
                         )

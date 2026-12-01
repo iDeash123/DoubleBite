@@ -3,6 +3,7 @@ import re
 import secrets
 import threading
 import uuid
+from collections.abc import Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import datetime
@@ -27,7 +28,9 @@ from orders.codes import normalize_order_code, strip_order_code_separators
 from orders.middleware import get_guest_token, get_pre_login_guest_token
 from orders.models import Order
 
+from support.media import ValidatedImage, create_chat_attachment
 from support.models import (
+    ChatAttachment,
     ChatMessage,
     ChatSession,
     ChatSessionStatus,
@@ -1022,8 +1025,10 @@ def _require_operator(operator: Any, *, allow_none: bool = False) -> None:
         raise OperatorPermissionError('Доступ дозволено лише менеджерам підтримки.')
 
 
-def validate_message_content(content: Any) -> str:
+def validate_message_content(content: Any, *, allow_empty: bool = False) -> str:
     if content is None:
+        if allow_empty:
+            return ''
         raise InvalidMessageError('Повідомлення не може бути порожнім.')
     if not isinstance(content, str):
         raise InvalidMessageError('Повідомлення має бути текстом.')
@@ -1031,6 +1036,8 @@ def validate_message_content(content: Any) -> str:
         raise InvalidMessageError('Повідомлення містить неприпустимі символи.')
     cleaned = content.strip()
     if not cleaned:
+        if allow_empty:
+            return ''
         raise InvalidMessageError('Повідомлення не може бути порожнім.')
     if len(cleaned) > MAX_SUPPORT_MESSAGE_LENGTH:
         raise InvalidMessageError(
@@ -1483,8 +1490,13 @@ class SupportDeskService:
         content: str,
         *,
         source: str = MessageSource.WEB,
+        attachments: Sequence[ValidatedImage] | None = None,
     ) -> ChatMessage:
-        cleaned = _validate_message_content(content)
+        validated_images = list(attachments or ())
+        cleaned = _validate_message_content(
+            content,
+            allow_empty=bool(validated_images),
+        )
         validated_source = _validate_message_source(
             source, allowed=_CUSTOMER_MESSAGE_SOURCES
         )
@@ -1500,6 +1512,16 @@ class SupportDeskService:
                 source=validated_source,
                 content=cleaned,
             )
+            created_attachments: list[ChatAttachment] = [
+                create_chat_attachment(
+                    locked_session,
+                    validated_img,
+                    message=msg,
+                    uploader_user=locked_session.user,
+                    guest_token=locked_session.guest_token,
+                )
+                for validated_img in validated_images
+            ]
             locked_session.last_message_at = msg.created_at
             locked_session.updated_at = msg.created_at
             locked_session.save(
@@ -1510,7 +1532,11 @@ class SupportDeskService:
                 publish_session_event,
                 locked_session.session_uuid,
                 'message',
-                build_message_event_data(msg, session=locked_session),
+                build_message_event_data(
+                    msg,
+                    session=locked_session,
+                    attachments=created_attachments,
+                ),
                 event_id=msg.id,
             )
             schedule_on_commit(
@@ -1538,6 +1564,8 @@ class SupportDeskService:
         source: str = MessageSource.WEB,
         telegram_message_id: int | None = None,
         actor_name: str = '',
+        attachments: Sequence[ValidatedImage] | None = None,
+        telegram_file_unique_ids: Sequence[str] | None = None,
     ) -> ChatMessage:
         validated_source = _validate_message_source(
             source, allowed=_OPERATOR_MESSAGE_SOURCES
@@ -1546,13 +1574,22 @@ class SupportDeskService:
             operator,
             allow_none=(validated_source == MessageSource.TELEGRAM),
         )
-        cleaned = _validate_message_content(content)
+        validated_images = list(attachments or ())
+        cleaned = _validate_message_content(
+            content,
+            allow_empty=bool(validated_images),
+        )
         if telegram_message_id is not None and (
             isinstance(telegram_message_id, bool)
             or not isinstance(telegram_message_id, int)
             or telegram_message_id <= 0
         ):
             raise ValueError('telegram_message_id must be a positive integer')
+
+        unique_ids = [
+            str(uid or '').strip()[:128] for uid in (telegram_file_unique_ids or ())
+        ]
+        non_empty_unique_ids = [uid for uid in unique_ids if uid]
 
         resolved_tg_actor = (
             get_operator_display_name(operator)
@@ -1571,6 +1608,23 @@ class SupportDeskService:
                 if existing_msg is not None:
                     _sync_session_attrs(session, locked_session)
                     return existing_msg
+            if non_empty_unique_ids:
+                existing_att = (
+                    ChatAttachment.objects.select_related(
+                        'message',
+                        'message__session',
+                        'message__sender_user',
+                    )
+                    .filter(
+                        session=locked_session,
+                        telegram_file_unique_id__in=non_empty_unique_ids,
+                        message__isnull=False,
+                    )
+                    .first()
+                )
+                if existing_att is not None and existing_att.message is not None:
+                    _sync_session_attrs(session, locked_session)
+                    return existing_att.message
 
             if locked_session.status != ChatSessionStatus.ESCALATED:
                 raise InvalidSessionStateError(
@@ -1658,6 +1712,24 @@ class SupportDeskService:
                         return existing_msg
                 raise
 
+            created_attachments: list[ChatAttachment] = []
+            synced_ts = (
+                timezone.now() if validated_source == MessageSource.TELEGRAM else None
+            )
+            for idx, validated_img in enumerate(validated_images):
+                tg_uid = unique_ids[idx] if idx < len(unique_ids) else ''
+                created_attachments.append(
+                    create_chat_attachment(
+                        locked_session,
+                        validated_img,
+                        message=msg,
+                        uploader_user=operator,
+                        guest_token='',
+                        telegram_file_unique_id=tg_uid,
+                        synced_to_telegram_at=synced_ts,
+                    )
+                )
+
             locked_session.last_message_at = msg.created_at
             locked_session.operator_last_read_id = max(
                 locked_session.operator_last_read_id,
@@ -1714,6 +1786,7 @@ class SupportDeskService:
                         if operator is not None
                         else (actor_name.strip() or 'Адміністратор ресторану')
                     ),
+                    attachments=created_attachments,
                 ),
                 event_id=msg.id,
             )
