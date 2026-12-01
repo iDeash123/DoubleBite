@@ -381,18 +381,6 @@ async def chat_stream_view(request: HttpRequest) -> HttpResponse:
             status=400,
         )
 
-    validated_images: list[ValidatedImage] = []
-    if uploaded_files:
-        try:
-            validated_images = await sync_to_async(
-                validate_uploaded_images, thread_sensitive=True
-            )(uploaded_files)
-        except MediaValidationError as exc:
-            return JsonResponse(
-                {'error': str(exc), 'error_code': exc.error_code},
-                status=400,
-            )
-
     if len(user_text) > 2000:
         user_text = user_text[:2000]
 
@@ -419,6 +407,18 @@ async def chat_stream_view(request: HttpRequest) -> HttpResponse:
             'Забагато запитів. Ліміт: 10 повідомлень на хвилину.',
             json_body=True,
         )
+
+    validated_images: list[ValidatedImage] = []
+    if uploaded_files:
+        try:
+            validated_images = await sync_to_async(
+                validate_uploaded_images, thread_sensitive=True
+            )(uploaded_files)
+        except MediaValidationError as exc:
+            return JsonResponse(
+                {'error': str(exc), 'error_code': exc.error_code},
+                status=400,
+            )
 
     session = await sync_to_async(
         ChatSessionService.get_or_create_active_session, thread_sensitive=True
@@ -717,26 +717,18 @@ def chat_message_view(request: HttpRequest) -> HttpResponse:
             return error_response or JsonResponse({'error': 'Невірний формат JSON.'}, status=400)
         raw_message = data.get('message')
 
-    validated_images: list[ValidatedImage] = []
-    if uploaded_files:
-        try:
-            validated_images = validate_uploaded_images(uploaded_files)
-        except MediaValidationError as exc:
-            return JsonResponse(
-                {'error': str(exc), 'error_code': exc.error_code},
-                status=400,
-            )
-
     try:
         cleaned_text = support_services.validate_message_content(
             raw_message,
-            allow_empty=bool(validated_images),
+            allow_empty=bool(uploaded_files),
         )
     except InvalidMessageError as exc:
-        return JsonResponse(
-            {'error': str(exc), 'error_code': 'EMPTY_MESSAGE'},
-            status=400,
-        )
+        err_body: dict[str, Any] = {'error': str(exc)}
+        if raw_message is None or (
+            isinstance(raw_message, str) and not raw_message.strip()
+        ):
+            err_body['error_code'] = 'EMPTY_MESSAGE'
+        return JsonResponse(err_body, status=400)
 
     ip = get_client_ip(request)
     session_identity = _resolve_rate_limit_identity(request, create_guest=False)
@@ -755,6 +747,16 @@ def chat_message_view(request: HttpRequest) -> HttpResponse:
             'Забагато запитів. Ліміт: 20 повідомлень на хвилину.',
             json_body=True,
         )
+
+    validated_images: list[ValidatedImage] = []
+    if uploaded_files:
+        try:
+            validated_images = validate_uploaded_images(uploaded_files)
+        except MediaValidationError as exc:
+            return JsonResponse(
+                {'error': str(exc), 'error_code': exc.error_code},
+                status=400,
+            )
 
     session = ChatSessionService.get_active_session(request)
     if session is None:

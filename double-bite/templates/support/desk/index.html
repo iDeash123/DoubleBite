@@ -94,13 +94,14 @@
     id="desk-image-preview-dialog"
     closedby="any"
     aria-label="Перегляд фото"
+    @cancel.prevent="closeImagePreview()"
     @close="handleImagePreviewClose()"
     @pointerdown="handleImagePreviewPointerDown($event)"
     @pointerup="handleImagePreviewPointerUp($event)"
-    class="db-photo-dialog fixed inset-0 m-auto z-[60] max-w-[520px] w-[calc(100%-2rem)] max-h-[70vh] bg-white rounded-2xl p-2 shadow-2xl border border-db-linen overflow-hidden backdrop:bg-black/55"
+    class="db-photo-dialog fixed inset-0 m-auto z-[60] max-w-[520px] w-[calc(100%-2rem)] max-h-[70vh] bg-white rounded-2xl p-1.5 shadow-2xl border border-db-linen overflow-hidden backdrop:bg-black/55"
   >
-    <div class="flex flex-col max-h-[calc(70vh-1rem)]">
-      <div class="flex items-center justify-end pb-1.5 shrink-0">
+    <div class="flex flex-col max-h-[calc(70vh-0.75rem)]">
+      <div class="flex items-center justify-end pb-0 shrink-0">
         <button
           type="button"
           autofocus
@@ -139,9 +140,12 @@ function supportDeskController(initial) {
     replyText: '',
     pendingAttachments: [],
     replyDragOver: false,
+    replyDragDepth: 0,
     previewImageUrl: '',
     previewImageOpen: false,
     previewPressedOutside: false,
+    previewTriggerEl: null,
+    trackedBlobUrls: [],
     attKeySeq: 0,
     sending: false,
     actionLoading: false,
@@ -340,6 +344,7 @@ function supportDeskController(initial) {
     destroy() {
       this.stopRealtime();
       this.closeImagePreview();
+      this.revokeAllBlobUrls();
       this.closeContextDrawer({ restoreFocus: false });
       if (this.previewEscHandler) {
         document.removeEventListener('keydown', this.previewEscHandler, true);
@@ -520,6 +525,7 @@ function supportDeskController(initial) {
       this.errorBanner = '';
       this.replyText = '';
       this.clearPendingAttachments();
+      this.closeImagePreview();
       this.closeContextDrawer({ restoreFocus: false });
       this.expandedPast = {};
       this.mobileView = 'chat';
@@ -576,6 +582,7 @@ function supportDeskController(initial) {
           this.errorBanner = (data && data.error) || 'Не вдалося виконати дію.';
         }
         if (res.ok && data) {
+          this.clearPendingAttachments();
           if (data.status === 'ACTIVE') {
             this.activeTab = 'ai';
           } else if (data.status === 'RESOLVED') {
@@ -641,6 +648,58 @@ function supportDeskController(initial) {
       return false;
     },
 
+    createPreviewUrl(file) {
+      if (typeof URL !== 'undefined' && URL && typeof URL.createObjectURL === 'function') {
+        try {
+          const blobUrl = URL.createObjectURL(file);
+          if (typeof blobUrl === 'string' && blobUrl) {
+            this.trackedBlobUrls.push(blobUrl);
+            return blobUrl;
+          }
+        } catch (e) {}
+      }
+      return '';
+    },
+
+    revokeBlobUrl(url) {
+      if (!url || typeof url !== 'string' || !url.startsWith('blob:')) return;
+      const idx = this.trackedBlobUrls.indexOf(url);
+      if (idx !== -1) {
+        this.trackedBlobUrls.splice(idx, 1);
+      }
+      if (typeof URL !== 'undefined' && URL && typeof URL.revokeObjectURL === 'function') {
+        try {
+          URL.revokeObjectURL(url);
+        } catch (e) {}
+      }
+    },
+
+    revokeAllBlobUrls() {
+      const urls = this.trackedBlobUrls.slice();
+      this.trackedBlobUrls = [];
+      if (typeof URL !== 'undefined' && URL && typeof URL.revokeObjectURL === 'function') {
+        for (const url of urls) {
+          try {
+            URL.revokeObjectURL(url);
+          } catch (e) {}
+        }
+      }
+    },
+
+    isFileDragEvent(event) {
+      const dt = event && event.dataTransfer;
+      if (!dt) return false;
+      const types = dt.types;
+      if (!types) return Boolean(dt.files && dt.files.length > 0);
+      if (typeof types.includes === 'function') {
+        return types.includes('Files');
+      }
+      if (typeof types.contains === 'function') {
+        return types.contains('Files');
+      }
+      return Array.from(types).includes('Files');
+    },
+
     addPendingFiles(fileList) {
       if (!fileList) return;
       const files = Array.from(fileList);
@@ -666,13 +725,14 @@ function supportDeskController(initial) {
           break;
         }
         const key = 'desk-att-' + (++this.attKeySeq);
+        const instantUrl = this.createPreviewUrl(file);
         this.pendingAttachments.push({
           key,
           file,
           name: file.name || 'photo',
-          previewUrl: '',
+          previewUrl: instantUrl,
         });
-        if (typeof FileReader === 'function') {
+        if (!instantUrl && typeof FileReader === 'function') {
           try {
             const reader = new FileReader();
             reader.onload = () => {
@@ -688,12 +748,22 @@ function supportDeskController(initial) {
     },
 
     removePendingAttachment(key) {
+      const removed = this.pendingAttachments.find((a) => a.key === key);
+      if (removed && removed.previewUrl) {
+        this.revokeBlobUrl(removed.previewUrl);
+      }
       this.pendingAttachments = this.pendingAttachments.filter((a) => a.key !== key);
     },
 
     clearPendingAttachments() {
+      for (const item of this.pendingAttachments) {
+        if (item && item.previewUrl) {
+          this.revokeBlobUrl(item.previewUrl);
+        }
+      }
       this.pendingAttachments = [];
       this.replyDragOver = false;
+      this.replyDragDepth = 0;
       const inputEl = typeof document !== 'undefined' ? document.getElementById('desk-reply-file-input') : null;
       if (inputEl) {
         try {
@@ -744,15 +814,28 @@ function supportDeskController(initial) {
       }
     },
 
-    handleReplyDragOver() {
+    handleReplyDragEnter(event) {
+      if (!this.isFileDragEvent(event)) return;
+      this.replyDragDepth += 1;
+      this.replyDragOver = true;
+    },
+
+    handleReplyDragOver(event) {
+      if (!this.isFileDragEvent(event)) return;
       this.replyDragOver = true;
     },
 
     handleReplyDragLeave() {
-      this.replyDragOver = false;
+      if (this.replyDragDepth > 0) {
+        this.replyDragDepth -= 1;
+      }
+      if (this.replyDragDepth === 0) {
+        this.replyDragOver = false;
+      }
     },
 
     handleReplyDrop(event) {
+      this.replyDragDepth = 0;
       this.replyDragOver = false;
       if (this.sending) return;
       if (event && event.dataTransfer && event.dataTransfer.files && event.dataTransfer.files.length > 0) {
@@ -762,6 +845,9 @@ function supportDeskController(initial) {
 
     openImagePreview(url) {
       if (!url) return;
+      this.previewTriggerEl = (typeof document !== 'undefined' && document && document.activeElement)
+        ? document.activeElement
+        : null;
       this.previewImageUrl = String(url);
       this.previewImageOpen = true;
       this.$nextTick(() => {
@@ -774,7 +860,25 @@ function supportDeskController(initial) {
       });
     },
 
+    restoreFocusAfterPreview() {
+      const trigger = this.previewTriggerEl;
+      this.previewTriggerEl = null;
+      if (trigger && trigger.isConnected !== false && typeof trigger.focus === 'function') {
+        const focusEl = () => {
+          try {
+            trigger.focus({ preventScroll: true });
+          } catch (e) {}
+        };
+        if (typeof this.$nextTick === 'function') {
+          this.$nextTick(focusEl);
+        } else {
+          focusEl();
+        }
+      }
+    },
+
     closeImagePreview() {
+      const wasOpen = this.previewImageOpen;
       const dlg = typeof document !== 'undefined' ? document.getElementById('desk-image-preview-dialog') : null;
       if (dlg && dlg.open && typeof dlg.close === 'function') {
         try {
@@ -784,12 +888,19 @@ function supportDeskController(initial) {
       this.previewImageOpen = false;
       this.previewImageUrl = '';
       this.previewPressedOutside = false;
+      if (wasOpen) {
+        this.restoreFocusAfterPreview();
+      }
     },
 
     handleImagePreviewClose() {
+      const wasOpen = this.previewImageOpen;
       this.previewImageOpen = false;
       this.previewImageUrl = '';
       this.previewPressedOutside = false;
+      if (wasOpen) {
+        this.restoreFocusAfterPreview();
+      }
     },
 
     supportsDialogClosedBy() {

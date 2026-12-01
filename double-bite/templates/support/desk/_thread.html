@@ -363,6 +363,7 @@
         >
         <form
           @submit.prevent="sendReply()"
+          @dragenter.prevent="handleReplyDragEnter($event)"
           @dragover.prevent="handleReplyDragOver($event)"
           @dragleave="handleReplyDragLeave()"
           @drop.prevent="handleReplyDrop($event)"

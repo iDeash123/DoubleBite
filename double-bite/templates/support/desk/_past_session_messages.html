@@ -25,7 +25,48 @@
               </span>
               <span class="font-mono tabular-nums shrink-0">{{ msg.created_at_str }}</span>
             </div>
-            <div class="leading-relaxed break-words">{{ msg.content|linebreaksbr }}</div>
+            {% if msg.attachments %}
+              {% if msg.attachments|length == 1 %}
+                <div class="{% if msg.content %}mb-1.5{% endif %}">
+                  {% for att in msg.attachments %}
+                    <button
+                      type="button"
+                      @click="openImagePreview('{{ att.url|escapejs }}')"
+                      aria-label="Переглянути фото"
+                      class="block p-0 border-0 bg-transparent rounded-xl overflow-hidden cursor-zoom-in"
+                    >
+                      <img
+                        src="{{ att.url }}"
+                        alt="Вкладене фото"
+                        loading="lazy"
+                        class="max-w-[160px] max-h-[120px] object-cover rounded-xl border border-db-linen cursor-zoom-in block"
+                      >
+                    </button>
+                  {% endfor %}
+                </div>
+              {% else %}
+                <div class="flex flex-wrap gap-1.5 {% if msg.content %}mb-1.5{% endif %}">
+                  {% for att in msg.attachments %}
+                    <button
+                      type="button"
+                      @click="openImagePreview('{{ att.url|escapejs }}')"
+                      aria-label="Переглянути фото"
+                      class="block p-0 border-0 bg-transparent rounded-lg overflow-hidden cursor-zoom-in"
+                    >
+                      <img
+                        src="{{ att.url }}"
+                        alt="Вкладене фото"
+                        loading="lazy"
+                        class="w-[80px] h-[80px] object-cover rounded-lg border border-db-linen cursor-zoom-in block"
+                      >
+                    </button>
+                  {% endfor %}
+                </div>
+              {% endif %}
+            {% endif %}
+            {% if msg.content %}
+              <div class="leading-relaxed break-words">{{ msg.content|linebreaksbr }}</div>
+            {% endif %}
           </div>
         {% endif %}
       {% endfor %}

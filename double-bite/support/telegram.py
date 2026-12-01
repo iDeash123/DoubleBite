@@ -2,6 +2,7 @@ import html
 import ipaddress
 import json
 import logging
+import re
 from collections.abc import Sequence
 from typing import Any
 from urllib.parse import urlsplit
@@ -313,13 +314,25 @@ def _escape_truncated(raw_text: str, max_escaped_len: int) -> str:
     return best
 
 
+_HTML_TAG_RE = re.compile(r'<[^>]+>')
+
+
+def _safe_truncate_html_fallback(raw_html: str, max_len: int) -> str:
+    if len(raw_html) <= max_len:
+        return raw_html
+    plain = html.unescape(_HTML_TAG_RE.sub('', raw_html))
+    return _escape_truncated(plain, max_len)
+
+
 def _format_telegram_html_message(
     prefix_html: str,
     raw_content: str,
     *,
     max_len: int = TELEGRAM_MESSAGE_LIMIT,
 ) -> str:
-    available = max(1, max_len - len(prefix_html))
+    available = max_len - len(prefix_html)
+    if available <= 0:
+        return _safe_truncate_html_fallback(prefix_html, max_len)
     return f'{prefix_html}{_escape_truncated(raw_content, available)}'
 
 
@@ -331,10 +344,10 @@ def _split_telegram_caption(
 ) -> tuple[str, str | None]:
     cleaned = str(raw_content or '').strip()
     if not cleaned:
-        fallback = empty_fallback_html
-        if len(fallback) > TELEGRAM_CAPTION_LIMIT:
-            fallback = fallback[: TELEGRAM_CAPTION_LIMIT - 1].rstrip() + '…'
-        return fallback, None
+        return _safe_truncate_html_fallback(
+            empty_fallback_html,
+            TELEGRAM_CAPTION_LIMIT,
+        ), None
 
     full_html = f'{prefix_html}{html.escape(cleaned, quote=False)}'
     if len(full_html) <= TELEGRAM_CAPTION_LIMIT:
@@ -360,7 +373,7 @@ def _send_attachments_to_telegram_topic(
     attachments: Sequence[ChatAttachment],
     caption_html: str,
     overflow_text_html: str | None = None,
-) -> tuple[bool, int | None]:
+) -> tuple[bool, int | None, int]:
     prepared: list[tuple[ChatAttachment, bytes]] = []
     for att in attachments:
         jpg_bytes = _attachment_to_telegram_jpeg_bytes(att)
@@ -368,10 +381,11 @@ def _send_attachments_to_telegram_topic(
             prepared.append((att, jpg_bytes))
 
     if not prepared:
-        return False, None
+        return False, None, 0
 
     any_sent = False
     first_tg_msg_id: int | None = None
+    sent_attachments_count = 0
     now = timezone.now()
 
     for start in range(0, len(prepared), TELEGRAM_MEDIA_GROUP_MAX_ITEMS):
@@ -393,6 +407,7 @@ def _send_attachments_to_telegram_topic(
             )
             if isinstance(result, dict):
                 any_sent = True
+                sent_attachments_count += 1
                 if first_tg_msg_id is None:
                     raw_id = result.get('message_id')
                     if isinstance(raw_id, int) and not isinstance(raw_id, bool) and raw_id > 0:
@@ -430,6 +445,7 @@ def _send_attachments_to_telegram_topic(
             )
             if isinstance(result, list) and result:
                 any_sent = True
+                sent_attachments_count += len(batch)
                 if first_tg_msg_id is None and isinstance(result[0], dict):
                     raw_id = result[0].get('message_id')
                     if isinstance(raw_id, int) and not isinstance(raw_id, bool) and raw_id > 0:
@@ -450,7 +466,7 @@ def _send_attachments_to_telegram_topic(
             },
         )
 
-    return any_sent, first_tg_msg_id
+    return any_sent, first_tg_msg_id, sent_attachments_count
 
 
 def _is_telegram_button_url_allowed(url: str) -> bool:
@@ -762,7 +778,7 @@ def sync_unsynced_session_attachments_to_telegram(
             raw_text,
             empty_fallback_html=empty_fallback,
         )
-        ok, _ = _send_attachments_to_telegram_topic(
+        ok, _, sent_in_group = _send_attachments_to_telegram_topic(
             chat_id=chat_id,
             thread_id=ticket.telegram_thread_id,
             attachments=att_group,
@@ -770,7 +786,7 @@ def sync_unsynced_session_attachments_to_telegram(
             overflow_text_html=overflow_html,
         )
         if ok:
-            sent_count += len(att_group)
+            sent_count += sent_in_group
     return sent_count
 
 
@@ -898,7 +914,7 @@ def sync_customer_message_to_telegram(message_id: int) -> bool:
             msg.content,
             empty_fallback_html=empty_fallback,
         )
-        ok, tg_msg_id = _send_attachments_to_telegram_topic(
+        ok, tg_msg_id, _ = _send_attachments_to_telegram_topic(
             chat_id=chat_id,
             thread_id=ticket.telegram_thread_id,
             attachments=unsynced,
@@ -976,7 +992,7 @@ def sync_operator_message_to_telegram(message_id: int) -> bool:
             msg.content,
             empty_fallback_html=empty_fallback,
         )
-        ok, tg_msg_id = _send_attachments_to_telegram_topic(
+        ok, tg_msg_id, _ = _send_attachments_to_telegram_topic(
             chat_id=chat_id,
             thread_id=ticket.telegram_thread_id,
             attachments=unsynced,

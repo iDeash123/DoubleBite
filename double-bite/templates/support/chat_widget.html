@@ -93,6 +93,9 @@ window.__formatMarkdown = function(text) {
     previewImageUrl: '',
     previewImageOpen: false,
     previewPressedOutside: false,
+    previewTriggerEl: null,
+    previewClosedAt: 0,
+    trackedBlobUrls: [],
     attKeySeq: 0,
     messages: [],
     get isResolved() {
@@ -103,6 +106,54 @@ window.__formatMarkdown = function(text) {
     },
     get showQuickChips() {
       return !this.isEscalated && !this.isResolved && !this.hasUserMessages;
+    },
+    createPreviewUrl(file) {
+      if (typeof URL !== 'undefined' && URL && typeof URL.createObjectURL === 'function') {
+        try {
+          const blobUrl = URL.createObjectURL(file);
+          if (typeof blobUrl === 'string' && blobUrl) {
+            this.trackedBlobUrls.push(blobUrl);
+            return blobUrl;
+          }
+        } catch (e) {}
+      }
+      return '';
+    },
+    revokeBlobUrl(url) {
+      if (!url || typeof url !== 'string' || !url.startsWith('blob:')) return;
+      const idx = this.trackedBlobUrls.indexOf(url);
+      if (idx !== -1) {
+        this.trackedBlobUrls.splice(idx, 1);
+      }
+      if (typeof URL !== 'undefined' && URL && typeof URL.revokeObjectURL === 'function') {
+        try {
+          URL.revokeObjectURL(url);
+        } catch (e) {}
+      }
+    },
+    revokeAllBlobUrls() {
+      const urls = this.trackedBlobUrls.slice();
+      this.trackedBlobUrls = [];
+      if (typeof URL !== 'undefined' && URL && typeof URL.revokeObjectURL === 'function') {
+        for (const url of urls) {
+          try {
+            URL.revokeObjectURL(url);
+          } catch (e) {}
+        }
+      }
+    },
+    isFileDragEvent(event) {
+      const dt = event && event.dataTransfer;
+      if (!dt) return false;
+      const types = dt.types;
+      if (!types) return Boolean(dt.files && dt.files.length > 0);
+      if (typeof types.includes === 'function') {
+        return types.includes('Files');
+      }
+      if (typeof types.contains === 'function') {
+        return types.contains('Files');
+      }
+      return Array.from(types).includes('Files');
     },
     isAudioFile(file) {
       if (!file) return false;
@@ -157,14 +208,15 @@ window.__formatMarkdown = function(text) {
           break;
         }
         const key = 'att-' + (++this.attKeySeq);
+        const instantUrl = this.createPreviewUrl(file);
         const item = {
           key,
           file,
           name: file.name || 'photo',
-          previewUrl: ''
+          previewUrl: instantUrl
         };
         this.pendingAttachments.push(item);
-        if (typeof FileReader === 'function') {
+        if (!instantUrl && typeof FileReader === 'function') {
           try {
             const reader = new FileReader();
             reader.onload = () => {
@@ -179,10 +231,21 @@ window.__formatMarkdown = function(text) {
       }
     },
     removePendingAttachment(key) {
+      const removed = this.pendingAttachments.find(a => a.key === key);
+      if (removed && removed.previewUrl) {
+        this.revokeBlobUrl(removed.previewUrl);
+      }
       this.pendingAttachments = this.pendingAttachments.filter(a => a.key !== key);
       this.attachmentError = '';
     },
-    clearPendingAttachments() {
+    clearPendingAttachments(revokeBlobs = false) {
+      if (revokeBlobs) {
+        for (const item of this.pendingAttachments) {
+          if (item && item.previewUrl) {
+            this.revokeBlobUrl(item.previewUrl);
+          }
+        }
+      }
       this.pendingAttachments = [];
       this.attachmentError = '';
       const inputEl = this.$refs && this.$refs.fileInput;
@@ -235,16 +298,18 @@ window.__formatMarkdown = function(text) {
       }
     },
     handleDragEnter(event) {
-      if (this.isResolved || !event || !event.dataTransfer) return;
+      if (this.isResolved || !this.isFileDragEvent(event)) return;
       this.dragDepth += 1;
       this.isDragOver = true;
     },
     handleDragOver(event) {
-      if (this.isResolved) return;
+      if (this.isResolved || !this.isFileDragEvent(event)) return;
       this.isDragOver = true;
     },
     handleDragLeave() {
-      this.dragDepth = Math.max(0, this.dragDepth - 1);
+      if (this.dragDepth > 0) {
+        this.dragDepth -= 1;
+      }
       if (this.dragDepth === 0) {
         this.isDragOver = false;
       }
@@ -259,6 +324,9 @@ window.__formatMarkdown = function(text) {
     },
     openImagePreview(url) {
       if (!url) return;
+      this.previewTriggerEl = (typeof document !== 'undefined' && document && document.activeElement)
+        ? document.activeElement
+        : null;
       this.previewImageUrl = String(url);
       this.previewImageOpen = true;
       this.$nextTick(() => {
@@ -270,7 +338,25 @@ window.__formatMarkdown = function(text) {
         }
       });
     },
+    restoreFocusAfterPreview() {
+      const trigger = this.previewTriggerEl;
+      this.previewTriggerEl = null;
+      if (!this.open || this.hiddenByModal) return;
+      this.$nextTick(() => {
+        if (trigger && trigger.isConnected !== false && typeof trigger.focus === 'function') {
+          try {
+            trigger.focus({ preventScroll: true });
+            return;
+          } catch (e) {}
+        }
+        const dlg = this.$refs && this.$refs.chatDialog;
+        if (dlg && typeof dlg.focus === 'function') {
+          dlg.focus();
+        }
+      });
+    },
     closeImagePreview() {
+      const wasOpen = this.previewImageOpen;
       const dlg = this.$refs && this.$refs.imagePreviewDialog;
       if (dlg && dlg.open && typeof dlg.close === 'function') {
         try {
@@ -280,11 +366,20 @@ window.__formatMarkdown = function(text) {
       this.previewImageOpen = false;
       this.previewImageUrl = '';
       this.previewPressedOutside = false;
+      if (wasOpen) {
+        this.previewClosedAt = Date.now();
+        this.restoreFocusAfterPreview();
+      }
     },
     handleImagePreviewClose() {
+      const wasOpen = this.previewImageOpen;
       this.previewImageOpen = false;
       this.previewImageUrl = '';
       this.previewPressedOutside = false;
+      if (wasOpen) {
+        this.previewClosedAt = Date.now();
+        this.restoreFocusAfterPreview();
+      }
     },
     supportsDialogClosedBy() {
       return typeof HTMLDialogElement !== 'undefined' && 'closedBy' in HTMLDialogElement.prototype;
@@ -676,7 +771,13 @@ window.__formatMarkdown = function(text) {
             target.id = incomingId;
             target.content = incoming.content || target.content;
             if (Array.isArray(incoming.attachments) && incoming.attachments.length > 0) {
+              const oldAtts = Array.isArray(target.attachments) ? target.attachments : [];
               target.attachments = incoming.attachments;
+              for (const oldAtt of oldAtts) {
+                if (oldAtt && oldAtt.url && oldAtt.url !== this.previewImageUrl) {
+                  this.revokeBlobUrl(oldAtt.url);
+                }
+              }
             }
             target.created_at = incoming.created_at || target.created_at;
             this.lastMessageId = Math.max(this.lastMessageId, incomingId);
@@ -1063,6 +1164,7 @@ window.__formatMarkdown = function(text) {
       this.clearFocusRetry();
       this.stopRealtime();
       this.abortActiveStream();
+      this.revokeAllBlobUrls();
       if (this.visibilityHandler) {
         document.removeEventListener('visibilitychange', this.visibilityHandler);
         this.visibilityHandler = null;
@@ -1305,9 +1407,22 @@ window.__formatMarkdown = function(text) {
             this.streaming = false;
             await this.sendOperatorMessage(query, userMsg, attachmentsSnapshot);
           } else {
-            if (res.status === 400 && attachmentsSnapshot.length > 0) {
+            if (attachmentsSnapshot.length > 0 && !userMsg.id) {
               const userIdx = this.messages.findIndex(m => m._key === userMsg._key);
               if (userIdx !== -1) this.messages.splice(userIdx, 1);
+              if (query && !this.input) {
+                this.input = query;
+                this.$nextTick(() => this.autoResizeInput());
+              }
+              if (res.status !== 400 && this.pendingAttachments.length === 0) {
+                this.pendingAttachments = attachmentsSnapshot;
+              } else {
+                for (const att of attachmentsSnapshot) {
+                  if (att && att.previewUrl) {
+                    this.revokeBlobUrl(att.previewUrl);
+                  }
+                }
+              }
             }
             this.messages.push({
               _key: 'err-' + (++this.msgKeySeq),
@@ -1328,12 +1443,24 @@ window.__formatMarkdown = function(text) {
         if (controller.signal.aborted || (e && e.name === 'AbortError')) {
           return;
         }
+        if (attachmentsSnapshot.length > 0 && !userMsg.id) {
+          const userIdx = this.messages.findIndex(m => m._key === userMsg._key);
+          if (userIdx !== -1) this.messages.splice(userIdx, 1);
+          if (query && !this.input) {
+            this.input = query;
+            this.$nextTick(() => this.autoResizeInput());
+          }
+          if (this.pendingAttachments.length === 0) {
+            this.pendingAttachments = attachmentsSnapshot;
+          }
+        }
         this.messages.push({
           _key: 'err-' + (++this.msgKeySeq),
           id: null,
           role: 'assistant',
           sender: 'ai',
           content: '',
+          attachments: [],
           created_at: '',
           error: 'Вибачте, асистент тимчасово недоступний. Будь ласка, зверніться за номером: {{ restaurant_hotline|default:'+380 44 123 45 67'|escapejs }}.',
           showOperatorFallback: true,
@@ -1452,12 +1579,18 @@ window.__formatMarkdown = function(text) {
             const ownIdx = this.messages.findIndex(m => m._key === msgKey);
             if (ownIdx !== -1) {
               const target = this.messages[ownIdx];
+              const oldAtts = Array.isArray(target.attachments) ? target.attachments : [];
               target.id = data.message.id;
               target.content = data.message.content;
               target.attachments = Array.isArray(data.message.attachments)
                 ? data.message.attachments
                 : target.attachments;
               target.created_at = data.message.created_at || '';
+              for (const oldAtt of oldAtts) {
+                if (oldAtt && oldAtt.url && oldAtt.url !== this.previewImageUrl) {
+                  this.revokeBlobUrl(oldAtt.url);
+                }
+              }
             }
           }
           if (existingUserMsg) {
@@ -1666,8 +1799,9 @@ window.__formatMarkdown = function(text) {
             this.makeWelcomeMsg('Контекст діалогу очищено. Чим я можу вам допомогти сьогодні?')
           ];
           this.input = '';
-          this.clearPendingAttachments();
+          this.clearPendingAttachments(true);
           this.closeImagePreview();
+          this.revokeAllBlobUrls();
           this.resetInputHeight();
           if (this.shouldStreamSse()) {
             this.startRealtime(false);
@@ -1784,7 +1918,7 @@ window.__formatMarkdown = function(text) {
   @open-dish-modal.window="hiddenByModal = true; closeChat()"
   @modal-opened.window="hiddenByModal = true; closeChat()"
   @modal-closed.window="hiddenByModal = false"
-  @keydown.escape.window="if ($event.isComposing || $event.keyCode === 229) return; if (previewImageOpen) { closeImagePreview(); } else if (confirmResetOpen) { closeResetConfirm(true); } else if (open) { closeChat(true); }"
+  @keydown.escape.window="if ($event.isComposing || $event.keyCode === 229) return; if (previewImageOpen) { $event.preventDefault(); $event.stopPropagation(); closeImagePreview(); } else if (Date.now() - previewClosedAt < 80) { $event.preventDefault(); return; } else if (confirmResetOpen) { closeResetConfirm(true); } else if (open) { closeChat(true); }"
   @open-ai-chat.window="openChat(); if ($event.detail) { const q = typeof $event.detail === 'string' ? $event.detail : ($event.detail.query || $event.detail.message || ''); if (q) { input = q; $nextTick(() => autoResizeInput()); } }"
   class="select-none">
 
@@ -2285,13 +2419,14 @@ window.__formatMarkdown = function(text) {
     x-ref="imagePreviewDialog"
     closedby="any"
     aria-label="Перегляд фото"
+    @cancel.prevent="closeImagePreview()"
     @close="handleImagePreviewClose()"
     @pointerdown="handleImagePreviewPointerDown($event)"
     @pointerup="handleImagePreviewPointerUp($event)"
-    class="db-photo-dialog fixed inset-0 m-auto z-[60] max-w-[520px] w-[calc(100%-2rem)] max-h-[70vh] bg-white rounded-2xl p-2 shadow-2xl border border-db-linen overflow-hidden backdrop:bg-black/55"
+    class="db-photo-dialog fixed inset-0 m-auto z-[60] max-w-[520px] w-[calc(100%-2rem)] max-h-[70vh] bg-white rounded-2xl p-1.5 shadow-2xl border border-db-linen overflow-hidden backdrop:bg-black/55"
   >
-    <div class="flex flex-col max-h-[calc(70vh-1rem)]">
-      <div class="flex items-center justify-end pb-1.5 shrink-0">
+    <div class="flex flex-col max-h-[calc(70vh-0.75rem)]">
+      <div class="flex items-center justify-end pb-0 shrink-0">
         <button
           type="button"
           autofocus

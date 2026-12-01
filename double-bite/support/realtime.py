@@ -368,6 +368,14 @@ def build_status_event_data(
     return data
 
 
+def _is_safe_attachment_url(url: str) -> bool:
+    if not url or not url.startswith('/support/chat/attachments/'):
+        return False
+    if '//' in url or '\\' in url or '\r' in url or '\n' in url or '\x00' in url:
+        return False
+    return True
+
+
 def _sanitize_attachment_list(raw_attachments: Any) -> list[dict[str, Any]]:
     if not isinstance(raw_attachments, list):
         return []
@@ -376,7 +384,7 @@ def _sanitize_attachment_list(raw_attachments: Any) -> list[dict[str, Any]]:
         if not isinstance(item, dict):
             continue
         url = str(item.get('url') or '').strip()
-        if not url:
+        if not _is_safe_attachment_url(url):
             continue
         cleaned.append({
             'id': item.get('id'),

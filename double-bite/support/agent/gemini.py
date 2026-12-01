@@ -42,14 +42,30 @@ def build_multimodal_user_content(
     return parts
 
 
+def _extract_attachment_data_urls(raw_attachments: Any) -> list[str]:
+    if not isinstance(raw_attachments, list):
+        return []
+    data_urls: list[str] = []
+    for entry in raw_attachments:
+        if isinstance(entry, str) and entry.strip().startswith('data:image/'):
+            data_urls.append(entry.strip())
+        elif isinstance(entry, dict):
+            candidate = entry.get('data_url') or entry.get('url') or ''
+            if isinstance(candidate, str) and candidate.strip().startswith('data:image/'):
+                data_urls.append(candidate.strip())
+    return data_urls
+
+
 def message_contains_images(message: dict[str, Any]) -> bool:
     content = message.get('content')
     if isinstance(content, list):
         for part in content:
             if isinstance(part, dict) and part.get('type') == 'image_url':
-                return True
-    raw_attachments = message.get('attachments')
-    return isinstance(raw_attachments, list) and len(raw_attachments) > 0
+                img_obj = part.get('image_url')
+                url = img_obj.get('url') if isinstance(img_obj, dict) else img_obj
+                if isinstance(url, str) and url.strip().startswith('data:image/'):
+                    return True
+    return bool(_extract_attachment_data_urls(message.get('attachments')))
 
 
 def messages_contain_images(messages: Sequence[dict[str, Any]]) -> bool:
@@ -79,27 +95,19 @@ def _normalize_outgoing_messages(
             continue
         item = dict(msg)
         raw_attachments = item.pop('attachments', None)
-        if raw_attachments and isinstance(raw_attachments, list):
-            data_urls: list[str] = []
-            for entry in raw_attachments:
-                if isinstance(entry, str) and entry.startswith('data:image/'):
-                    data_urls.append(entry)
-                elif isinstance(entry, dict):
-                    candidate = entry.get('data_url') or entry.get('url') or ''
-                    if isinstance(candidate, str) and candidate.startswith('data:image/'):
-                        data_urls.append(candidate)
-            if data_urls:
-                content = item.get('content')
-                if isinstance(content, list):
-                    parts = list(content)
-                    for url in data_urls:
-                        parts.append({'type': 'image_url', 'image_url': {'url': url}})
-                    item['content'] = parts
-                else:
-                    item['content'] = build_multimodal_user_content(
-                        str(content or ''),
-                        data_urls,
-                    )
+        data_urls = _extract_attachment_data_urls(raw_attachments)
+        if data_urls:
+            content = item.get('content')
+            if isinstance(content, list):
+                parts = list(content)
+                for url in data_urls:
+                    parts.append({'type': 'image_url', 'image_url': {'url': url}})
+                item['content'] = parts
+            else:
+                item['content'] = build_multimodal_user_content(
+                    str(content or ''),
+                    data_urls,
+                )
         normalized.append(item)
     return normalized
 

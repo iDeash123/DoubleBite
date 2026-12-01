@@ -5,6 +5,7 @@ from typing import Any
 
 from config.constants import DEFAULT_RESTAURANT_HOTLINE
 from django.conf import settings
+from django.db.models import Q
 from django.http import Http404, HttpRequest
 from menu.models import Dish, DishOption, UpsellGroup
 from menu.selectors import (
@@ -838,9 +839,9 @@ def _has_conflicting_options(options: list[DishOption]) -> bool:
 
 def _get_customer_dietary_restrictions(
     session: ChatSession | None,
-) -> tuple[list[str], bool, bool, bool]:
+) -> tuple[list[str], list[str], bool, bool, bool]:
     if session is None:
-        return [], False, False, False
+        return [], [], False, False, False
     memory: CustomerMemory | None = None
     if session.user_id is not None:
         memory = CustomerMemory.objects.filter(user_id=session.user_id).first()
@@ -849,28 +850,52 @@ def _get_customer_dietary_restrictions(
             user__isnull=True,
             guest_token=session.guest_token,
         ).first()
-    if memory is None or not isinstance(memory.dietary_restrictions, list):
-        return [], False, False, False
+    if memory is None:
+        return [], [], False, False, False
 
     exclude_allergens: list[str] = []
+    disliked_terms: list[str] = []
     safe_for_pregnancy = False
     is_vegan = False
     is_vegetarian = False
-    for raw in memory.dietary_restrictions:
-        restriction = str(raw or '').strip().lower()
-        if not restriction:
-            continue
-        if restriction in ('pregnancy_safe', 'pregnant', 'safe_for_pregnancy'):
-            safe_for_pregnancy = True
-        elif restriction == 'vegan':
-            is_vegan = True
-        elif restriction == 'vegetarian':
-            is_vegetarian = True
-        elif restriction.startswith('no_'):
-            exclude_allergens.append(restriction[3:])
-        else:
-            exclude_allergens.append(restriction)
-    return exclude_allergens, safe_for_pregnancy, is_vegan, is_vegetarian
+    if isinstance(memory.dietary_restrictions, list):
+        for raw in memory.dietary_restrictions:
+            restriction = str(raw or '').strip().lower()
+            if not restriction:
+                continue
+            if restriction in ('pregnancy_safe', 'pregnant', 'safe_for_pregnancy'):
+                safe_for_pregnancy = True
+            elif restriction == 'vegan':
+                is_vegan = True
+            elif restriction == 'vegetarian':
+                is_vegetarian = True
+            elif restriction.startswith('no_'):
+                exclude_allergens.append(restriction[3:])
+            else:
+                exclude_allergens.append(restriction)
+    if isinstance(memory.disliked_ingredients, list):
+        for raw_ing in memory.disliked_ingredients:
+            cleaned_ing = str(raw_ing or '').strip().casefold()
+            if cleaned_ing and cleaned_ing not in disliked_terms:
+                disliked_terms.append(cleaned_ing)
+    return exclude_allergens, disliked_terms, safe_for_pregnancy, is_vegan, is_vegetarian
+
+
+def _dish_contains_disliked_term(dish: Dish, disliked_terms: list[str]) -> bool:
+    if not disliked_terms:
+        return False
+    haystack = ' '.join(
+        filter(
+            None,
+            (
+                dish.title.casefold(),
+                dish.ingredients.casefold(),
+                dish.description.casefold(),
+                dish.allergens.casefold(),
+            ),
+        )
+    )
+    return any(term in haystack for term in disliked_terms)
 
 
 def _get_upsell_candidates(
@@ -906,9 +931,13 @@ def _get_upsell_candidates(
     if not preferred_groups:
         return []
 
-    exclude_allergens, safe_for_pregnancy, is_vegan, is_vegetarian = (
-        _get_customer_dietary_restrictions(session)
-    )
+    (
+        exclude_allergens,
+        disliked_terms,
+        safe_for_pregnancy,
+        is_vegan,
+        is_vegetarian,
+    ) = _get_customer_dietary_restrictions(session)
     qs = filter_dishes(
         exclude_allergens=exclude_allergens or None,
         safe_for_pregnancy=True if safe_for_pregnancy else None,
@@ -919,6 +948,8 @@ def _get_upsell_candidates(
 
     candidates_by_group: dict[str, list[Dish]] = {g: [] for g in preferred_groups}
     for dish in qs.order_by('price', 'id'):
+        if _dish_contains_disliked_term(dish, disliked_terms):
+            continue
         if dish.upsell_group in candidates_by_group:
             candidates_by_group[dish.upsell_group].append(dish)
 
@@ -935,10 +966,13 @@ def _get_upsell_candidates(
                     picked_ids.add(dish.id)
 
     if session is not None and picked:
+        updated = ChatSession.objects.filter(
+            pk=session.pk,
+            upsell_offered_in_order_cycle=False,
+        ).update(upsell_offered_in_order_cycle=True)
         session.upsell_offered_in_order_cycle = True
-        ChatSession.objects.filter(pk=session.pk).update(
-            upsell_offered_in_order_cycle=True
-        )
+        if updated == 0:
+            return []
 
     return [
         {
@@ -954,7 +988,7 @@ def _get_upsell_candidates(
 def _match_dishes_for_vision(
     detected_dish_name: str,
     detected_keywords: list[str],
-) -> tuple[Dish | None, list[Dish], bool]:
+) -> tuple[Dish | None, list[Dish], bool, bool]:
     available_dishes = list(
         Dish.objects.filter(is_available=True, category__is_active=True)
         .select_related('category')
@@ -962,19 +996,41 @@ def _match_dishes_for_vision(
         .order_by('id')
     )
     if not available_dishes:
-        return None, [], False
+        return None, [], False, False
 
     cleaned_name = ' '.join(detected_dish_name.strip().split())
     target_cf = cleaned_name.casefold()
+    name_keywords = _extract_meaningful_keywords(target_cf) if target_cf else []
 
     if target_cf:
         exact_matches = [
             dish for dish in available_dishes if dish.title.strip().casefold() == target_cf
         ]
         if len(exact_matches) == 1:
-            return exact_matches[0], exact_matches, False
+            return exact_matches[0], exact_matches, False, False
         if len(exact_matches) > 1:
-            return None, exact_matches[:5], True
+            return None, exact_matches[:5], True, False
+
+        unavailable_titles = (
+            Dish.objects.filter(Q(is_available=False) | Q(category__is_active=False))
+            .values_list('title', flat=True)
+        )
+        has_unavailable_exact = any(
+            str(title or '').strip().casefold() == target_cf
+            for title in unavailable_titles
+        )
+        if has_unavailable_exact:
+            alternatives = [
+                dish
+                for dish in available_dishes
+                if target_cf in dish.title.casefold()
+                or (
+                    name_keywords
+                    and all(kw in dish.title.casefold() for kw in name_keywords)
+                )
+            ]
+            alternatives.sort(key=lambda d: (len(d.title), d.id))
+            return None, alternatives[:5], False, True
 
         substring_matches = [
             dish
@@ -983,12 +1039,13 @@ def _match_dishes_for_vision(
             or (len(dish.title.strip()) >= 4 and dish.title.strip().casefold() in target_cf)
         ]
         if len(substring_matches) == 1:
-            return substring_matches[0], substring_matches, False
+            if name_keywords:
+                return substring_matches[0], substring_matches, False, False
+            return None, substring_matches, True, False
         if len(substring_matches) > 1:
             substring_matches.sort(key=lambda d: (len(d.title), d.id))
-            return None, substring_matches[:5], True
+            return None, substring_matches[:5], True, False
 
-    name_keywords = _extract_meaningful_keywords(target_cf) if target_cf else []
     extra_keywords: list[str] = []
     for raw_kw in detected_keywords:
         for token in _extract_meaningful_keywords(raw_kw.casefold()):
@@ -1033,11 +1090,11 @@ def _match_dishes_for_vision(
             scored.sort(key=lambda item: (-item[0], not item[1], item[2], item[3].id))
             top_score, top_all_title, _, top_dish = scored[0]
             if len(scored) == 1:
-                return top_dish, [top_dish], False
+                return top_dish, [top_dish], False, False
             second_score = scored[1][0]
             if top_all_title and top_score >= second_score + 4:
-                return top_dish, [top_dish], False
-            return None, [item[3] for item in scored[:5]], True
+                return top_dish, [top_dish], False, False
+            return None, [item[3] for item in scored[:5]], True, False
 
     fallback_query = ' '.join(filter(None, [cleaned_name, *detected_keywords])).strip()
     if fallback_query:
@@ -1046,11 +1103,11 @@ def _match_dishes_for_vision(
             by_id = {dish.id: dish for dish in available_dishes}
             ordered = [by_id[row['id']] for row in agent_results if row.get('id') in by_id]
             if len(ordered) == 1:
-                return ordered[0], ordered, False
+                return ordered[0], ordered, False, False
             if len(ordered) > 1:
-                return None, ordered[:5], True
+                return None, ordered[:5], True, False
 
-    return None, [], False
+    return None, [], False, False
 
 
 def _handle_recognize_dish_from_attachment(
@@ -1170,39 +1227,47 @@ def _handle_recognize_dish_from_attachment(
             part.strip() for part in re.split(r'[,;]', raw_keywords) if part.strip()
         ]
 
-    if not detected_dish_name and attachment.sha256_hash:
-        cached_att = (
-            ChatAttachment.objects.filter(
-                sha256_hash=attachment.sha256_hash,
-                vision_analysis__isnull=False,
-            )
-            .exclude(pk=attachment.pk)
-            .order_by('-created_at', '-id')
-            .first()
+    if not detected_dish_name:
+        cached_analysis: dict[str, Any] | None = (
+            attachment.vision_analysis
+            if isinstance(attachment.vision_analysis, dict)
+            else None
         )
-        if cached_att is not None and isinstance(cached_att.vision_analysis, dict):
+        if cached_analysis is None and attachment.sha256_hash:
+            cached_att = (
+                ChatAttachment.objects.filter(
+                    sha256_hash=attachment.sha256_hash,
+                    vision_analysis__isnull=False,
+                )
+                .exclude(pk=attachment.pk)
+                .order_by('-created_at', '-id')
+                .first()
+            )
+            if cached_att is not None and isinstance(cached_att.vision_analysis, dict):
+                cached_analysis = cached_att.vision_analysis
+        if cached_analysis is not None:
             cached_name = str(
-                cached_att.vision_analysis.get('detected_dish_name') or ''
+                cached_analysis.get('detected_dish_name') or ''
             ).strip()
             if cached_name:
                 detected_dish_name = cached_name
             if not detected_keywords and isinstance(
-                cached_att.vision_analysis.get('detected_keywords'), list
+                cached_analysis.get('detected_keywords'), list
             ):
                 detected_keywords = [
                     str(k).strip()
-                    for k in cached_att.vision_analysis['detected_keywords']
+                    for k in cached_analysis['detected_keywords']
                     if isinstance(k, str) and k.strip()
                 ]
 
-    matched_dish, candidate_dishes, ambiguous = _match_dishes_for_vision(
+    matched_dish, candidate_dishes, ambiguous, unavailable_exact = _match_dishes_for_vision(
         detected_dish_name,
         detected_keywords,
     )
     serialized_candidates = [serialize_dish_for_agent(d) for d in candidate_dishes]
     serialized_dish = (
         serialize_dish_for_agent(matched_dish)
-        if matched_dish is not None and not ambiguous
+        if matched_dish is not None and not ambiguous and not unavailable_exact
         else None
     )
 
@@ -1215,6 +1280,7 @@ def _handle_recognize_dish_from_attachment(
     can_auto_add = bool(
         matched_dish is not None
         and not ambiguous
+        and not unavailable_exact
         and confidence >= VISION_AUTO_ADD_CONFIDENCE_THRESHOLD
         and user_wants_to_order
         and not has_conflicting_options
@@ -1295,6 +1361,23 @@ def _handle_recognize_dish_from_attachment(
         'auto_added': False,
     }
     attachment.save(update_fields=['vision_analysis'])
+
+    if unavailable_exact:
+        return {
+            'matched': False,
+            'auto_added': False,
+            'ambiguous': False,
+            'confidence': confidence,
+            'dish': None,
+            'candidates': serialized_candidates,
+            'upsell_candidates': [],
+            'message': (
+                'На жаль, ця страва зараз у стоп-листі (недоступна). '
+                'Запропонуйте клієнту доступні альтернативи та запитайте підтвердження.'
+                if serialized_candidates
+                else 'На жаль, ця страва зараз недоступна (у стоп-листі).'
+            ),
+        }
 
     if not candidate_dishes:
         return {
