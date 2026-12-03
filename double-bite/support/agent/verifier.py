@@ -51,12 +51,33 @@ _QTY_MULTIPLIER_RE = re.compile(
     re.IGNORECASE,
 )
 _NON_DISH_PRICE_TAIL_RE = re.compile(
-    r'(?:разом|загальн\w*|загалом|сума|всього|до\s+сплати|у\s+кошику|в\s+кошику|'
-    r'в\s+корзине|доставк\w*|безкоштовн\w*|мінімальн\w*|порог\w*|'
-    r'знижк\w*|скидк\w*|економ\w*|мінус|минус|minus|'
-    r'від|от|до|понад|total|subtotal|delivery|minimum|discount|saving|from)'
-    r'(?:\s+(?:у\s+розмірі|на\s+суму|на|до|від|от|близько|складає|становить|є|is|of))?'
+    r'(?:'
+    r'(?:доставк\w*|delivery|поріг|порог\w*|threshold|бюджет\w*|budget|'
+    r'мінімальн\w*\s+(?:сума|суми|суму|замовленн\w*|заказ\w*|поріг|порог\w*)|'
+    r'minimum\s+(?:order|amount))'
+    r'(?:\s+(?:замовленн\w*|заказ\w*|сума|суми|суму|коштує|складає|становить|'
+    r'у\s+розмірі|на\s+суму|на|до|від|от|понад|близько|є|залишил\w*|бракує|is|of|from|up\s+to|over))*'
+    r'|'
+    r'(?:замовленн\w*|заказ\w*|orders?)\s+'
+    r'(?:на\s+суму|від|от|понад|до|from|over|above)'
+    r'|'
+    r'(?<!зі\s)(?<!із\s)(?<!з\s)(?<!со\s)'
+    r'(?:акці(?:я|ї|ю)|знижк(?:а|и|у)|скидк(?:а|и|у)|promo\w*|discount)[^\n,;]{0,30}'
+    r'(?:від|от|понад|from|over|above)'
+    r'|'
+    r'(?:мінус|минус|minus|економ\w*|saving\w*|'
+    r'(?<!зі\s)(?<!із\s)(?<!з\s)(?<!со\s)(?<!with\s)(?<!with\sa\s)'
+    r'(?:знижк(?:а|у|и|і)|скидк(?:а|у|и|е)|discount))'
+    r'(?:\s+(?:у\s+розмірі|на\s+суму|на|складає|становить|є|is|of))?'
+    r'|'
+    r'(?:залишил\w*|бракує|не\s+вистачає|остал\w*|remaining)'
+    r'(?:\s+(?:до|на|ще|близько|only))?'
+    r')'
     r'[\s:—–\-]*$',
+    re.IGNORECASE,
+)
+_EXPLICIT_TOTAL_BETWEEN_RE = re.compile(
+    r'\b(?:разом|загалом|загальн\w*\s+сума|сума|всього|до\s+сплати|total|subtotal)\b',
     re.IGNORECASE,
 )
 _DISCOUNT_MENTION_IN_BETWEEN_RE = re.compile(
@@ -72,7 +93,7 @@ _PROMO_CODE_TOKEN_RE = re.compile(r'\b[A-Z][A-Z0-9_-]{2,19}\b')
 
 _DISCOUNT_PERCENT_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(
-        r'(?:знижк\w*|скидк\w*|discount|акці\w*)\s*(?:у\s+розмірі\s+|на\s+|до\s+)?[-–—]?\s*'
+        r'(?:знижк\w*|скидк\w*|discount|акці\w*)\s*(?:у\s+розмірі\s+|на\s+|до\s+)?[-–—:]?\s*'
         r'(?P<pct>\d+(?:[.,]\d{1,2})?)\s*%',
         re.IGNORECASE,
     ),
@@ -87,7 +108,9 @@ _DISCOUNT_PERCENT_PATTERNS: tuple[re.Pattern[str], ...] = (
 )
 _DISCOUNT_FIXED_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(
-        rf'(?:знижк\w*|скидк\w*|discount)\s*(?:у\s+розмірі\s+|на\s+)?[-–—]?\s*'
+        rf'(?<!зі\s)(?<!із\s)(?<!з\s)(?<!со\s)(?<!with\s)(?<!with\sa\s)'
+        rf'(?:знижк(?:а|у|и|і)|скидк(?:а|у|и|е)|discount)'
+        rf'\s*(?:у\s+розмірі\s+|на\s+суму\s+|на\s+|of\s+)?[-–—:]?\s*'
         rf'(?P<amt>{_NUM_PATTERN})\s*(?:грн\.?|грив\w*|₴|uah)(?![A-Za-zА-Яа-яІіЇїЄєҐґ0-9])',
         re.IGNORECASE,
     ),
@@ -130,16 +153,28 @@ _BLANKET_DISCOUNT_CLAIM_RE = re.compile(
     r'we\s+offer\s+a\s+discount|special\s+discount\s+applies)\b',
     re.IGNORECASE,
 )
-_DISCOUNT_CLAUSE_NEGATION_RE = re.compile(
-    r'(?:\b(?:немає|нема|нет|відсутн\w*)\s+(?:жодн\w*\s+|додатков\w*\s+|активн\w*\s+|діюч\w*\s+)?'
-    r'(?:зниж\w*|скид\w*|акці\w*|промо[\s-]?код\w*|купон\w*)|'
-    r'\b(?:зниж\w*|скид\w*|акці\w*|промо[\s-]?код\w*|купон\w*|promo\s*code|discount|coupon)\b'
-    r'[^\n,;—–]{0,35}\b(?:немає|нема|нет|не\s+діє|не\s+діють|не\s+активн\w*|неактивн\w*|'
+_CONTRAST_CLAUSE_SPLIT_RE = re.compile(
+    r'(?:;+|\b(?:але|проте|однак|зате|натомість|но|однако|but|however|instead)\b)',
+    re.IGNORECASE,
+)
+_DASH_CLAUSE_SPLIT_RE = re.compile(r'(?:[—–]+|\s+-\s+)')
+_LOCAL_BOUNDARY_RE = re.compile(r'(?:[,;—–]|\s-\s)')
+_LEADING_DASH_RE = re.compile(r'^\s*(?:[—–]+|-(?=\s))\s*')
+_LOCAL_DISCOUNT_NEG_PREFIX_RE = re.compile(
+    r'\b(?:немає|нема|нет|відсутн\w*|без|не\s+діє|не\s+діють|не\s+застосову\w*|'
+    r'no|not|without|(?:don[\'’ʼ]?t|do\s+not)\s+have)'
+    r'(?:\s+(?:у\s+нас|зараз|наразі|жодн\w*|ніяк\w*|додатков\w*|активн\w*|діюч\w*|any|an?))*\s*$',
+    re.IGNORECASE,
+)
+_LOCAL_DISCOUNT_NEG_SUFFIX_RE = re.compile(
+    r'\b(?:немає|нема|нет|не\s+діє|не\s+діють|не\s+активн\w*|неактивн\w*|'
     r'недійсн\w*|не\s+підтриму\w*|не\s+застосову\w*|не\s+передбачен\w*|відсутн\w*|'
     r'не\s+действу\w*|не\s+применя\w*|not\s+(?:available|active|valid)|'
-    r'doesn[\'’ʼ]?t\s+apply|expired)\b|'
-    r'\b(?:без\s+зниж\w*|без\s+скид\w*|no\s+(?:discount|promo|active|coupon)|'
-    r'(?:don[\'’ʼ]?t|do\s+not)\s+have\s+(?:any\s+|a\s+)?(?:discount|promo|coupon))\b)',
+    r'doesn[\'’ʼ]?t\s+apply|expired)\b',
+    re.IGNORECASE,
+)
+_PROMO_NOUN_RE = re.compile(
+    r'\b(?:зниж\w*|скид\w*|акці\w*|промо[\s-]?код\w*|купон\w*|promo\s*code|discount|coupon)\b',
     re.IGNORECASE,
 )
 _STRONG_CLAUSE_SPLIT_RE = re.compile(
@@ -441,9 +476,10 @@ class TurnFactLedger:
                         title=str(row.get('title') or ''),
                         price=row.get('unit_price'),
                     )
-            total_dec = _to_decimal(result.get('total_amount'))
-            if total_dec is not None:
-                self.cart_totals.add(total_dec)
+            for key in ('total_amount', 'subtotal_amount'):
+                amt_dec = _to_decimal(result.get(key))
+                if amt_dec is not None:
+                    self.cart_totals.add(amt_dec)
             return
 
         if tool_name == 'get_active_promotions':
@@ -460,9 +496,16 @@ class TurnFactLedger:
         if tool_name == 'prepare_or_create_chat_order':
             if result.get('status') == 'created' and result.get('order_number'):
                 self.order_created_number = str(result['order_number']).strip()
-                total_dec = _to_decimal(result.get('total_amount'))
-                if total_dec is not None:
-                    self.cart_totals.add(total_dec)
+                for key in ('total_amount', 'subtotal_amount'):
+                    amt_dec = _to_decimal(result.get(key))
+                    if amt_dec is not None:
+                        self.cart_totals.add(amt_dec)
+            return
+
+        if tool_name == 'check_order_status':
+            total_dec = _to_decimal(result.get('total_amount'))
+            if total_dec is not None:
+                self.cart_totals.add(total_dec)
 
 
 @dataclass(frozen=True)
@@ -683,18 +726,29 @@ def count_sentences(
     return len(split_sentences(text, known_titles=known_titles))
 
 
-def _collapse_bullet_list_text(text: str) -> str:
+def _collapse_bullet_list_text(
+    text: str,
+    *,
+    known_titles: Sequence[str] = (),
+) -> str:
     raw_lines = [line.strip() for line in text.replace('\r\n', '\n').split('\n') if line.strip()]
-    if len(raw_lines) < 2:
+    if not raw_lines:
         return text
-    bullet_lines = [m.group(1).strip() for line in raw_lines if (m := _BULLET_LINE_RE.match(line))]
-    if not bullet_lines:
+    bullet_indices = [
+        idx for idx, line in enumerate(raw_lines) if _BULLET_LINE_RE.match(line)
+    ]
+    if not bullet_indices:
         return text
 
-    non_bullets = [line for line in raw_lines if not _BULLET_LINE_RE.match(line)]
+    bullet_lines: list[str] = []
+    for idx in bullet_indices:
+        match = _BULLET_LINE_RE.match(raw_lines[idx])
+        if match is not None:
+            bullet_lines.append(match.group(1).strip())
+
     compact_items: list[str] = []
     for item in bullet_lines[:3]:
-        item_parts = _split_segment_sentences(item)
+        item_parts = _split_segment_sentences(item, known_titles=known_titles)
         flattened = ', '.join(part.rstrip('.!?;, ') for part in item_parts if part.rstrip('.!?;, '))
         if flattened:
             compact_items.append(flattened)
@@ -702,18 +756,28 @@ def _collapse_bullet_list_text(text: str) -> str:
         return text
     items_joined = '; '.join(compact_items)
 
-    if non_bullets and non_bullets[0].endswith(':'):
-        lead = non_bullets[0]
-        first_sentence = f'{lead} {items_joined}.'
-        extra_tail = [line for line in non_bullets[1:] if line]
-        if extra_tail:
-            return f'{first_sentence} {extra_tail[-1]}'
-        return first_sentence
+    first_bullet_idx = bullet_indices[0]
+    before_bullets = [
+        raw_lines[i] for i in range(first_bullet_idx) if i not in bullet_indices
+    ]
+    after_bullets = [
+        raw_lines[i] for i in range(first_bullet_idx + 1, len(raw_lines)) if i not in bullet_indices
+    ]
+
+    if before_bullets and before_bullets[-1].endswith(':'):
+        lead = before_bullets[-1]
+        prefix_parts = before_bullets[:-1]
+        list_sentence = f'{lead} {items_joined}.'
+        parts = [*prefix_parts, list_sentence]
+        if after_bullets:
+            parts.append(after_bullets[-1])
+        return ' '.join(parts)
 
     summary_sentence = f'{items_joined}.'
-    if non_bullets:
-        return f'{non_bullets[0]} {summary_sentence}'
-    return summary_sentence
+    parts = [*before_bullets, summary_sentence]
+    if after_bullets:
+        parts.append(after_bullets[-1])
+    return ' '.join(parts)
 
 
 def _sentence_priority(sentence: str, idx: int, important_titles_cf: Sequence[str]) -> tuple[int, int]:
@@ -745,7 +809,7 @@ def compress_to_max_sentences(
     if len(sentences) <= limit:
         return cleaned
 
-    collapsed = _collapse_bullet_list_text(cleaned)
+    collapsed = _collapse_bullet_list_text(cleaned, known_titles=important_titles)
     if collapsed != cleaned:
         collapsed_sentences = split_sentences(collapsed, known_titles=important_titles)
         if 1 <= len(collapsed_sentences) <= limit:
@@ -1037,13 +1101,9 @@ def _check_and_fix_prices(
         is_last_available_in_sentence = bool(
             sent_available_spans and sent_available_spans[-1] == span
         )
-        sentence_dish_sum: Decimal | None = None
-        if (
-            len(sent_available_spans) >= 2
-            and is_last_available_in_sentence
-            and (sent_start, sentence_end) not in sentence_had_individual_price
-        ):
-            sentence_dish_sum = sum(
+        all_dishes_sum: Decimal | None = None
+        if len(sent_available_spans) >= 2 and is_last_available_in_sentence:
+            all_dishes_sum = sum(
                 (sp.expected_price for sp in sent_available_spans if sp.expected_price is not None),
                 Decimal('0.00'),
             ).quantize(_CENT, rounding=ROUND_HALF_UP)
@@ -1085,9 +1145,32 @@ def _check_and_fix_prices(
                     sentence_had_individual_price.add((sent_start, sentence_end))
                 continue
 
-            if sentence_dish_sum is not None and mentioned_dec == sentence_dish_sum:
-                claimed_price_ranges.append((abs_start, abs_end))
-                continue
+            is_explicit_total_between = bool(_EXPLICIT_TOTAL_BETWEEN_RE.search(between))
+            can_be_sentence_sum = all_dishes_sum is not None and (
+                (sent_start, sentence_end) not in sentence_had_individual_price
+                or is_explicit_total_between
+            )
+            if can_be_sentence_sum and all_dishes_sum is not None:
+                allowed_sums = {all_dishes_sum}
+                if _DISCOUNT_MENTION_IN_BETWEEN_RE.search(between):
+                    for pct in allowed_percents:
+                        allowed_sums.add(
+                            (all_dishes_sum * (Decimal('100') - pct) / Decimal('100')).quantize(
+                                _CENT, rounding=ROUND_HALF_UP
+                            )
+                        )
+                    for fixed_amt in allowed_fixed:
+                        allowed_sums.add(
+                            max(
+                                Decimal('0.00'),
+                                (all_dishes_sum - fixed_amt).quantize(
+                                    _CENT, rounding=ROUND_HALF_UP
+                                ),
+                            )
+                        )
+                if mentioned_dec in allowed_sums:
+                    claimed_price_ranges.append((abs_start, abs_end))
+                    continue
 
             sentence_prefix = text[sent_start:abs_start]
             if mentioned_dec in ledger.cart_totals and _CART_OR_TOTAL_PREFIX_RE.search(
@@ -1100,8 +1183,9 @@ def _check_and_fix_prices(
             if not is_last_available_in_sentence:
                 sentence_had_individual_price.add((sent_start, sentence_end))
             replacement_target = (
-                sentence_dish_sum
-                if sentence_dish_sum is not None
+                all_dishes_sum
+                if can_be_sentence_sum
+                and all_dishes_sum is not None
                 and _CART_OR_TOTAL_PREFIX_RE.search(sentence_prefix)
                 else expected_price
             )
@@ -1125,6 +1209,34 @@ def _split_strong_clauses(sentence: str) -> list[str]:
     return [part.strip() for part in _STRONG_CLAUSE_SPLIT_RE.split(sentence) if part.strip()]
 
 
+def _split_contrast_clauses(sentence: str) -> list[str]:
+    return [part.strip() for part in _CONTRAST_CLAUSE_SPLIT_RE.split(sentence) if part.strip()]
+
+
+def _is_discount_match_negated(clause: str, start: int, end: int) -> bool:
+    before_raw = clause[:start]
+    last_boundary_end = 0
+    for b_match in _LOCAL_BOUNDARY_RE.finditer(before_raw):
+        last_boundary_end = b_match.end()
+    local_before = before_raw[last_boundary_end:][-60:]
+    if _LOCAL_DISCOUNT_NEG_PREFIX_RE.search(local_before):
+        return True
+
+    after_raw = clause[end : end + 50]
+    after_trimmed = _LEADING_DASH_RE.sub('', after_raw, count=1)
+    cut_match = _LOCAL_BOUNDARY_RE.search(after_trimmed)
+    local_after = (
+        after_trimmed[: cut_match.start()] if cut_match is not None else after_trimmed
+    )
+    neg_match = _LOCAL_DISCOUNT_NEG_SUFFIX_RE.search(local_after)
+    if neg_match is not None:
+        between_match_and_neg = local_after[: neg_match.start()]
+        if not _PROMO_NOUN_RE.search(between_match_and_neg):
+            return True
+
+    return False
+
+
 def _check_sentence_discounts(
     sentence: str,
     allowed_percents: set[Decimal],
@@ -1135,13 +1247,12 @@ def _check_sentence_discounts(
     found: list[str] = []
     active_promos_joined_cf = ' '.join(active_promos).casefold()
 
-    for clause in _split_strong_clauses(sentence):
-        if _DISCOUNT_CLAUSE_NEGATION_RE.search(clause):
-            continue
-
+    for clause in _split_contrast_clauses(sentence):
         clause_found: list[str] = []
         for pattern in _DISCOUNT_PERCENT_PATTERNS:
             for match in pattern.finditer(clause):
+                if _is_discount_match_negated(clause, match.start(), match.end()):
+                    continue
                 pct_dec = _to_decimal(match.group('pct'))
                 if pct_dec is not None and pct_dec > Decimal('0.00') and pct_dec not in allowed_percents:
                     pct_label = format(pct_dec, 'f').rstrip('0').rstrip('.')
@@ -1151,6 +1262,8 @@ def _check_sentence_discounts(
 
         for pattern in _DISCOUNT_FIXED_PATTERNS:
             for match in pattern.finditer(clause):
+                if _is_discount_match_negated(clause, match.start(), match.end()):
+                    continue
                 amt_dec = _to_decimal(match.group('amt'))
                 if amt_dec is not None and amt_dec > Decimal('0.00') and amt_dec not in allowed_fixed:
                     tag = f'invalid_discount:fixed:{amt_dec:.2f}'
@@ -1158,6 +1271,8 @@ def _check_sentence_discounts(
                         clause_found.append(tag)
 
         for match in _PROMO_CODE_MENTION_RE.finditer(clause):
+            if _is_discount_match_negated(clause, match.start(), match.end()):
+                continue
             code = match.group('code').strip('.,!?:;»"\'()')
             if not code or code.casefold() in _PROMO_CODE_STOPWORDS:
                 continue
@@ -1171,9 +1286,11 @@ def _check_sentence_discounts(
             and not active_promos
             and not allowed_percents
             and not allowed_fixed
-            and _BLANKET_DISCOUNT_CLAIM_RE.search(clause)
         ):
-            clause_found.append('invalid_discount:no_active_promos')
+            for match in _BLANKET_DISCOUNT_CLAIM_RE.finditer(clause):
+                if not _is_discount_match_negated(clause, match.start(), match.end()):
+                    clause_found.append('invalid_discount:no_active_promos')
+                    break
 
         for tag in clause_found:
             if tag not in found:
@@ -1182,23 +1299,72 @@ def _check_sentence_discounts(
     return found
 
 
+def _split_stoplist_subclauses(
+    clause: str,
+    ledger: TurnFactLedger,
+) -> list[str]:
+    parts = [part.strip() for part in _DASH_CLAUSE_SPLIT_RE.split(clause) if part.strip()]
+    if len(parts) <= 1:
+        return [clause]
+
+    merged: list[str] = [parts[0]]
+    for part in parts[1:]:
+        prev = merged[-1]
+        prev_has_unavail = bool(_UNAVAILABLE_STATEMENT_RE.search(prev))
+        part_has_dish = bool(
+            _find_dish_title_spans(
+                part,
+                ledger.fetched_titles,
+                ledger.unavailable_titles,
+            )
+        )
+        if prev_has_unavail or part_has_dish:
+            merged.append(part)
+        else:
+            merged[-1] = f'{prev} — {part}'
+    return merged
+
+
 def _check_sentence_stoplist(
     sentence: str,
     ledger: TurnFactLedger,
 ) -> list[str]:
     bad_titles: list[str] = []
-    for clause in _split_strong_clauses(sentence):
-        if _UNAVAILABLE_STATEMENT_RE.search(clause):
-            continue
-        clause_spans = _find_dish_title_spans(
-            clause,
-            ledger.fetched_titles,
-            ledger.unavailable_titles,
-        )
-        for sp in clause_spans:
-            if not sp.is_available and sp.canonical_title not in bad_titles:
-                bad_titles.append(sp.canonical_title)
+    for contrast_clause in _split_contrast_clauses(sentence):
+        for clause in _split_stoplist_subclauses(contrast_clause, ledger):
+            if _UNAVAILABLE_STATEMENT_RE.search(clause):
+                continue
+            clause_spans = _find_dish_title_spans(
+                clause,
+                ledger.fetched_titles,
+                ledger.unavailable_titles,
+            )
+            for sp in clause_spans:
+                if not sp.is_available and sp.canonical_title not in bad_titles:
+                    bad_titles.append(sp.canonical_title)
     return bad_titles
+
+
+def _drop_dangling_headers(
+    kept_entries: list[tuple[int, str]],
+    total_sentences: int,
+) -> list[str]:
+    if not kept_entries or len(kept_entries) == total_sentences:
+        return [sent for _, sent in kept_entries]
+
+    filtered: list[tuple[int, str]] = []
+    for pos, (orig_idx, sent) in enumerate(kept_entries):
+        if sent.rstrip().endswith(':'):
+            next_orig_idx = (
+                kept_entries[pos + 1][0] if pos + 1 < len(kept_entries) else total_sentences
+            )
+            next_sent = kept_entries[pos + 1][1] if pos + 1 < len(kept_entries) else ''
+            had_dropped_after = next_orig_idx > orig_idx + 1
+            next_is_bullet = bool(next_sent and _BULLET_LINE_RE.match(next_sent))
+            if had_dropped_after and not next_is_bullet:
+                continue
+        filtered.append((orig_idx, sent))
+    return [sent for _, sent in filtered]
 
 
 def _check_sentence_action_claims(
@@ -1289,13 +1455,13 @@ class ResponseVerifier:
         raw_sentences = split_sentences(raw, known_titles=known_titles)
         working_sentences = split_sentences(working_text, known_titles=known_titles)
 
-        safe_sentences: list[str] = []
+        kept_entries: list[tuple[int, str]] = []
         removed_stoplist_titles: list[str] = []
         had_discount_violation = False
         had_cart_violation = False
         had_order_violation = False
 
-        for sentence in working_sentences:
+        for idx, sentence in enumerate(working_sentences):
             sent_violations: list[str] = []
 
             discount_issues = _check_sentence_discounts(
@@ -1330,7 +1496,7 @@ class ResponseVerifier:
             if sent_violations:
                 all_violations.extend(sent_violations)
             else:
-                safe_sentences.append(sentence)
+                kept_entries.append((idx, sentence))
 
         if len(raw_sentences) > effective_max:
             all_violations.append(
@@ -1346,7 +1512,9 @@ class ResponseVerifier:
                 sentence_count=len(raw_sentences),
             )
 
-        if len(safe_sentences) == len(working_sentences):
+        safe_sentences = _drop_dangling_headers(kept_entries, len(working_sentences))
+
+        if len(kept_entries) == len(working_sentences):
             rebuilt = working_text
         elif safe_sentences:
             has_bullets = any(_BULLET_LINE_RE.match(s) for s in safe_sentences)
@@ -1374,6 +1542,9 @@ class ResponseVerifier:
             )
         else:
             rebuilt = working_text
+
+        if any(_BULLET_LINE_RE.match(line.strip()) for line in rebuilt.splitlines() if line.strip()):
+            rebuilt = _collapse_bullet_list_text(rebuilt, known_titles=known_titles)
 
         sanitized = compress_to_max_sentences(
             rebuilt,
