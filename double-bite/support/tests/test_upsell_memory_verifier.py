@@ -14,6 +14,7 @@ from django.core.cache import cache
 from django.db import DatabaseError
 from django.template.loader import render_to_string
 from django.test import RequestFactory, SimpleTestCase, TestCase, override_settings
+from django.urls import reverse
 from django.utils import timezone
 from hypothesis import given
 from hypothesis import settings as hypothesis_settings
@@ -27,7 +28,10 @@ from menu.models import (
     PromoType,
     UpsellGroup,
 )
-from orders.middleware import GUEST_TOKEN_SESSION_KEY
+from orders.middleware import (
+    GUEST_TOKEN_SESSION_KEY,
+    PRE_LOGIN_GUEST_TOKEN_SESSION_KEY,
+)
 from orders.models import PaymentMethod
 from orders.services import CartService, OrderService
 
@@ -220,7 +224,8 @@ class Slice5PropertyBasedTests(SimpleTestCase):
         self.assertEqual(normalized[0]['role'], 'system')
         self.assertEqual(normalized[0]['content'], static_prefix)
         self.assertEqual(normalized[1]['role'], 'user')
-        if cleaned_summary:
+        self.assertNotIn('[КОНТЕКСТ ПОТОЧНОГО КЛІЄНТА]', normalized[0]['content'])
+        if cleaned_summary and cleaned_summary not in static_prefix:
             self.assertNotIn(cleaned_summary, normalized[0]['content'])
 
     @hypothesis_settings(max_examples=80, deadline=None)
@@ -760,6 +765,206 @@ class Slice5PropertyBasedTests(SimpleTestCase):
             summarized_up_to_msg_id=2,
         )
         self.assertEqual(trimmed_empty, [])
+
+    def test_verifier_price_clauses_dash_discounts_stoplist_and_bullet_sanitization(self) -> None:
+        empty_ledger = TurnFactLedger(
+            fetched_dishes={1: Decimal('245.00'), 2: Decimal('285.00')},
+            fetched_titles={
+                'Маргарита Неаполь': Decimal('245.00'),
+                'Пепероні Діавола': Decimal('285.00'),
+            },
+            active_promos=set(),
+            cart_mutated=False,
+            added_to_cart=False,
+            order_created_number=None,
+            unavailable_titles={'Трюфельна піца', 'Тірамісу'},
+            cart_totals=set(),
+        )
+
+        for distorted_case in (
+            'Маргарита Неаполь — всього 99 грн!',
+            'Маргарита Неаполь коштує від 99 грн.',
+            'Маргарита Неаполь коштує до 99 грн.',
+            'Маргарита Неаполь у кошику — 99 грн.',
+            'Маргарита Неаполь зі знижкою — 50 грн.',
+            'Маргарита Неаполь — зі знижкою 50 грн!',
+            'Маргарита Неаполь: всього за 99 грн.',
+        ):
+            res = ResponseVerifier.verify(distorted_case, empty_ledger, max_sentences=2)
+            self.assertFalse(res.passed, distorted_case)
+            self.assertTrue(
+                any(v.startswith('price_mismatch:Маргарита Неаполь:') for v in res.violations),
+                f'Expected price_mismatch for {distorted_case}, got {res.violations}',
+            )
+            self.assertIn('245.00', res.sanitized_text)
+            recheck = ResponseVerifier.verify(res.sanitized_text, empty_ledger, max_sentences=2)
+            self.assertTrue(recheck.passed, f'Recheck failed for {distorted_case}: {recheck}')
+
+        cart_ledger = TurnFactLedger(
+            fetched_dishes={1: Decimal('245.00'), 2: Decimal('285.00')},
+            fetched_titles={
+                'Маргарита Неаполь': Decimal('245.00'),
+                'Пепероні Діавола': Decimal('285.00'),
+            },
+            active_promos=set(),
+            cart_mutated=False,
+            added_to_cart=False,
+            unavailable_titles=set(),
+            cart_totals={Decimal('530.00')},
+        )
+        valid_cart_total = ResponseVerifier.verify(
+            'Маргарита Неаполь у кошику — 530.00 грн.',
+            cart_ledger,
+            max_sentences=2,
+        )
+        self.assertTrue(valid_cart_total.passed, valid_cart_total.violations)
+
+        wrong_cart_total = ResponseVerifier.verify(
+            'Маргарита Неаполь у кошику — 99 грн.',
+            cart_ledger,
+            max_sentences=2,
+        )
+        self.assertFalse(wrong_cart_total.passed)
+        self.assertTrue(
+            any(v.startswith('price_mismatch:Маргарита Неаполь:') for v in wrong_cart_total.violations)
+        )
+
+        promo_ledger = TurnFactLedger(
+            fetched_dishes={1: Decimal('245.00')},
+            fetched_titles={'Маргарита Неаполь': Decimal('245.00')},
+            active_promos={'Знижка 10% від 800 грн'},
+            active_promo_percents={Decimal('10.00')},
+            cart_mutated=False,
+            added_to_cart=False,
+            unavailable_titles=set(),
+        )
+        valid_discounted_dash = ResponseVerifier.verify(
+            'Маргарита Неаполь зі знижкою — 220.50 грн.',
+            promo_ledger,
+            max_sentences=2,
+        )
+        self.assertTrue(valid_discounted_dash.passed, valid_discounted_dash.violations)
+
+        valid_threshold_and_delivery = (
+            (empty_ledger, 'Маргарита Неаполь — 245.00 грн, доставка 65 грн.'),
+            (empty_ledger, 'Маргарита Неаполь (245.00 грн), безкоштовна доставка від 600 грн.'),
+            (empty_ledger, 'Маргарита Неаполь (245.00 грн), мінімальне замовлення від 200 грн.'),
+            (promo_ledger, 'Маргарита Неаполь (245.00 грн) — знижка 10% на замовлення від 800 грн.'),
+            (empty_ledger, 'Маргарита Неаполь — 245.00 грн і Пепероні Діавола — 285.00 грн, разом 530.00 грн.'),
+        )
+        for target_ledger, valid_text in valid_threshold_and_delivery:
+            res = ResponseVerifier.verify(valid_text, target_ledger, max_sentences=2)
+            self.assertTrue(res.passed, f'Unexpected violation for {valid_text}: {res.violations}')
+
+        bad_explicit_sum = ResponseVerifier.verify(
+            'Маргарита Неаполь — 245.00 грн і Пепероні Діавола — 285.00 грн, разом 999.00 грн.',
+            empty_ledger,
+            max_sentences=2,
+        )
+        self.assertFalse(bad_explicit_sum.passed)
+        self.assertIn('530.00 грн', bad_explicit_sum.sanitized_text)
+
+        for dash_discount in (
+            'Даруємо знижку — 50% на ваше замовлення!',
+            'Знижка — 100 грн на все!',
+            'Промокод — FREE50 діє сьогодні!',
+            'Знижка - 50% на все!',
+            'Знижки на доставку немає — знижка 50% діє на все.',
+            'Даруємо знижку 50% — промокод VIP50 не діє.',
+            'Без мінімального замовлення діє знижка 50%!',
+        ):
+            res = ResponseVerifier.verify(dash_discount, empty_ledger, max_sentences=2)
+            self.assertFalse(res.passed, dash_discount)
+            self.assertTrue(
+                any(
+                    v.startswith(('invalid_discount:', 'invalid_promo_code:'))
+                    for v in res.violations
+                ),
+                f'Expected discount violation for {dash_discount}, got {res.violations}',
+            )
+
+        self.assertTrue(
+            ResponseVerifier.verify('Промокод VIP50 — не діє.', empty_ledger, max_sentences=2).passed
+        )
+        self.assertTrue(
+            ResponseVerifier.verify(
+                'Трюфельна піца — зараз у стоп-листі.', empty_ledger, max_sentences=2
+            ).passed
+        )
+        self.assertTrue(
+            ResponseVerifier.verify(
+                'Трюфельна піца - тимчасово недоступна.', empty_ledger, max_sentences=2
+            ).passed
+        )
+        mixed_dash_stoplist = ResponseVerifier.verify(
+            'Тірамісу немає в наявності — спробуйте Трюфельна піца!',
+            empty_ledger,
+            max_sentences=2,
+        )
+        self.assertFalse(mixed_dash_stoplist.passed)
+        self.assertIn('stoplist_dish:Трюфельна піца', mixed_dash_stoplist.violations)
+
+        all_bullets_stoplist = ResponseVerifier.verify(
+            'Ось доступні піци:\n'
+            '- Трюфельна піца — 410.00 грн\n'
+            '- Тірамісу — 150.00 грн',
+            empty_ledger,
+            max_sentences=2,
+        )
+        self.assertFalse(all_bullets_stoplist.passed)
+        self.assertIn('stoplist_dish:Трюфельна піца', all_bullets_stoplist.violations)
+        self.assertIn('stoplist_dish:Тірамісу', all_bullets_stoplist.violations)
+        self.assertFalse(all_bullets_stoplist.sanitized_text.endswith(':'))
+        self.assertIn('недоступна', all_bullets_stoplist.sanitized_text)
+        self.assertTrue(
+            ResponseVerifier.verify(
+                all_bullets_stoplist.sanitized_text, empty_ledger, max_sentences=2
+            ).passed
+        )
+
+        one_bullet_left = ResponseVerifier.verify(
+            'Ось наші піци:\n'
+            '- Маргарита Неаполь — 245.00 грн\n'
+            '- Трюфельна піца — 410.00 грн',
+            empty_ledger,
+            max_sentences=2,
+        )
+        self.assertFalse(one_bullet_left.passed)
+        self.assertIn('stoplist_dish:Трюфельна піца', one_bullet_left.violations)
+        self.assertNotIn('\n- ', one_bullet_left.sanitized_text)
+        self.assertEqual(
+            one_bullet_left.sanitized_text,
+            'Ось наші піци: Маргарита Неаполь — 245.00 грн.',
+        )
+        self.assertEqual(one_bullet_left.sentence_count, 1)
+        self.assertTrue(
+            ResponseVerifier.verify(
+                one_bullet_left.sanitized_text, empty_ledger, max_sentences=2
+            ).passed
+        )
+
+        single_bullet_no_header = ResponseVerifier.verify(
+            '- Маргарита Неаполь — 245.00 грн\n'
+            '- Трюфельна піца — 410.00 грн',
+            empty_ledger,
+            max_sentences=2,
+        )
+        self.assertFalse(single_bullet_no_header.passed)
+        self.assertEqual(
+            single_bullet_no_header.sanitized_text,
+            'Маргарита Неаполь — 245.00 грн.',
+        )
+
+        all_bullets_discount = ResponseVerifier.verify(
+            'Наші акції:\n'
+            '- Знижка 50% на все\n'
+            '- Промокод FREE50',
+            empty_ledger,
+            max_sentences=2,
+        )
+        self.assertFalse(all_bullets_discount.passed)
+        self.assertFalse(all_bullets_discount.sanitized_text.endswith(':'))
+        self.assertIn('Актуальні ціни', all_bullets_discount.sanitized_text)
 
 
 class ProactiveUpsellMemoryAndVerifierIntegrationTests(TestCase):
@@ -1631,4 +1836,194 @@ class ProactiveUpsellMemoryAndVerifierIntegrationTests(TestCase):
             outcome = await compress_session_history_async(session, api_key='test-key')
         self.assertFalse(outcome.compressed)
         self.assertIn('db temporarily locked', outcome.error or '')
+
+    def test_ac52_guest_memory_merges_for_returning_user_with_active_session_and_without_guest_session(
+        self,
+    ) -> None:
+        existing_session = ChatSession.objects.create(user=self.user_a)
+        CustomerMemory.objects.create(
+            user=self.user_a,
+            dietary_restrictions=['no_nuts'],
+            preferred_name='Олена Коваленко',
+        )
+
+        guest_tok_1 = 'guest-pre-login-returning-1'
+        CustomerMemory.objects.create(
+            guest_token=guest_tok_1,
+            dietary_restrictions=['no_sesame'],
+            disliked_ingredients=['кінза'],
+            preferred_address='вул. Хрещатик, 99',
+            rolling_profile_summary='Гість просив без кунжуту',
+        )
+        req_returning = self._make_request(user=self.user_a)
+        req_returning.session[PRE_LOGIN_GUEST_TOKEN_SESSION_KEY] = guest_tok_1
+        req_returning.session.save()
+
+        resolved_session = ChatSessionService.get_or_create_active_session(req_returning)
+        self.assertEqual(resolved_session.pk, existing_session.pk)
+        merged_a = CustomerMemory.objects.get(user=self.user_a)
+        self.assertIn('no_nuts', merged_a.dietary_restrictions)
+        self.assertIn('no_sesame', merged_a.dietary_restrictions)
+        self.assertIn('кінза', merged_a.disliked_ingredients)
+        self.assertEqual(merged_a.preferred_name, 'Олена Коваленко')
+        self.assertEqual(merged_a.preferred_address, 'вул. Хрещатик, 99')
+        self.assertIn('без кунжуту', merged_a.rolling_profile_summary)
+        self.assertFalse(
+            CustomerMemory.objects.filter(
+                user__isnull=True, guest_token=guest_tok_1
+            ).exists()
+        )
+
+        guest_tok_2 = 'guest-pre-login-no-session-2'
+        CustomerMemory.objects.create(
+            guest_token=guest_tok_2,
+            dietary_restrictions=['vegan'],
+            preferred_email='guest_b@example.com',
+        )
+        req_no_guest_session = self._make_request(user=self.user_b)
+        req_no_guest_session.session[PRE_LOGIN_GUEST_TOKEN_SESSION_KEY] = guest_tok_2
+        req_no_guest_session.session.save()
+
+        created_b_session = ChatSessionService.get_or_create_active_session(
+            req_no_guest_session
+        )
+        self.assertEqual(created_b_session.user_id, self.user_b.pk)
+        merged_b = CustomerMemory.objects.get(user=self.user_b)
+        self.assertIn('vegan', merged_b.dietary_restrictions)
+        self.assertEqual(merged_b.preferred_email, 'guest_b@example.com')
+        self.assertFalse(
+            CustomerMemory.objects.filter(
+                user__isnull=True, guest_token=guest_tok_2
+            ).exists()
+        )
+
+        guest_tok_3 = 'guest-pre-login-attach-3'
+        guest_sess_3 = ChatSession.objects.create(guest_token=guest_tok_3)
+        CustomerMemory.objects.create(
+            guest_token=guest_tok_3,
+            dietary_restrictions=['no_lactose'],
+        )
+        req_attach = self._make_request(user=self.user_a)
+        req_attach.session[PRE_LOGIN_GUEST_TOKEN_SESSION_KEY] = guest_tok_3
+        req_attach.session.save()
+
+        attached = ChatSessionService.attach_guest_session_to_user(req_attach, guest_sess_3)
+        self.assertEqual(attached.pk, existing_session.pk)
+        merged_a.refresh_from_db()
+        self.assertIn('no_lactose', merged_a.dietary_restrictions)
+        self.assertFalse(
+            CustomerMemory.objects.filter(
+                user__isnull=True, guest_token=guest_tok_3
+            ).exists()
+        )
+
+    def test_ac52_login_merges_guest_memory_without_guest_cart_or_guest_chat_session(self) -> None:
+        ChatSession.objects.create(user=self.user_a)
+        guest_token = 'guest-http-login-merge-1'
+        CustomerMemory.objects.create(
+            guest_token=guest_token,
+            dietary_restrictions=['no_peanuts', 'pregnancy_safe'],
+            preferred_phone='+380501234567',
+            rolling_profile_summary='Гість перед входом обрав вегетаріанську піцу',
+        )
+
+        session = self.client.session
+        session[GUEST_TOKEN_SESSION_KEY] = guest_token
+        session.save()
+
+        response = self.client.post(
+            reverse('accounts:login'),
+            {'email': self.user_a.email, 'password': 'password123'},
+        )
+        self.assertEqual(response.status_code, 302)
+
+        mem_a = CustomerMemory.objects.filter(user=self.user_a).first()
+        self.assertIsNotNone(mem_a)
+        self.assertIn('no_peanuts', mem_a.dietary_restrictions)
+        self.assertIn('pregnancy_safe', mem_a.dietary_restrictions)
+        self.assertEqual(mem_a.preferred_phone, '+380501234567')
+        self.assertFalse(
+            CustomerMemory.objects.filter(
+                user__isnull=True, guest_token=guest_token
+            ).exists()
+        )
+
+    def test_ac52_reset_active_session_extracts_and_merges_guest_session_memory(self) -> None:
+        guest_token = 'guest-reset-merge-1'
+        guest_session = ChatSession.objects.create(guest_token=guest_token)
+        ChatMessage.objects.create(
+            session=guest_session,
+            role=MessageRole.USER,
+            source=MessageSource.WEB,
+            content='У мене алергія на сою',
+        )
+        req = self._make_request(user=self.user_b)
+        req.session[PRE_LOGIN_GUEST_TOKEN_SESSION_KEY] = guest_token
+        req.session.save()
+
+        with self.captureOnCommitCallbacks(execute=True):
+            ChatSessionService.reset_active_session(req)
+
+        mem_b = CustomerMemory.objects.filter(user=self.user_b).first()
+        self.assertIsNotNone(mem_b)
+        self.assertIn('no_soy', mem_b.dietary_restrictions)
+        self.assertFalse(
+            CustomerMemory.objects.filter(
+                user__isnull=True, guest_token=guest_token
+            ).exists()
+        )
+
+    def test_ac52_merge_guest_memory_recovers_from_concurrent_user_memory_creation(self) -> None:
+        guest_token = 'guest-race-merge-1'
+        CustomerMemory.objects.create(
+            guest_token=guest_token,
+            dietary_restrictions=['no_sesame'],
+            preferred_address='вул. Ярославів Вал, 5',
+        )
+        original_select_for_update = CustomerMemory.objects.select_for_update
+        injected = {'done': False}
+
+        class _RacyQuerySetProxy:
+            def __init__(self, qs):
+                self._qs = qs
+
+            def filter(self, *args, **kwargs):
+                if (
+                    not injected['done']
+                    and kwargs.get('user_id') == self.user_b_pk
+                ):
+                    injected['done'] = True
+                    CustomerMemory.objects.create(
+                        user=self.user_b_obj,
+                        dietary_restrictions=['no_nuts'],
+                        preferred_name='Максим Бондар',
+                    )
+                    return self._qs.none()
+                return self._qs.filter(*args, **kwargs)
+
+        _RacyQuerySetProxy.user_b_pk = self.user_b.pk
+        _RacyQuerySetProxy.user_b_obj = self.user_b
+
+        def _racy_select_for_update(*args, **kwargs):
+            return _RacyQuerySetProxy(original_select_for_update(*args, **kwargs))
+
+        with patch.object(
+            CustomerMemory.objects,
+            'select_for_update',
+            side_effect=_racy_select_for_update,
+        ):
+            merged = merge_guest_memory_to_user(self.user_b, guest_token)
+
+        self.assertTrue(injected['done'])
+        self.assertIsNotNone(merged)
+        self.assertIn('no_nuts', merged.dietary_restrictions)
+        self.assertIn('no_sesame', merged.dietary_restrictions)
+        self.assertEqual(merged.preferred_name, 'Максим Бондар')
+        self.assertEqual(merged.preferred_address, 'вул. Ярославів Вал, 5')
+        self.assertFalse(
+            CustomerMemory.objects.filter(
+                user__isnull=True, guest_token=guest_token
+            ).exists()
+        )
+
 
