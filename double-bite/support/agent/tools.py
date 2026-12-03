@@ -11,6 +11,7 @@ from menu.models import Dish, DishOption, UpsellGroup
 from menu.selectors import (
     filter_dishes,
     get_active_promotions_for_agent,
+    resolve_allergen_exclusion_filters,
     search_dishes_for_agent,
     serialize_dish_for_agent,
 )
@@ -24,10 +25,14 @@ from orders.exceptions import (
 from orders.services import CartService
 
 from support.media import user_can_access_attachment
+from support.memory import (
+    get_customer_memory,
+    parse_customer_dietary_profile,
+    reset_upsell_cycle_for_session,
+)
 from support.models import (
     ChatAttachment,
     ChatSession,
-    CustomerMemory,
     TicketReason,
 )
 from support.services import (
@@ -494,7 +499,10 @@ SUPPORT_AGENT_TOOLS: list[dict[str, Any]] = [
             'description': (
                 'Автономно додати страву та обраний модифікатор до кошика клієнта. '
                 'Обов’язково викликай цей інструмент, коли клієнт просить додати '
-                'будь-яку страву! Можна вказувати dish_id АБО назву страви dish_name.'
+                'будь-яку страву! Можна вказувати dish_id АБО назву страви dish_name. '
+                'При додаванні основної страви (upsell_group=main) може повернути '
+                '1–2 доступні кандидати допродажу в upsell_candidates (максимум '
+                'один раз за цикл замовлення).'
             ),
             'parameters': {
                 'type': 'object',
@@ -837,51 +845,7 @@ def _has_conflicting_options(options: list[DishOption]) -> bool:
     return variant_matches >= 2
 
 
-def _get_customer_dietary_restrictions(
-    session: ChatSession | None,
-) -> tuple[list[str], list[str], bool, bool, bool]:
-    if session is None:
-        return [], [], False, False, False
-    memory: CustomerMemory | None = None
-    if session.user_id is not None:
-        memory = CustomerMemory.objects.filter(user_id=session.user_id).first()
-    elif session.guest_token:
-        memory = CustomerMemory.objects.filter(
-            user__isnull=True,
-            guest_token=session.guest_token,
-        ).first()
-    if memory is None:
-        return [], [], False, False, False
-
-    exclude_allergens: list[str] = []
-    disliked_terms: list[str] = []
-    safe_for_pregnancy = False
-    is_vegan = False
-    is_vegetarian = False
-    if isinstance(memory.dietary_restrictions, list):
-        for raw in memory.dietary_restrictions:
-            restriction = str(raw or '').strip().lower()
-            if not restriction:
-                continue
-            if restriction in ('pregnancy_safe', 'pregnant', 'safe_for_pregnancy'):
-                safe_for_pregnancy = True
-            elif restriction == 'vegan':
-                is_vegan = True
-            elif restriction == 'vegetarian':
-                is_vegetarian = True
-            elif restriction.startswith('no_'):
-                exclude_allergens.append(restriction[3:])
-            else:
-                exclude_allergens.append(restriction)
-    if isinstance(memory.disliked_ingredients, list):
-        for raw_ing in memory.disliked_ingredients:
-            cleaned_ing = str(raw_ing or '').strip().casefold()
-            if cleaned_ing and cleaned_ing not in disliked_terms:
-                disliked_terms.append(cleaned_ing)
-    return exclude_allergens, disliked_terms, safe_for_pregnancy, is_vegan, is_vegetarian
-
-
-def _dish_contains_disliked_term(dish: Dish, disliked_terms: list[str]) -> bool:
+def _dish_contains_disliked_term(dish: Dish, disliked_terms: tuple[str, ...] | list[str]) -> bool:
     if not disliked_terms:
         return False
     haystack = ' '.join(
@@ -898,6 +862,17 @@ def _dish_contains_disliked_term(dish: Dish, disliked_terms: list[str]) -> bool:
     return any(term in haystack for term in disliked_terms)
 
 
+def _resolve_active_session(
+    request: HttpRequest | None,
+    session: ChatSession | None,
+) -> ChatSession | None:
+    if session is not None:
+        return session
+    if request is not None:
+        return ChatSessionService.get_active_session(request)
+    return None
+
+
 def _get_upsell_candidates(
     request: HttpRequest | None,
     session: ChatSession | None,
@@ -905,7 +880,11 @@ def _get_upsell_candidates(
     added_dish: Dish,
     limit: int = 2,
 ) -> list[dict[str, Any]]:
-    if session is not None and session.upsell_offered_in_order_cycle:
+    if added_dish.upsell_group != UpsellGroup.MAIN:
+        return []
+
+    effective_session = _resolve_active_session(request, session)
+    if effective_session is not None and effective_session.upsell_offered_in_order_cycle:
         return []
 
     cart_dish_ids: set[int] = {added_dish.id}
@@ -931,25 +910,33 @@ def _get_upsell_candidates(
     if not preferred_groups:
         return []
 
-    (
-        exclude_allergens,
-        disliked_terms,
-        safe_for_pregnancy,
-        is_vegan,
-        is_vegetarian,
-    ) = _get_customer_dietary_restrictions(session)
+    memory = get_customer_memory(session=effective_session, request=request)
+    profile = parse_customer_dietary_profile(memory)
     qs = filter_dishes(
-        exclude_allergens=exclude_allergens or None,
-        safe_for_pregnancy=True if safe_for_pregnancy else None,
-        is_vegan=True if is_vegan else None,
-        is_vegetarian=True if is_vegetarian else None,
+        exclude_allergens=list(profile.exclude_allergens) or None,
+        safe_for_pregnancy=True if profile.safe_for_pregnancy else None,
+        is_vegan=True if profile.is_vegan else None,
+        is_vegetarian=True if profile.is_vegetarian else None,
+        is_spicy=False if profile.exclude_spicy else None,
         only_available=True,
     ).filter(upsell_group__in=preferred_groups).exclude(id__in=cart_dish_ids)
+    if profile.exclude_raw_fish:
+        qs = qs.filter(contains_raw_fish=False)
 
+    _excluded_codes, allergen_text_terms = resolve_allergen_exclusion_filters(
+        profile.exclude_allergens
+    )
     candidates_by_group: dict[str, list[Dish]] = {g: [] for g in preferred_groups}
     for dish in qs.order_by('price', 'id'):
-        if _dish_contains_disliked_term(dish, disliked_terms):
+        if _dish_contains_disliked_term(dish, profile.disliked_ingredients):
             continue
+        if allergen_text_terms:
+            ingredients_cf = dish.ingredients.casefold()
+            if any(
+                term in ingredients_cf and f'без {term}' not in ingredients_cf
+                for term in allergen_text_terms
+            ):
+                continue
         if dish.upsell_group in candidates_by_group:
             candidates_by_group[dish.upsell_group].append(dish)
 
@@ -965,12 +952,14 @@ def _get_upsell_candidates(
                     picked.append(dish)
                     picked_ids.add(dish.id)
 
-    if session is not None and picked:
+    if effective_session is not None and picked:
         updated = ChatSession.objects.filter(
-            pk=session.pk,
+            pk=effective_session.pk,
             upsell_offered_in_order_cycle=False,
         ).update(upsell_offered_in_order_cycle=True)
-        session.upsell_offered_in_order_cycle = True
+        effective_session.upsell_offered_in_order_cycle = True
+        if session is not None and session is not effective_session:
+            session.upsell_offered_in_order_cycle = True
         if updated == 0:
             return []
 
@@ -1541,6 +1530,7 @@ def _handle_escalate_to_operator(
 def _handle_add_to_cart(
     arguments: dict[str, Any],
     request: HttpRequest | None,
+    session: ChatSession | None = None,
 ) -> dict[str, Any]:
     if request is None:
         return {'error': 'Неможливо оновити кошик: сесія не знайдена.'}
@@ -1594,6 +1584,11 @@ def _handle_add_to_cart(
         cart = CartService.get_cart(request)
         total_amount = float(cart.total_amount) if cart else 0.0
         items_count = CartService.get_items_count(request)
+        upsell_candidates = _get_upsell_candidates(
+            request,
+            session,
+            added_dish=dish,
+        )
 
         return {
             'success': True,
@@ -1605,6 +1600,7 @@ def _handle_add_to_cart(
             'unit_price': float(item.unit_price),
             'total_amount': total_amount,
             'cart_items_count': items_count,
+            'upsell_candidates': upsell_candidates,
             'message': (
                 f'Страву «{item.dish.title}» ({quantity} шт.) '
                 'успішно додано до кошика.'
@@ -1626,6 +1622,7 @@ def _handle_add_to_cart(
 def _handle_update_cart_quantity(
     arguments: dict[str, Any],
     request: HttpRequest | None,
+    session: ChatSession | None = None,
 ) -> dict[str, Any]:
     if request is None:
         return {
@@ -1687,6 +1684,11 @@ def _handle_update_cart_quantity(
     cart = CartService.get_cart(request)
     total_amount = float(cart.total_amount) if cart else 0.0
     items_count = CartService.get_items_count(request)
+    if items_count == 0:
+        effective_session = _resolve_active_session(request, session)
+        reset_upsell_cycle_for_session(effective_session)
+        if session is not None:
+            session.upsell_offered_in_order_cycle = False
 
     return {
         'success': True,
@@ -1704,6 +1706,7 @@ def _handle_update_cart_quantity(
 def _handle_remove_from_cart(
     arguments: dict[str, Any],
     request: HttpRequest | None,
+    session: ChatSession | None = None,
 ) -> dict[str, Any]:
     if request is None:
         return {
@@ -1737,6 +1740,11 @@ def _handle_remove_from_cart(
     cart = CartService.get_cart(request)
     total_amount = float(cart.total_amount) if cart else 0.0
     items_count = CartService.get_items_count(request)
+    if items_count == 0:
+        effective_session = _resolve_active_session(request, session)
+        reset_upsell_cycle_for_session(effective_session)
+        if session is not None:
+            session.upsell_offered_in_order_cycle = False
 
     return {
         'success': True,
@@ -1806,11 +1814,11 @@ def execute_agent_tool(
     if tool_name == 'escalate_to_operator':
         return _handle_escalate_to_operator(arguments, request, session)
     if tool_name == 'add_to_cart':
-        return _handle_add_to_cart(arguments, request)
+        return _handle_add_to_cart(arguments, request, session)
     if tool_name == 'update_cart_quantity':
-        return _handle_update_cart_quantity(arguments, request)
+        return _handle_update_cart_quantity(arguments, request, session)
     if tool_name == 'remove_from_cart':
-        return _handle_remove_from_cart(arguments, request)
+        return _handle_remove_from_cart(arguments, request, session)
     if tool_name == 'view_cart':
         return _handle_view_cart(request)
     return {'error': f'Невідомий інструмент: {tool_name}'}

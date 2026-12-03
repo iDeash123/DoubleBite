@@ -511,6 +511,9 @@ class CartService:
         if cart:
             cls._invalidate_cart_cache(request)
             cart.items.all().delete()
+        from support.memory import reset_upsell_cycle_for_request
+
+        reset_upsell_cycle_for_request(request)
 
     @classmethod
     def merge_guest_cart(cls, request: HttpRequest, user: Any) -> None:
@@ -1185,6 +1188,11 @@ class OrderService:
                 locked_cart.items.all().delete()
                 CartService._invalidate_cart_cache(request)
 
+                from support.memory import (
+                    reset_upsell_cycle_for_owner,
+                    update_customer_memory_from_order,
+                )
+
                 from orders.emails import send_order_confirmation_email
 
                 host = request.get_host() if request else None
@@ -1195,6 +1203,12 @@ class OrderService:
                     domain=host,
                     protocol=proto,
                 )
+                schedule_on_commit(
+                    reset_upsell_cycle_for_owner,
+                    user_id=user.pk if user is not None else None,
+                    guest_token=guest_token,
+                )
+                schedule_on_commit(update_customer_memory_from_order, order.pk)
 
         if stale_only_deleted:
             raise DishUnavailableError('У вашому кошику немає доступних для замовлення страв.')

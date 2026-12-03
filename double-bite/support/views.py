@@ -156,16 +156,17 @@ def _save_message(
 
 def _get_history(session_uuid: Any) -> list[dict[str, Any]]:
     session = ChatSession.objects.get(session_uuid=session_uuid)
+    qs = session.messages.filter(
+        role__in=[
+            MessageRole.USER,
+            MessageRole.ASSISTANT,
+            MessageRole.OPERATOR,
+        ],
+    )
+    if session.summarized_up_to_msg_id:
+        qs = qs.filter(id__gt=session.summarized_up_to_msg_id)
     msgs = list(
-        session.messages.filter(
-            role__in=[
-                MessageRole.USER,
-                MessageRole.ASSISTANT,
-                MessageRole.OPERATOR,
-            ],
-        )
-        .prefetch_related('attachments')
-        .order_by('-created_at', '-id')[:20]
+        qs.prefetch_related('attachments').order_by('-created_at', '-id')[:20]
     )
     msgs.reverse()
 
@@ -181,7 +182,7 @@ def _get_history(session_uuid: Any) -> list[dict[str, Any]]:
         content = m.content
         if m.role == MessageRole.OPERATOR:
             content = f'{OPERATOR_HISTORY_PREFIX}{content}'
-        entry: dict[str, Any] = {'role': m.role, 'content': content}
+        entry: dict[str, Any] = {'id': m.id, 'role': m.role, 'content': content}
         att_list = list(m.attachments.all())
         if att_list:
             include_bytes = idx in trailing_user_indices

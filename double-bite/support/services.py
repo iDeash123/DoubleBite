@@ -446,11 +446,16 @@ class ChatSessionService:
 
             try:
                 with transaction.atomic():
+                    old_guest_token = locked_guest.guest_token
                     locked_guest.user = user
                     locked_guest.guest_token = ''
                     locked_guest.save(
                         update_fields=['user', 'guest_token', 'updated_at']
                     )
+                    if old_guest_token:
+                        from support.memory import merge_guest_memory_to_user
+
+                        schedule_on_commit(merge_guest_memory_to_user, user, old_guest_token)
                     _sync_session_attrs(session, locked_guest)
                     return locked_guest
             except IntegrityError:
@@ -490,11 +495,18 @@ class ChatSessionService:
                     if guest_session is not None:
                         try:
                             with transaction.atomic():
+                                old_guest_token = guest_session.guest_token
                                 guest_session.user = user
                                 guest_session.guest_token = ''
                                 guest_session.save(
                                     update_fields=['user', 'guest_token', 'updated_at']
                                 )
+                                if old_guest_token:
+                                    from support.memory import merge_guest_memory_to_user
+
+                                    schedule_on_commit(
+                                        merge_guest_memory_to_user, user, old_guest_token
+                                    )
                                 return guest_session
                         except IntegrityError:
                             existing = (
@@ -661,7 +673,13 @@ class ChatSessionService:
                             closed_ticket.id,
                             outcome='client_reset',
                         )
+                from support.memory import update_customer_memory_from_session
+
                 for old_session in locked_sessions:
+                    schedule_on_commit(
+                        update_customer_memory_from_session,
+                        old_session.session_uuid,
+                    )
                     schedule_on_commit(
                         publish_session_event,
                         old_session.session_uuid,
@@ -740,7 +758,13 @@ class ChatSessionService:
                         closed_ticket.id,
                         outcome='client_reset',
                     )
+            from support.memory import update_customer_memory_from_session
+
             for old_session in locked_sessions:
+                schedule_on_commit(
+                    update_customer_memory_from_session,
+                    old_session.session_uuid,
+                )
                 schedule_on_commit(
                     publish_session_event,
                     old_session.session_uuid,
@@ -2016,6 +2040,12 @@ class SupportDeskService:
                 ]
             )
             _sync_session_attrs(session, locked_session)
+            from support.memory import update_customer_memory_from_session
+
+            schedule_on_commit(
+                update_customer_memory_from_session,
+                locked_session.session_uuid,
+            )
             schedule_on_commit(
                 publish_session_event,
                 locked_session.session_uuid,
