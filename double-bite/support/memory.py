@@ -118,12 +118,46 @@ _NO_RAW_FISH_RE = re.compile(
     r'без\s+сырой\s+рыб\w*|не\s+ем\s+сыр\w*\s+рыб\w*|no\s+raw\s+fish)\b',
     re.IGNORECASE,
 )
+_PREF_CLAUSE_SPLIT_RE = re.compile(
+    r'(?:[.!?\n;—–]+|\b(?:але|проте|однак|зате|но|однако|but|however)\b)',
+    re.IGNORECASE,
+)
+_PREF_NEGATION_BEFORE_RE = re.compile(
+    r'(?:^|[\s,(])\s*(?:немає|нема|нет|не|без|відсутн\w*|жодн\w*|ніяк\w*|'
+    r'no|not|without|never|don[\'’ʼ]?t\s+have|do\s+not\s+have)\s*$',
+    re.IGNORECASE,
+)
+_PREF_NEGATION_IN_PREFIX_RE = re.compile(
+    r'\b(?:немає|нема|нет|відсутн\w*|жодної|ніякої|без\s+алергі\w*|'
+    r'no\s+(?:allergy|allergies|intolerance)|not\s+allergic|'
+    r'(?:don[\'’ʼ]?t|do\s+not)\s+have\s+(?:any\s+|an?\s+)?(?:allergy|allergies|intolerance))\b',
+    re.IGNORECASE,
+)
 _LIST_ITEM_SPLIT_RE = re.compile(r'\s*(?:,|;|/|\s+(?:та|і|й|и|або|или|and|or)\s+)\s*', re.IGNORECASE)
 _CLAUSE_BREAK_RE = re.compile(
     r'\b(?:але|проте|однак|додай|покажи|порадь|хочу|замовлю|візьму|будь\s+ласка|but|please)\b',
     re.IGNORECASE,
 )
 _CLEAN_TERM_STRIP = ' .,!?:;()[]{}"\'«»—–-'
+_NON_FOOD_DISLIKE_PREFIXES: tuple[str, ...] = (
+    'дзвінк',
+    'звонк',
+    'домофон',
+    'прибор',
+    'сервет',
+    'салфет',
+    'здач',
+    'сдач',
+    'пакет',
+    'курʼєр',
+    "кур'єр",
+    'кур’єр',
+    'курьер',
+    'доставк',
+    'оплат',
+    'алергі',
+    'аллерги',
+)
 _DISLIKE_STOPWORDS = frozenset({
     'це',
     'то',
@@ -145,6 +179,19 @@ _DISLIKE_STOPWORDS = frozenset({
     'їсти',
     'пити',
     'брати',
+    'дзвінка',
+    'дзвінків',
+    'домофон',
+    'домофона',
+    'приборів',
+    'серветок',
+    'здачі',
+    'проблем',
+    'питань',
+    'алергії',
+    'алергій',
+    'різниці',
+    'нічого',
 })
 
 
@@ -301,13 +348,11 @@ def trim_history_after_compression(
         return items
     has_ids = any(_extract_msg_id(m) is not None for m in items)
     if has_ids:
-        filtered = [
+        return [
             m
             for m in items
             if (_extract_msg_id(m) is None or int(_extract_msg_id(m) or 0) > summarized_up_to_msg_id)
         ]
-        if filtered:
-            return filtered
     effective_keep = max(1, int(keep_raw_count))
     return items[-effective_keep:]
 
@@ -445,6 +490,13 @@ def _split_preference_clause(raw_clause: str) -> list[str]:
     return items
 
 
+def _is_negated_preference_match(clause: str, match_start: int) -> bool:
+    prefix = clause[:match_start]
+    if _PREF_NEGATION_BEFORE_RE.search(prefix):
+        return True
+    return bool(_PREF_NEGATION_IN_PREFIX_RE.search(prefix))
+
+
 def extract_preferences_from_text(text: str) -> tuple[list[str], list[str]]:
     raw = str(text or '').strip()
     if not raw:
@@ -465,26 +517,44 @@ def extract_preferences_from_text(text: str) -> tuple[list[str], list[str]]:
             or len(cleaned) < 3
             or len(cleaned) > 40
             or cleaned in _DISLIKE_STOPWORDS
+            or any(
+                token.startswith(prefix)
+                for token in cleaned.split()
+                for prefix in _NON_FOOD_DISLIKE_PREFIXES
+            )
         ):
             return
         if cleaned not in disliked:
             disliked.append(cleaned)
 
-    if _PREGNANCY_SELF_RE.search(raw):
-        _add_restriction('pregnancy_safe')
-    if _VEGAN_SELF_RE.search(raw):
-        _add_restriction('vegan')
-    if _VEGETARIAN_SELF_RE.search(raw):
-        _add_restriction('vegetarian')
-    if _NO_SPICY_RE.search(raw):
-        _add_restriction('no_spicy')
-    if _NO_RAW_FISH_RE.search(raw):
-        _add_restriction('no_raw_fish')
+    clauses = [part.strip() for part in _PREF_CLAUSE_SPLIT_RE.split(raw) if part.strip()]
 
-    for pattern in (_ALLERGY_DECLARATION_RE, _EXPLICIT_NEG_RESTRICTION_RE):
-        for match in pattern.finditer(raw):
-            clause = match.group(1)
-            for item in _split_preference_clause(clause):
+    for clause in clauses:
+        preg_match = _PREGNANCY_SELF_RE.search(clause)
+        if preg_match is not None and not _is_negated_preference_match(clause, preg_match.start()):
+            _add_restriction('pregnancy_safe')
+
+        vegan_match = _VEGAN_SELF_RE.search(clause)
+        if vegan_match is not None and not _is_negated_preference_match(clause, vegan_match.start()):
+            _add_restriction('vegan')
+
+        veg_match = _VEGETARIAN_SELF_RE.search(clause)
+        if veg_match is not None and not _is_negated_preference_match(clause, veg_match.start()):
+            _add_restriction('vegetarian')
+
+        if _NO_SPICY_RE.search(clause):
+            _add_restriction('no_spicy')
+        if _NO_RAW_FISH_RE.search(clause):
+            _add_restriction('no_raw_fish')
+
+        has_positive_allergy = False
+        has_explicit_neg_restriction = False
+
+        for match in _ALLERGY_DECLARATION_RE.finditer(clause):
+            if _is_negated_preference_match(clause, match.start()):
+                continue
+            has_positive_allergy = True
+            for item in _split_preference_clause(match.group(1)):
                 lowered = item.casefold()
                 if any(lowered.startswith(p) for p in ('морепродукт', 'seafood')):
                     _add_restriction('no_crustaceans')
@@ -492,32 +562,51 @@ def extract_preferences_from_text(text: str) -> tuple[list[str], list[str]]:
                 code = resolve_allergen_code(item)
                 if code is not None:
                     _add_restriction(f'no_{code}')
-                elif pattern is _ALLERGY_DECLARATION_RE:
+                else:
                     _add_disliked(item)
 
-    for match in _DISLIKE_DECLARATION_RE.finditer(raw):
-        clause = match.group(1)
-        for item in _split_preference_clause(clause):
-            lowered = item.casefold()
-            if any(lowered.startswith(p) for p in ('гостр', 'остр', 'spicy')):
-                _add_restriction('no_spicy')
-                continue
-            code = resolve_allergen_code(item)
-            if code is not None:
-                _add_restriction(f'no_{code}')
-            else:
-                _add_disliked(item)
+        for match in _EXPLICIT_NEG_RESTRICTION_RE.finditer(clause):
+            has_explicit_neg_restriction = True
+            for item in _split_preference_clause(match.group(1)):
+                lowered = item.casefold()
+                if any(lowered.startswith(p) for p in ('морепродукт', 'seafood')):
+                    _add_restriction('no_crustaceans')
+                    continue
+                if any(lowered.startswith(p) for p in ('гостр', 'остр', 'spicy')):
+                    _add_restriction('no_spicy')
+                    continue
+                code = resolve_allergen_code(item)
+                if code is not None:
+                    _add_restriction(f'no_{code}')
+                else:
+                    _add_disliked(item)
 
-    parsed_safety = extract_query_safety_constraints(raw)
-    if parsed_safety.exclude_raw_fish and _EXPLICIT_NEG_RESTRICTION_RE.search(raw):
-        _add_restriction('no_raw_fish')
-    for code in parsed_safety.exclude_allergens:
-        if (
-            _ALLERGY_DECLARATION_RE.search(raw)
-            or _EXPLICIT_NEG_RESTRICTION_RE.search(raw)
-            or re.search(r'\b(?:безглютен|безлактоз|gluten[\s-]free|lactose[\s-]free)\b', raw, re.IGNORECASE)
-        ):
-            _add_restriction(f'no_{code}')
+        for match in _DISLIKE_DECLARATION_RE.finditer(clause):
+            for item in _split_preference_clause(match.group(1)):
+                lowered = item.casefold()
+                if any(lowered.startswith(p) for p in ('гостр', 'остр', 'spicy')):
+                    _add_restriction('no_spicy')
+                    continue
+                code = resolve_allergen_code(item)
+                if code is not None:
+                    _add_restriction(f'no_{code}')
+                else:
+                    _add_disliked(item)
+
+        parsed_safety = extract_query_safety_constraints(clause)
+        if parsed_safety.exclude_raw_fish and has_explicit_neg_restriction:
+            _add_restriction('no_raw_fish')
+        for code in parsed_safety.exclude_allergens:
+            if (
+                has_positive_allergy
+                or has_explicit_neg_restriction
+                or re.search(
+                    r'\b(?:безглютен|безлактоз|gluten[\s-]free|lactose[\s-]free)\b',
+                    clause,
+                    re.IGNORECASE,
+                )
+            ):
+                _add_restriction(f'no_{code}')
 
     return restrictions, disliked
 
@@ -604,9 +693,6 @@ def _resolve_memory_owner(
 ) -> tuple[Any | None, str]:
     if session is not None:
         if session.user_id is not None:
-            resolved_user = getattr(session, 'user', None)
-            if resolved_user is not None:
-                return resolved_user, ''
             return session.user_id, ''
         cleaned_session_token = str(session.guest_token or '').strip()
         if cleaned_session_token:
@@ -1161,9 +1247,11 @@ def format_customer_memory_context(memory: CustomerMemory | None) -> str:
         ]
         if fav_ids:
             titles_by_id = dict(
-                Dish.objects.filter(id__in=fav_ids, is_available=True).values_list(
-                    'id', 'title'
-                )
+                Dish.objects.filter(
+                    id__in=fav_ids,
+                    is_available=True,
+                    category__is_active=True,
+                ).values_list('id', 'title')
             )
             fav_titles = [titles_by_id[d_id] for d_id in fav_ids if d_id in titles_by_id]
             if fav_titles:
@@ -1407,10 +1495,25 @@ async def compress_session_history_async(
             raw_tail_count=0,
         )
 
-    existing_summary, current_cursor, unsummarized = await sync_to_async(
-        _refresh_session_summary_state,
-        thread_sensitive=True,
-    )(session)
+    try:
+        existing_summary, current_cursor, unsummarized = await sync_to_async(
+            _refresh_session_summary_state,
+            thread_sensitive=True,
+        )(session)
+    except (DatabaseError, SynchronousOnlyOperation, ObjectDoesNotExist) as exc:
+        logger.warning(
+            'Failed to load session history for compression (%s): %s',
+            session.session_uuid,
+            exc,
+        )
+        return CompressionOutcome(
+            compressed=False,
+            summary=str(session.compressed_summary or ''),
+            summarized_up_to_msg_id=int(session.summarized_up_to_msg_id or 0),
+            summarized_count=0,
+            raw_tail_count=0,
+            error=str(exc),
+        )
 
     window = compute_compression_window(
         unsummarized,
@@ -1451,14 +1554,29 @@ async def compress_session_history_async(
             error=str(exc),
         )
 
-    applied = await sync_to_async(
-        apply_session_compression,
-        thread_sensitive=True,
-    )(
-        session,
-        summary_text=summary_text,
-        new_summarized_up_to_msg_id=window.new_summarized_up_to_msg_id,
-    )
+    try:
+        applied = await sync_to_async(
+            apply_session_compression,
+            thread_sensitive=True,
+        )(
+            session,
+            summary_text=summary_text,
+            new_summarized_up_to_msg_id=window.new_summarized_up_to_msg_id,
+        )
+    except (DatabaseError, SynchronousOnlyOperation, ObjectDoesNotExist) as exc:
+        logger.warning(
+            'Failed to persist compressed session summary (%s): %s',
+            session.session_uuid,
+            exc,
+        )
+        return CompressionOutcome(
+            compressed=False,
+            summary=existing_summary,
+            summarized_up_to_msg_id=current_cursor,
+            summarized_count=0,
+            raw_tail_count=len(window.raw_tail),
+            error=str(exc),
+        )
     return CompressionOutcome(
         compressed=applied,
         summary=session.compressed_summary,

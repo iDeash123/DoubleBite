@@ -485,6 +485,10 @@ class CartService:
         cls._invalidate_cart_cache(request)
         if quantity <= 0:
             item.delete()
+            if not cart.items.exists():
+                from support.memory import reset_upsell_cycle_for_request
+
+                reset_upsell_cycle_for_request(request)
             return None
 
         quantity = min(quantity, 99)
@@ -502,6 +506,10 @@ class CartService:
         if item:
             cls._invalidate_cart_cache(request)
             item.delete()
+            if not cart.items.exists():
+                from support.memory import reset_upsell_cycle_for_request
+
+                reset_upsell_cycle_for_request(request)
             return True
         return False
 

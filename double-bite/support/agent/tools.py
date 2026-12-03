@@ -884,8 +884,22 @@ def _get_upsell_candidates(
         return []
 
     effective_session = _resolve_active_session(request, session)
-    if effective_session is not None and effective_session.upsell_offered_in_order_cycle:
-        return []
+    if effective_session is not None:
+        db_offered = (
+            ChatSession.objects.filter(pk=effective_session.pk)
+            .values_list('upsell_offered_in_order_cycle', flat=True)
+            .first()
+        )
+        already_offered = (
+            bool(db_offered)
+            if db_offered is not None
+            else bool(effective_session.upsell_offered_in_order_cycle)
+        )
+        effective_session.upsell_offered_in_order_cycle = already_offered
+        if session is not None and session is not effective_session:
+            session.upsell_offered_in_order_cycle = already_offered
+        if already_offered:
+            return []
 
     cart_dish_ids: set[int] = {added_dish.id}
     cart_upsell_groups: set[str] = {added_dish.upsell_group}
@@ -931,9 +945,19 @@ def _get_upsell_candidates(
         if _dish_contains_disliked_term(dish, profile.disliked_ingredients):
             continue
         if allergen_text_terms:
-            ingredients_cf = dish.ingredients.casefold()
+            allergen_haystack = ' '.join(
+                filter(
+                    None,
+                    (
+                        dish.title.casefold(),
+                        dish.ingredients.casefold(),
+                        dish.description.casefold(),
+                        dish.allergens.casefold(),
+                    ),
+                )
+            )
             if any(
-                term in ingredients_cf and f'без {term}' not in ingredients_cf
+                term in allergen_haystack and f'без {term}' not in allergen_haystack
                 for term in allergen_text_terms
             ):
                 continue

@@ -939,7 +939,7 @@ class GeminiSupportAgent:
             )
             ledger = await sync_to_async(
                 build_turn_fact_ledger_from_db, thread_sensitive=True
-            )()
+            )(request=request)
 
             for _round_idx in range(self.max_rounds):
                 rounds_used += 1
