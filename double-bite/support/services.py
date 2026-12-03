@@ -197,6 +197,19 @@ def _get_candidate_guest_tokens(request: HttpRequest | None) -> list[str]:
     return tokens
 
 
+def _merge_candidate_guest_memories(user: Any, tokens: Sequence[str]) -> None:
+    if not tokens:
+        return
+    from support.memory import merge_guest_memory_to_user
+
+    seen: set[str] = set()
+    for raw_token in tokens:
+        token = str(raw_token or '').strip()
+        if token and token not in seen:
+            seen.add(token)
+            merge_guest_memory_to_user(user, token)
+
+
 def _normalize_text(text: str) -> str:
     return _APOSTROPHES_RE.sub("'", text.casefold())
 
@@ -421,6 +434,7 @@ class ChatSessionService:
         if not session.guest_token or session.guest_token not in candidate_tokens:
             return session
 
+        resolved_session: ChatSession = session
         with _sqlite_support_guard(), transaction.atomic():
             active_user_session = (
                 ChatSession.objects.select_for_update()
@@ -428,51 +442,50 @@ class ChatSessionService:
                 .first()
             )
             if active_user_session is not None:
-                return active_user_session
-
-            locked_guest = (
-                ChatSession.objects.select_for_update()
-                .filter(pk=session.pk)
-                .first()
-            )
-            if locked_guest is None:
-                return session
-            if (
-                locked_guest.user_id is not None
-                or locked_guest.status not in _ACTIVE_SESSION_STATUSES
-            ):
-                _sync_session_attrs(session, locked_guest)
-                return locked_guest
-
-            try:
-                with transaction.atomic():
-                    old_guest_token = locked_guest.guest_token
-                    locked_guest.user = user
-                    locked_guest.guest_token = ''
-                    locked_guest.save(
-                        update_fields=['user', 'guest_token', 'updated_at']
-                    )
-                    if old_guest_token:
-                        from support.memory import merge_guest_memory_to_user
-
-                        schedule_on_commit(merge_guest_memory_to_user, user, old_guest_token)
-                    _sync_session_attrs(session, locked_guest)
-                    return locked_guest
-            except IntegrityError:
-                existing = (
+                resolved_session = active_user_session
+            else:
+                locked_guest = (
                     ChatSession.objects.select_for_update()
-                    .filter(user=user, status__in=_ACTIVE_SESSION_STATUSES)
+                    .filter(pk=session.pk)
                     .first()
                 )
-                if existing is not None:
-                    return existing
-                raise
+                if locked_guest is None:
+                    resolved_session = session
+                elif (
+                    locked_guest.user_id is not None
+                    or locked_guest.status not in _ACTIVE_SESSION_STATUSES
+                ):
+                    _sync_session_attrs(session, locked_guest)
+                    resolved_session = locked_guest
+                else:
+                    try:
+                        with transaction.atomic():
+                            locked_guest.user = user
+                            locked_guest.guest_token = ''
+                            locked_guest.save(
+                                update_fields=['user', 'guest_token', 'updated_at']
+                            )
+                            _sync_session_attrs(session, locked_guest)
+                            resolved_session = locked_guest
+                    except IntegrityError:
+                        existing = (
+                            ChatSession.objects.select_for_update()
+                            .filter(user=user, status__in=_ACTIVE_SESSION_STATUSES)
+                            .first()
+                        )
+                        if existing is not None:
+                            resolved_session = existing
+                        else:
+                            raise
+        _merge_candidate_guest_memories(user, candidate_tokens)
+        return resolved_session
 
     @staticmethod
     def get_or_create_active_session(request: HttpRequest) -> ChatSession:
         user = _get_authenticated_user(request)
         if user is not None:
             candidate_tokens = _get_candidate_guest_tokens(request)
+            resolved_session: ChatSession | None = None
             with _sqlite_support_guard(), transaction.atomic():
                 active_session = (
                     ChatSession.objects.select_for_update()
@@ -480,34 +493,57 @@ class ChatSessionService:
                     .first()
                 )
                 if active_session is not None:
-                    return active_session
-
-                for token in candidate_tokens:
-                    guest_session = (
-                        ChatSession.objects.select_for_update()
-                        .filter(
-                            guest_token=token,
-                            user__isnull=True,
-                            status__in=_ACTIVE_SESSION_STATUSES,
+                    resolved_session = active_session
+                else:
+                    for token in candidate_tokens:
+                        guest_session = (
+                            ChatSession.objects.select_for_update()
+                            .filter(
+                                guest_token=token,
+                                user__isnull=True,
+                                status__in=_ACTIVE_SESSION_STATUSES,
+                            )
+                            .first()
                         )
-                        .first()
-                    )
-                    if guest_session is not None:
+                        if guest_session is not None:
+                            try:
+                                with transaction.atomic():
+                                    guest_session.user = user
+                                    guest_session.guest_token = ''
+                                    guest_session.save(
+                                        update_fields=['user', 'guest_token', 'updated_at']
+                                    )
+                                    resolved_session = guest_session
+                                    break
+                            except IntegrityError:
+                                existing = (
+                                    ChatSession.objects.select_for_update()
+                                    .filter(user=user, status__in=_ACTIVE_SESSION_STATUSES)
+                                    .first()
+                                )
+                                if existing is not None:
+                                    resolved_session = existing
+                                    break
+                                raise
+
+                    if resolved_session is None:
                         try:
                             with transaction.atomic():
-                                old_guest_token = guest_session.guest_token
-                                guest_session.user = user
-                                guest_session.guest_token = ''
-                                guest_session.save(
-                                    update_fields=['user', 'guest_token', 'updated_at']
+                                created_session = ChatSession.objects.create(
+                                    user=user,
+                                    status=ChatSessionStatus.ACTIVE,
                                 )
-                                if old_guest_token:
-                                    from support.memory import merge_guest_memory_to_user
-
-                                    schedule_on_commit(
-                                        merge_guest_memory_to_user, user, old_guest_token
-                                    )
-                                return guest_session
+                            schedule_on_commit(
+                                publish_desk_event,
+                                'queue_update',
+                                {
+                                    'reason': 'session_created',
+                                    'session_uuid': str(created_session.session_uuid),
+                                    'status': ChatSessionStatus.ACTIVE,
+                                },
+                                session_uuid=created_session.session_uuid,
+                            )
+                            resolved_session = created_session
                         except IntegrityError:
                             existing = (
                                 ChatSession.objects.select_for_update()
@@ -515,35 +551,12 @@ class ChatSessionService:
                                 .first()
                             )
                             if existing is not None:
-                                return existing
-                            raise
-
-                try:
-                    with transaction.atomic():
-                        created_session = ChatSession.objects.create(
-                            user=user,
-                            status=ChatSessionStatus.ACTIVE,
-                        )
-                    schedule_on_commit(
-                        publish_desk_event,
-                        'queue_update',
-                        {
-                            'reason': 'session_created',
-                            'session_uuid': str(created_session.session_uuid),
-                            'status': ChatSessionStatus.ACTIVE,
-                        },
-                        session_uuid=created_session.session_uuid,
-                    )
-                    return created_session
-                except IntegrityError:
-                    existing = (
-                        ChatSession.objects.select_for_update()
-                        .filter(user=user, status__in=_ACTIVE_SESSION_STATUSES)
-                        .first()
-                    )
-                    if existing is not None:
-                        return existing
-                    raise
+                                resolved_session = existing
+                            else:
+                                raise
+            if candidate_tokens:
+                _merge_candidate_guest_memories(user, candidate_tokens)
+            return resolved_session
 
         guest_token = get_guest_token(request, create=True)
         with _sqlite_support_guard(), transaction.atomic():
@@ -643,6 +656,7 @@ class ChatSessionService:
 
         if user is not None:
             candidate_tokens = _get_candidate_guest_tokens(request)
+            resolved_new_session: ChatSession | None = None
             with _sqlite_support_guard(), transaction.atomic():
                 locked_sessions = list(
                     ChatSession.objects.select_for_update()
@@ -693,6 +707,12 @@ class ChatSessionService:
                             'reason': 'reset',
                         },
                     )
+                if candidate_tokens:
+                    schedule_on_commit(
+                        _merge_candidate_guest_memories,
+                        user,
+                        tuple(candidate_tokens),
+                    )
                 try:
                     with transaction.atomic():
                         new_session = ChatSession.objects.create(
@@ -709,7 +729,7 @@ class ChatSessionService:
                         },
                         session_uuid=new_session.session_uuid,
                     )
-                    return new_session
+                    resolved_new_session = new_session
                 except IntegrityError:
                     existing = (
                         ChatSession.objects.select_for_update()
@@ -717,8 +737,12 @@ class ChatSessionService:
                         .first()
                     )
                     if existing is not None:
-                        return existing
-                    raise
+                        resolved_new_session = existing
+                    else:
+                        raise
+            if candidate_tokens:
+                _merge_candidate_guest_memories(user, candidate_tokens)
+            return resolved_new_session
 
         guest_token = get_guest_token(request, create=True)
         with _sqlite_support_guard(), transaction.atomic():

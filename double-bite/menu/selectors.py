@@ -112,7 +112,7 @@ _ALLERGEN_PREFIX_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
             'crustacean',
         ),
     ),
-    (AllergenCode.SOY, ('соєв', 'соев', 'соя', 'сої', 'сои', 'тофу', 'едамаме')),
+    (AllergenCode.SOY, ('соєв', 'соев', 'соя', 'сою', 'сої', 'сои', 'соєю', 'соей', 'тофу', 'едамаме')),
     (AllergenCode.EGGS, ('яйц', 'яєч', 'яєц', 'яиц', 'яич')),
     (AllergenCode.MUSTARD, ('гірчиц', 'горчиц', 'mustard')),
     (AllergenCode.CELERY, ('селер', 'сельдере', 'celery')),

@@ -1107,10 +1107,22 @@ def merge_guest_memory_to_user(user: Any, guest_token: str) -> CustomerMemory | 
                 .first()
             )
             if user_mem is None:
-                guest_mem.user = user
-                guest_mem.guest_token = ''
-                guest_mem.save(update_fields=['user', 'guest_token', 'updated_at'])
-                return guest_mem
+                try:
+                    with transaction.atomic():
+                        guest_mem.user = user
+                        guest_mem.guest_token = ''
+                        guest_mem.save(update_fields=['user', 'guest_token', 'updated_at'])
+                        return guest_mem
+                except IntegrityError:
+                    guest_mem.user = None
+                    guest_mem.guest_token = cleaned_token
+                    user_mem = (
+                        CustomerMemory.objects.select_for_update()
+                        .filter(user_id=user.pk)
+                        .first()
+                    )
+                    if user_mem is None:
+                        raise
 
             user_mem.dietary_restrictions = merge_unique_str_list(
                 user_mem.dietary_restrictions,
@@ -1128,7 +1140,12 @@ def merge_guest_memory_to_user(user: Any, guest_token: str) -> CustomerMemory | 
                 *(user_mem.favorite_dish_ids or ()),
                 *(guest_mem.favorite_dish_ids or ()),
             ):
-                if isinstance(raw_id, int) and raw_id > 0 and raw_id not in merged_favs:
+                if (
+                    isinstance(raw_id, int)
+                    and not isinstance(raw_id, bool)
+                    and raw_id > 0
+                    and raw_id not in merged_favs
+                ):
                     merged_favs.append(raw_id)
                 if len(merged_favs) >= MAX_FAVORITE_DISH_IDS:
                     break

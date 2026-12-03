@@ -534,6 +534,18 @@ class CartService:
             session[PRE_LOGIN_GUEST_TOKEN_SESSION_KEY] = pre_token
             _mark_session_modified(session)
 
+        memory_tokens: list[str] = []
+        if pre_token:
+            memory_tokens.append(pre_token)
+        current_guest_token = get_guest_token(request, create=False)
+        if current_guest_token and current_guest_token not in memory_tokens:
+            memory_tokens.append(current_guest_token)
+        if memory_tokens:
+            from support.memory import merge_guest_memory_to_user
+
+            for token in memory_tokens:
+                merge_guest_memory_to_user(user, token)
+
         cart_id = (
             _session_get(session, 'guest_cart_id')
             or getattr(request, '_pre_login_guest_cart_id', None)
