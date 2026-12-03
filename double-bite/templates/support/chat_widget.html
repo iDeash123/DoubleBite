@@ -1117,7 +1117,7 @@ window.__formatMarkdown = function(text) {
       }
     },
     async loadHistory() {
-      const defaultWelcome = 'Вітаю! Я інтелектуальний помічник Double Bite. Допоможу обрати страви, врахувати алергени чи КБЖУ, оформити замовлення або перевірити його статус.';
+      const defaultWelcome = 'Вітаю! Я помічник Double Bite — допоможу обрати страви, врахувати алергени чи КБЖУ та оформити замовлення.';
       try {
         const res = await fetch('/support/chat/history/', { cache: 'no-store' });
         if (res.ok) {
