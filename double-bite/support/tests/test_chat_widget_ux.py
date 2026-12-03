@@ -172,8 +172,8 @@ class ChatWidgetUxV2Test(TestCase):
             """
         )
         expected_welcome = (
-            'Вітаю! Я інтелектуальний помічник Double Bite. Допоможу обрати страви, '
-            'врахувати алергени чи КБЖУ, оформити замовлення або перевірити його статус.'
+            'Вітаю! Я помічник Double Bite — допоможу обрати страви, '
+            'врахувати алергени чи КБЖУ та оформити замовлення.'
         )
         self.assertEqual(result['okWelcome'], expected_welcome)
         self.assertEqual(result['errWelcome'], expected_welcome)
