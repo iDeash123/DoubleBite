@@ -11,6 +11,7 @@ from django.contrib.auth import get_user_model
 from django.contrib.auth.models import AnonymousUser
 from django.contrib.sessions.backends.db import SessionStore
 from django.core.cache import cache
+from django.db import DatabaseError
 from django.template.loader import render_to_string
 from django.test import RequestFactory, SimpleTestCase, TestCase, override_settings
 from django.utils import timezone
@@ -54,6 +55,7 @@ from support.memory import (
     format_customer_memory_context,
     get_customer_memory,
     merge_guest_memory_to_user,
+    trim_history_after_compression,
     update_customer_memory,
     update_customer_memory_from_order,
     update_customer_memory_from_session,
@@ -516,6 +518,248 @@ class Slice5PropertyBasedTests(SimpleTestCase):
         )
         self.assertFalse(fixed_fake_discount.passed)
         self.assertIn('invalid_discount:fixed:100.00', fixed_fake_discount.violations)
+
+    def test_verifier_adversarial_edge_cases_clauses_inflections_bullets_and_thousands(self) -> None:
+        ledger = TurnFactLedger(
+            fetched_dishes={
+                1: Decimal('245.00'),
+                2: Decimal('285.00'),
+                3: Decimal('320.00'),
+                4: Decimal('1250.00'),
+            },
+            fetched_titles={
+                'Маргарита Неаполь': Decimal('245.00'),
+                'Пепероні Діавола': Decimal('285.00'),
+                'Піца Маргарита D.O.P.': Decimal('245.00'),
+                "Піца Буррата та В'ялені Томати": Decimal('320.00'),
+                'Сет Імператорський': Decimal('1250.00'),
+            },
+            active_promos={
+                'При замовленні на суму 800 грн даруємо лимонад',
+                'Знижка 10% від 800 грн',
+            },
+            active_promo_percents={Decimal('10.00')},
+            cart_mutated=False,
+            added_to_cart=False,
+            order_created_number=None,
+            unavailable_titles={'Трюфельна піца', 'Тірамісу'},
+        )
+
+        cart_claim_with_question = ResponseVerifier.verify(
+            'Я додав Маргарита Неаполь до кошика — бажаєте напій?',
+            ledger,
+            max_sentences=2,
+        )
+        self.assertFalse(cart_claim_with_question.passed)
+        self.assertIn('unverified_cart_add', cart_claim_with_question.violations)
+
+        order_claim_with_question = ResponseVerifier.verify(
+            'Замовлення успішно оформлено, підказати час доставки?',
+            ledger,
+            max_sentences=2,
+        )
+        self.assertFalse(order_claim_with_question.passed)
+        self.assertIn('unverified_order_creation', order_claim_with_question.violations)
+
+        second_person_q = ResponseVerifier.verify(
+            'Ви вже додали Маргарита Неаполь до кошика?',
+            ledger,
+            max_sentences=2,
+        )
+        self.assertTrue(second_person_q.passed, second_person_q.violations)
+
+        for unverified_variant in (
+            'Я положил Маргарита Неаполь в корзину.',
+            'I placed Маргарита Неаполь in your basket.',
+            'Маргарита Неаполь тепер у кошику!',
+        ):
+            res = ResponseVerifier.verify(unverified_variant, ledger, max_sentences=2)
+            self.assertFalse(res.passed, unverified_variant)
+            self.assertIn('unverified_cart_add', res.violations)
+
+        bullet_only = ResponseVerifier.verify(
+            'Ось доступні піци:\n'
+            '- Маргарита Неаполь — 245.00 грн\n'
+            '- Пепероні Діавола — 285.00 грн\n'
+            '- Кватро Формаджі — 295.00 грн\n'
+            '- Карбонара — 290.00 грн\n'
+            '- Лимонад — 120.00 грн',
+            ledger,
+            max_sentences=2,
+        )
+        self.assertFalse(bullet_only.passed)
+        self.assertNotIn('\n- ', bullet_only.sanitized_text)
+        self.assertNotIn(': - ', bullet_only.sanitized_text)
+        self.assertLessEqual(bullet_only.sentence_count, 2)
+        self.assertIn('245.00 грн', bullet_only.sanitized_text)
+
+        for mixed_discount in (
+            'На жаль, цього десерту немає, але даруємо знижку 50% за промокодом FREE50!',
+            'У нас немає суші сьогодні, але отримайте -30% на все меню.',
+            'Знижки на доставку немає, але знижка 50% діє на все.',
+            'Сьогодні діє -100 грн на будь-яке замовлення!',
+            'Даруємо знижку 800 грн на ваше замовлення!',
+        ):
+            res = ResponseVerifier.verify(mixed_discount, ledger, max_sentences=2)
+            self.assertFalse(res.passed, mixed_discount)
+            self.assertTrue(
+                any(
+                    v.startswith(('invalid_discount:', 'invalid_promo_code:'))
+                    for v in res.violations
+                ),
+                f'Expected discount violation for {mixed_discount}, got {res.violations}',
+            )
+
+        mixed_stoplist = ResponseVerifier.verify(
+            'На жаль, Тірамісу закінчився, але раджу скуштувати Трюфельна піца!',
+            ledger,
+            max_sentences=2,
+        )
+        self.assertFalse(mixed_stoplist.passed)
+        self.assertIn('stoplist_dish:Трюфельна піца', mixed_stoplist.violations)
+
+        parenthetical_stoplist = ResponseVerifier.verify(
+            'Трюфельна піца, на жаль, зараз у стоп-листі.',
+            ledger,
+            max_sentences=2,
+        )
+        self.assertTrue(parenthetical_stoplist.passed, parenthetical_stoplist.violations)
+
+        inflected_price = ResponseVerifier.verify(
+            'Раджу Піцу Маргариту D.O.P. за 99 грн.',
+            ledger,
+            max_sentences=2,
+        )
+        self.assertFalse(inflected_price.passed)
+        self.assertIn('price_mismatch:Піца Маргарита D.O.P.:99.00!=245.00', inflected_price.violations)
+        self.assertIn('245.00 грн', inflected_price.sanitized_text)
+
+        curly_apostrophe = ResponseVerifier.verify(
+            'Піца Буррата та В’ялені Томати — 100 грн.',
+            ledger,
+            max_sentences=2,
+        )
+        self.assertFalse(curly_apostrophe.passed)
+        self.assertIn('320.00 грн', curly_apostrophe.sanitized_text)
+
+        inflected_stoplist = ResponseVerifier.verify(
+            'Рекомендую скуштувати Трюфельну піцу сьогодні!',
+            ledger,
+            max_sentences=2,
+        )
+        self.assertFalse(inflected_stoplist.passed)
+        self.assertIn('stoplist_dish:Трюфельна піца', inflected_stoplist.violations)
+
+        overlap_price = ResponseVerifier.verify(
+            'Ціна Маргарита Неаполь 100 грн за Пепероні Діавола.',
+            ledger,
+            max_sentences=2,
+        )
+        self.assertFalse(overlap_price.passed)
+        self.assertNotIn('.00.00', overlap_price.sanitized_text)
+        self.assertIn('285.00 грн', overlap_price.sanitized_text)
+
+        space_thousands_ok = ResponseVerifier.verify(
+            'Сет Імператорський коштує 1 250 грн.',
+            ledger,
+            max_sentences=2,
+        )
+        self.assertTrue(space_thousands_ok.passed, space_thousands_ok.violations)
+
+        space_thousands_bad = ResponseVerifier.verify(
+            'Сет Імператорський коштує 1 999 грн.',
+            ledger,
+            max_sentences=2,
+        )
+        self.assertFalse(space_thousands_bad.passed)
+        self.assertEqual(space_thousands_bad.sanitized_text, 'Сет Імператорський коштує 1250.00 грн.')
+
+        discounted_price_fake = ResponseVerifier.verify(
+            'Маргарита Неаполь зі знижкою 10% коштує 50 грн.',
+            ledger,
+            max_sentences=2,
+        )
+        self.assertFalse(discounted_price_fake.passed)
+        self.assertTrue(any(v.startswith('price_mismatch:') for v in discounted_price_fake.violations))
+
+        discounted_price_valid = ResponseVerifier.verify(
+            'Маргарита Неаполь зі знижкою 10% коштує 220.50 грн.',
+            ledger,
+            max_sentences=2,
+        )
+        self.assertTrue(discounted_price_valid.passed, discounted_price_valid.violations)
+
+        combined_cart_ok = ResponseVerifier.verify(
+            'У кошику Маргарита Неаполь та Пепероні Діавола на 530.00 грн.',
+            ledger,
+            max_sentences=2,
+        )
+        self.assertTrue(combined_cart_ok.passed, combined_cart_ok.violations)
+
+        combined_cart_bad = ResponseVerifier.verify(
+            'У кошику Маргарита Неаполь та Пепероні Діавола на 999.00 грн.',
+            ledger,
+            max_sentences=2,
+        )
+        self.assertFalse(combined_cart_bad.passed)
+        self.assertIn('530.00 грн', combined_cart_bad.sanitized_text)
+
+        indiv_prices_in_cart_bad = ResponseVerifier.verify(
+            'У кошику Маргарита Неаполь за 245.00 грн та Пепероні Діавола за 999.00 грн.',
+            ledger,
+            max_sentences=2,
+        )
+        self.assertFalse(indiv_prices_in_cart_bad.passed)
+        self.assertIn('285.00 грн', indiv_prices_in_cart_bad.sanitized_text)
+
+        self.assertEqual(
+            count_sentences(
+                'Сет Classic. Преміум коштує 500.00 грн.',
+                known_titles=('Сет Classic. Преміум',),
+            ),
+            1,
+        )
+
+    def test_memory_preference_extraction_negations_dislikes_and_trim_all_summarized(self) -> None:
+        for negated_input in (
+            'У мене немає алергії на лактозу',
+            'У меня нет аллергии на орехи и кунжут',
+            'I have no allergy to peanuts',
+            'Немає алергії, люблю піцу',
+            'Страва не для вагітних',
+            'Я не веган, але хочу салат',
+        ):
+            r_list, d_list = extract_preferences_from_text(negated_input)
+            self.assertEqual((r_list, d_list), ([], []), negated_input)
+
+        r_mixed, d_mixed = extract_preferences_from_text(
+            'У мене алергія на горіхи. Немає алергії на лактозу.'
+        )
+        self.assertEqual(r_mixed, ['no_nuts'])
+        self.assertEqual(d_mixed, [])
+
+        r_dislike, d_dislike = extract_preferences_from_text('Я не їм цибулю та кінзу')
+        self.assertEqual(r_dislike, [])
+        self.assertIn('цибулю', d_dislike)
+        self.assertIn('кінзу', d_dislike)
+
+        r_without, d_without = extract_preferences_from_text('Мені без цибулі, будь ласка')
+        self.assertEqual(r_without, [])
+        self.assertEqual(d_without, ['цибулі'])
+
+        r_delivery_note, d_delivery_note = extract_preferences_from_text(
+            'Мені без дзвінка у домофон'
+        )
+        self.assertEqual((r_delivery_note, d_delivery_note), ([], []))
+
+        trimmed_empty = trim_history_after_compression(
+            [
+                {'id': 1, 'role': 'user', 'content': 'a'},
+                {'id': 2, 'role': 'assistant', 'content': 'b'},
+            ],
+            summarized_up_to_msg_id=2,
+        )
+        self.assertEqual(trimmed_empty, [])
 
 
 class ProactiveUpsellMemoryAndVerifierIntegrationTests(TestCase):
@@ -1288,4 +1532,103 @@ class ProactiveUpsellMemoryAndVerifierIntegrationTests(TestCase):
             self.assertEqual(audit.tools_invoked[0]['name'], 'add_to_cart')
 
         await sync_to_async(_verify_db_state, thread_sensitive=True)()
+
+    def test_ac51_stale_session_and_website_cart_removals_reset_upsell_and_filter_title_allergen(self) -> None:
+        nut_title_dessert = Dish.objects.create(
+            category=self.cat_desserts,
+            title='Фісташковий Еклер',
+            slug='pistachio-eclair-s5',
+            ingredients='',
+            allergens='',
+            allergen_codes=[],
+            price=Decimal('90.00'),
+            weight_grams=110,
+            calories=320,
+            upsell_group=UpsellGroup.DESSERT,
+            is_available=True,
+        )
+        CustomerMemory.objects.create(
+            user=self.user_a,
+            dietary_restrictions=['no_nuts'],
+        )
+        session = ChatSession.objects.create(user=self.user_a)
+        req = self._make_request(user=self.user_a)
+
+        first = execute_agent_tool(
+            'add_to_cart',
+            {'dish_id': self.pizza_main.id, 'quantity': 1},
+            request=req,
+            session=session,
+        )
+        self.assertTrue(first['success'])
+        self.assertNotIn(
+            nut_title_dessert.title,
+            [u['title'] for u in first['upsell_candidates']],
+        )
+        self.assertTrue(session.upsell_offered_in_order_cycle)
+
+        cart = CartService.get_cart(req)
+        cart_item = cart.items.first()
+        self.assertIsNotNone(cart_item)
+        CartService.remove_item(req, cart_item.id)
+
+        second = execute_agent_tool(
+            'add_to_cart',
+            {'dish_id': self.pizza_main.id, 'quantity': 1},
+            request=req,
+            session=session,
+        )
+        self.assertTrue(second['success'])
+        self.assertGreaterEqual(len(second['upsell_candidates']), 1)
+
+        cart_2 = CartService.get_cart(req)
+        cart_item_2 = cart_2.items.first()
+        self.assertIsNotNone(cart_item_2)
+        CartService.update_item_quantity(req, cart_item_2.id, 0)
+
+        third = execute_agent_tool(
+            'add_to_cart',
+            {'dish_id': self.pizza_main.id, 'quantity': 1},
+            request=req,
+            session=session,
+        )
+        self.assertTrue(third['success'])
+        self.assertGreaterEqual(len(third['upsell_candidates']), 1)
+
+    def test_ac52_memory_context_excludes_inactive_category_favorites(self) -> None:
+        inactive_cat = Category.objects.create(
+            name='Архів',
+            slug='archived-s5',
+            display_order=99,
+            is_active=False,
+        )
+        hidden_dish = Dish.objects.create(
+            category=inactive_cat,
+            title='Архівний Десерт',
+            slug='archived-dessert-s5',
+            price=Decimal('150.00'),
+            weight_grams=150,
+            calories=300,
+            upsell_group=UpsellGroup.DESSERT,
+            is_available=True,
+        )
+        mem = CustomerMemory.objects.create(
+            user=self.user_a,
+            favorite_dish_ids=[hidden_dish.id, self.pizza_main.id],
+        )
+        ctx = format_customer_memory_context(mem)
+        self.assertIn(self.pizza_main.title, ctx)
+        self.assertNotIn(hidden_dish.title, ctx)
+
+    async def test_ac52_compression_handles_database_error_without_raising(self) -> None:
+        session = await sync_to_async(
+            ChatSession.objects.create, thread_sensitive=True
+        )(user=self.user_a)
+        with patch(
+            'support.memory._refresh_session_summary_state',
+            side_effect=DatabaseError('db temporarily locked'),
+        ):
+            outcome = await compress_session_history_async(session, api_key='test-key')
+        self.assertFalse(outcome.compressed)
+        self.assertIn('db temporarily locked', outcome.error or '')
 
