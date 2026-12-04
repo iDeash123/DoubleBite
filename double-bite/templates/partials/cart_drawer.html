@@ -39,7 +39,7 @@
 
     <div class="px-5 py-4 border-b border-db-linen bg-db-paper/60 flex items-center justify-between gap-3">
       <div class="flex items-center gap-2.5 min-w-0">
-        <h3 class="font-sans text-base font-semibold text-db-text truncate">Кошик замовлень</h3>
+        <h3 class="font-display text-base font-semibold text-db-text truncate">Кошик замовлень</h3>
         <span id="cart-drawer-count" class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-mono db-tabular font-medium bg-db-boucle text-db-muted border border-db-linen shrink-0">
           {{ total_quantity|default:0 }} од.
         </span>
@@ -63,7 +63,7 @@
               <path stroke-linecap="round" stroke-linejoin="round" d="M16 11V7a4 4 0 00-8 0v4M5 9h14l1 12H4L5 9z"/>
             </svg>
           </div>
-          <p class="font-serif text-2xl font-medium text-db-text mb-1.5">Кошик порожній</p>
+          <p class="font-display text-2xl font-medium text-db-text mb-1.5">Кошик порожній</p>
           <p class="font-sans text-sm text-db-muted mb-6 max-w-[240px]">Оберіть авторські страви з меню — доставимо за 25–45 хв</p>
           <a href="{% url 'menu:catalog' %}"
              @click="closeDrawer()"

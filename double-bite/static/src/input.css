@@ -39,7 +39,33 @@
   body {
     background-color: var(--db-paper);
     color: var(--db-text);
-    font-family: "Manrope", -apple-system, BlinkMacSystemFont, sans-serif;
+    font-family: "Allo", -apple-system, BlinkMacSystemFont, sans-serif;
+    line-height: 1.5;
+    font-size-adjust: from-font;
+  }
+
+  h1, h2, h3, h4 {
+    text-wrap: balance;
+  }
+
+  p {
+    text-wrap: pretty;
+  }
+
+  .font-display,
+  .font-serif {
+    font-size-adjust: from-font;
+  }
+
+  @supports not (font-size-adjust: from-font) {
+    body {
+      line-height: 1.55;
+    }
+
+    .font-display,
+    .font-serif {
+      letter-spacing: -0.02em;
+    }
   }
 
   ::selection {

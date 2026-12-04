@@ -30,8 +30,10 @@
   <link rel="manifest" href="{% static 'favicon/site.webmanifest' %}">
   <meta name="theme-color" content="#FAF8F5">
 
-  <link rel="stylesheet" href="{% static 'css/fonts.css' %}">
-  <link rel="stylesheet" href="{% static 'css/tailwind.css' %}?v=20261201-s4b">
+  <link rel="preload" as="font" type="font/woff2" href="{% static 'fonts/AlloVariable.woff2' %}" crossorigin>
+  <link rel="preload" as="font" type="font/woff2" href="{% static 'fonts/unbounded-normal-200-900-cyrillic.woff2' %}" crossorigin>
+  <link rel="stylesheet" href="{% static 'css/fonts.css' %}?v=20261204-fonts">
+  <link rel="stylesheet" href="{% static 'css/tailwind.css' %}?v=20261204-fonts">
 
   <script src="{% static 'js/htmx.min.js' %}"></script>
   <script defer src="{% static 'js/alpine.min.js' %}"></script>
@@ -87,7 +89,7 @@
             <path d="M18.28 13.53 A9 9 0 1 1 13.38 1.66 A4.2 4.2 0 0 0 17.72 7.57 A3.4 3.4 0 0 0 18.28 13.53 Z"/>
           </svg>
           <span class="flex flex-col leading-none">
-            <span class="font-bold text-lg font-sans tracking-tight text-db-noir">double bite<span class="text-[10px] font-mono align-top ml-0.5 text-db-crust-dark">™</span></span>
+            <span class="font-semibold text-base lg:text-lg font-display tracking-tight text-db-noir">double bite<span class="text-[10px] font-mono align-top ml-0.5 text-db-crust-dark">™</span></span>
             <span class="text-[10px] font-sans tracking-wide text-db-subtle mt-0.5">Kyiv</span>
           </span>
         </a>
@@ -219,7 +221,7 @@
           <svg class="w-[18px] h-[18px] text-db-crust-dark shrink-0" viewBox="0 0 20 20" fill="currentColor" aria-hidden="true">
             <path d="M18.28 13.53 A9 9 0 1 1 13.38 1.66 A4.2 4.2 0 0 0 17.72 7.57 A3.4 3.4 0 0 0 18.28 13.53 Z"/>
           </svg>
-          <span class="font-bold text-[15px] sm:text-base font-sans tracking-tight text-db-noir whitespace-nowrap">double bite<span class="text-[9px] font-mono align-top ml-0.5 text-db-crust-dark">™</span></span>
+          <span class="font-semibold text-sm sm:text-base font-display tracking-tight text-db-noir whitespace-nowrap">double bite<span class="text-[9px] font-mono align-top ml-0.5 text-db-crust-dark">™</span></span>
         </a>
 
         <div class="flex items-center gap-1.5 shrink-0">
@@ -394,7 +396,7 @@
           <svg class="w-5 h-5 text-db-crust-soft shrink-0" viewBox="0 0 20 20" fill="currentColor" aria-hidden="true">
             <path d="M18.28 13.53 A9 9 0 1 1 13.38 1.66 A4.2 4.2 0 0 0 17.72 7.57 A3.4 3.4 0 0 0 18.28 13.53 Z"/>
           </svg>
-          <span class="font-bold text-lg font-sans tracking-tight text-white">double bite<span class="text-[10px] font-mono align-top ml-0.5 text-db-crust-soft">™</span></span>
+          <span class="font-semibold text-lg font-display tracking-tight text-white">double bite<span class="text-[10px] font-mono align-top ml-0.5 text-db-crust-soft">™</span></span>
         </a>
         <p class="text-sm font-sans text-white/70 max-w-xl">
           Авторська ресторанна кухня з власною курʼєрською доставкою по Києву — свіжі інгредієнти, чесний смак і турботливий сервіс.
@@ -469,7 +471,7 @@
       </div>
 
       <div class="pt-4 overflow-hidden select-none pointer-events-none" aria-hidden="true">
-        <p class="text-[11vw] font-serif font-medium tracking-tight text-white/[0.06] uppercase leading-[0.88] text-center w-full whitespace-nowrap">
+        <p class="text-[clamp(2.25rem,8.8vw,8.5rem)] font-display font-semibold tracking-tight text-white/[0.06] uppercase leading-[0.88] text-center w-full whitespace-nowrap">
           DOUBLE BITE
         </p>
       </div>

@@ -18,7 +18,7 @@
             <svg class="w-10 h-10 stroke-current" fill="none" viewBox="0 0 24 24" aria-hidden="true">
               <path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M12 6v6m0 0v6m0-6h6m-6 0H6"/>
             </svg>
-            <span class="text-xs font-serif italic mt-1.5 text-db-subtle">Double Bite</span>
+            <span class="text-xs font-display mt-1.5 text-db-subtle">Double Bite</span>
           </div>
         {% endif %}
       </a>
@@ -39,7 +39,7 @@
       <div class="text-xs font-sans text-db-subtle">
         {{ dish.category.name }}
       </div>
-      <h3 class="font-sans font-semibold text-base text-db-text group-hover:text-db-crust-dark transition-colors leading-snug">
+      <h3 class="font-display font-semibold text-base text-db-text group-hover:text-db-crust-dark transition-colors leading-snug">
         <a href="{{ dish.get_absolute_url }}" class="hover:underline decoration-db-crust/50 underline-offset-2">
           {{ dish.title }}
         </a>

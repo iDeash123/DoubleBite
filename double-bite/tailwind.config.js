@@ -1,6 +1,5 @@
 const root = __dirname.replace(/\\/g, '/');
 
-/** @type {import('tailwindcss').Config} */
 module.exports = {
   content: [
     `${root}/templates/**/*.html`,
@@ -11,7 +10,6 @@ module.exports = {
   theme: {
     extend: {
       colors: {
-        // Double Bite unified warm gastronomic palette
         'db-ink': '#141312',
         'db-noir': '#24211E',
         'db-paper': '#FAF8F5',
@@ -28,7 +26,6 @@ module.exports = {
         'db-warning': '#92400E',
         'db-danger': '#B91C1C',
 
-        // Legacy fv-* aliases remapped to warm tokens during migration
         'fv-noir': '#24211E',
         'fv-offwhite': '#FAF8F5',
         'fv-slate': '#57524C',
@@ -40,8 +37,9 @@ module.exports = {
         'fv-stone': '#DDD7CF',
       },
       fontFamily: {
-        sans: ['"Manrope"', '-apple-system', 'BlinkMacSystemFont', 'sans-serif'],
-        serif: ['"Cormorant Garamond"', 'Georgia', 'serif'],
+        sans: ['"Allo"', '-apple-system', 'BlinkMacSystemFont', 'sans-serif'],
+        display: ['"Unbounded"', '"Allo"', '-apple-system', 'BlinkMacSystemFont', 'sans-serif'],
+        serif: ['"Unbounded"', '"Allo"', '-apple-system', 'BlinkMacSystemFont', 'sans-serif'],
         mono: ['"JetBrains Mono"', 'monospace'],
       },
     },

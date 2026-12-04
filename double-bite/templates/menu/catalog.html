@@ -173,7 +173,7 @@
         <span class="font-sans text-xs font-medium tracking-wider uppercase text-db-crust-dark block mb-2">
           Авторська гастрономія · Сезонне меню
         </span>
-        <h1 class="font-serif text-4xl sm:text-5xl font-medium text-db-text tracking-tight leading-[1.06]">
+        <h1 class="font-display text-4xl sm:text-5xl font-medium text-db-text tracking-tight leading-[1.06]">
           Каталог страв
         </h1>
         <p class="mt-2 font-sans text-sm text-db-muted max-w-xl leading-relaxed">
@@ -317,7 +317,7 @@
         {% include "menu/_dish_card.html" %}
       {% empty %}
         <div class="col-span-full py-16 px-6 text-center rounded-2xl border border-dashed border-db-linen bg-white">
-          <p class="font-serif text-2xl sm:text-3xl font-medium text-db-text mb-2">Страв за обраними критеріями не знайдено</p>
+          <p class="font-display text-2xl sm:text-3xl font-medium text-db-text mb-2">Страв за обраними критеріями не знайдено</p>
           <p class="font-sans text-sm text-db-muted mb-6">Спробуйте змінити параметри пошуку або скинути фільтри</p>
           <a href="{% url 'menu:catalog' %}" class="db-btn-primary inline-flex items-center justify-center min-h-[44px] px-6 py-2.5 rounded-lg bg-db-noir text-white text-sm font-sans font-medium hover:bg-db-ink transition-colors">
             Показати все меню
@@ -434,7 +434,7 @@
               <img :src="modalDish.image" :alt="modalDish.title" class="w-full h-full object-cover">
             </template>
             <template x-if="!modalDish.image">
-              <div class="w-full h-full flex items-center justify-center text-db-subtle font-serif italic text-sm">
+              <div class="w-full h-full flex items-center justify-center text-db-subtle font-display text-sm">
                 Double Bite
               </div>
             </template>
@@ -446,7 +446,7 @@
 
           <div class="flex flex-col justify-between gap-5">
             <div>
-              <h2 id="modal-title" class="font-serif text-2xl sm:text-3xl font-medium text-db-text leading-tight mb-2" x-text="modalDish.title"></h2>
+              <h2 id="modal-title" class="font-display text-2xl sm:text-3xl font-medium text-db-text leading-tight mb-2" x-text="modalDish.title"></h2>
               <p class="font-sans text-sm text-db-muted leading-relaxed mb-4" x-text="modalDish.description"></p>
 
               <div class="space-y-2 py-3 border-t border-b border-db-linen text-xs">
