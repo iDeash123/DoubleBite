@@ -35,6 +35,11 @@
   get modalTotalPrice() {
     return this.formatPrice(this.modalUnitPrice * this.modalQuantity);
   },
+  get modalHasMacros() {
+    return (Number(this.modalDish.proteins) || 0) > 0
+      || (Number(this.modalDish.fats) || 0) > 0
+      || (Number(this.modalDish.carbs) || 0) > 0;
+  },
   setModalOption(id, delta) {
     this.modalSelectedOptionId = id ? String(id) : '';
     this.modalOptionDelta = parseFloat(delta || 0) || 0;
@@ -457,6 +462,29 @@
                 <div class="flex items-center justify-between gap-3" x-show="modalDish.calories > 0">
                   <span class="font-sans text-db-subtle">Калорійність</span>
                   <span class="font-mono tabular-nums db-tabular text-db-text font-medium whitespace-nowrap" x-text="modalDish.calories + ' ккал'"></span>
+                </div>
+                <div
+                  x-show="modalHasMacros"
+                  class="pt-2 border-t border-db-linen/60"
+                >
+                  <div class="flex items-center justify-between gap-2 mb-1.5">
+                    <span class="font-sans text-db-subtle">Харчова цінність</span>
+                    <span class="font-mono text-[11px] text-db-subtle">БЖВ</span>
+                  </div>
+                  <div class="grid grid-cols-3 gap-2">
+                    <div class="rounded-lg bg-db-paper border border-db-linen px-2 py-1.5 text-center">
+                      <div class="text-[11px] font-sans text-db-subtle">Білки</div>
+                      <div class="font-mono tabular-nums db-tabular text-db-text font-medium whitespace-nowrap mt-0.5" x-text="(Number(modalDish.proteins) || 0) + ' г'"></div>
+                    </div>
+                    <div class="rounded-lg bg-db-paper border border-db-linen px-2 py-1.5 text-center">
+                      <div class="text-[11px] font-sans text-db-subtle">Жири</div>
+                      <div class="font-mono tabular-nums db-tabular text-db-text font-medium whitespace-nowrap mt-0.5" x-text="(Number(modalDish.fats) || 0) + ' г'"></div>
+                    </div>
+                    <div class="rounded-lg bg-db-paper border border-db-linen px-2 py-1.5 text-center">
+                      <div class="text-[11px] font-sans text-db-subtle">Вуглеводи</div>
+                      <div class="font-mono tabular-nums db-tabular text-db-text font-medium whitespace-nowrap mt-0.5" x-text="(Number(modalDish.carbs) || 0) + ' г'"></div>
+                    </div>
+                  </div>
                 </div>
                 <div class="flex items-start justify-between gap-3" x-show="modalDish.allergens">
                   <span class="font-sans text-db-subtle shrink-0">Алергени</span>

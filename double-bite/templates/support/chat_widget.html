@@ -1469,7 +1469,10 @@ window.__formatMarkdown = function(text) {
         shouldScrollInFinally = true;
       } finally {
         if (cartMutated && window.htmx) {
-          htmx.ajax('GET', '{% url 'orders:cart_badge' %}', { target: '#cart-badge', swap: 'outerHTML' });
+          window.htmx.ajax('GET', '{% url 'orders:cart_badge' %}', { target: '#cart-badge', swap: 'outerHTML' });
+          if (typeof window.htmx.trigger === 'function' && typeof document !== 'undefined' && document.body) {
+            window.htmx.trigger(document.body, 'cartUpdated');
+          }
         }
         if (this.abortController === controller) {
           this.abortController = null;

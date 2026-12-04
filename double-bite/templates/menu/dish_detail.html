@@ -141,19 +141,44 @@
         </div>
       {% endif %}
 
-      <div class="grid grid-cols-3 gap-2 sm:gap-3 py-5 border-t border-b border-db-linen">
-        <div class="rounded-xl bg-db-boucle border border-db-linen px-2 py-3 sm:p-3.5 text-center">
-          <div class="text-[11px] sm:text-xs font-sans text-db-subtle mb-1">Вага</div>
-          <div class="font-mono tabular-nums db-tabular font-semibold text-xs sm:text-sm text-db-text whitespace-nowrap">{{ dish.weight_grams }} г</div>
+      <div class="py-5 border-t border-b border-db-linen space-y-3">
+        <div class="grid grid-cols-3 gap-2 sm:gap-3">
+          <div class="rounded-xl bg-db-boucle border border-db-linen px-2 py-3 sm:p-3.5 text-center">
+            <div class="text-[11px] sm:text-xs font-sans text-db-subtle mb-1">Вага</div>
+            <div class="font-mono tabular-nums db-tabular font-semibold text-xs sm:text-sm text-db-text whitespace-nowrap">{{ dish.weight_grams }} г</div>
+          </div>
+          <div class="rounded-xl bg-db-boucle border border-db-linen px-2 py-3 sm:p-3.5 text-center">
+            <div class="text-[11px] sm:text-xs font-sans text-db-subtle mb-1">Калорії</div>
+            <div class="font-mono tabular-nums db-tabular font-semibold text-xs sm:text-sm text-db-text whitespace-nowrap">{% if dish.calories %}{{ dish.calories }} ккал{% else %}—{% endif %}</div>
+          </div>
+          <div class="rounded-xl bg-db-boucle border border-db-linen px-2 py-3 sm:p-3.5 text-center">
+            <div class="text-[11px] sm:text-xs font-sans text-db-subtle mb-1">Статус</div>
+            <div class="font-sans font-semibold text-xs sm:text-sm text-emerald-700 whitespace-nowrap">В наявності</div>
+          </div>
         </div>
-        <div class="rounded-xl bg-db-boucle border border-db-linen px-2 py-3 sm:p-3.5 text-center">
-          <div class="text-[11px] sm:text-xs font-sans text-db-subtle mb-1">Калорії</div>
-          <div class="font-mono tabular-nums db-tabular font-semibold text-xs sm:text-sm text-db-text whitespace-nowrap">{% if dish.calories %}{{ dish.calories }} ккал{% else %}—{% endif %}</div>
-        </div>
-        <div class="rounded-xl bg-db-boucle border border-db-linen px-2 py-3 sm:p-3.5 text-center">
-          <div class="text-[11px] sm:text-xs font-sans text-db-subtle mb-1">Статус</div>
-          <div class="font-sans font-semibold text-xs sm:text-sm text-emerald-700 whitespace-nowrap">В наявності</div>
-        </div>
+
+        {% if dish.proteins_grams or dish.fats_grams or dish.carbs_grams %}
+          <div class="rounded-xl bg-db-paper border border-db-linen px-4 py-3">
+            <div class="flex items-center justify-between gap-2 mb-2">
+              <span class="text-[11px] sm:text-xs font-sans font-medium text-db-subtle">Харчова цінність на порцію</span>
+              <span class="text-[11px] font-mono text-db-subtle">БЖВ</span>
+            </div>
+            <div class="grid grid-cols-3 gap-2 sm:gap-3">
+              <div class="rounded-lg bg-white border border-db-linen/60 px-2 py-2 text-center">
+                <div class="text-[11px] font-sans text-db-subtle mb-0.5">Білки</div>
+                <div class="font-mono tabular-nums db-tabular font-semibold text-xs sm:text-sm text-db-text whitespace-nowrap">{{ dish.proteins_grams|default:0 }} г</div>
+              </div>
+              <div class="rounded-lg bg-white border border-db-linen/60 px-2 py-2 text-center">
+                <div class="text-[11px] font-sans text-db-subtle mb-0.5">Жири</div>
+                <div class="font-mono tabular-nums db-tabular font-semibold text-xs sm:text-sm text-db-text whitespace-nowrap">{{ dish.fats_grams|default:0 }} г</div>
+              </div>
+              <div class="rounded-lg bg-white border border-db-linen/60 px-2 py-2 text-center">
+                <div class="text-[11px] font-sans text-db-subtle mb-0.5">Вуглеводи</div>
+                <div class="font-mono tabular-nums db-tabular font-semibold text-xs sm:text-sm text-db-text whitespace-nowrap">{{ dish.carbs_grams|default:0 }} г</div>
+              </div>
+            </div>
+          </div>
+        {% endif %}
       </div>
 
       {% if dish.allergens %}

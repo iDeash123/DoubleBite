@@ -16,7 +16,10 @@
   </div>
 
   {% partialdef cart-content inline %}
-  <div id="cart-content">
+  <div id="cart-content"
+       hx-get="{% url 'orders:cart' %}"
+       hx-trigger="cartUpdated from:body"
+       hx-swap="outerHTML">
     {% if not cart or not items %}
       <div class="py-16 px-6 text-center rounded-2xl border border-dashed border-db-linen bg-white">
         <div class="w-16 h-16 mx-auto rounded-2xl bg-db-boucle border border-db-linen flex items-center justify-center mb-4 text-db-crust">

@@ -1,5 +1,4 @@
 {% extends "base.html" %}
-{% load account %}
 
 {% block title %}Підтвердження email — Double Bite{% endblock %}
 {% block meta_description %}Підтвердження електронної пошти для активації облікового запису Double Bite.{% endblock %}
@@ -9,7 +8,6 @@
   <div class="max-w-lg mx-auto">
     <div class="bg-white p-6 sm:p-10 border border-db-linen rounded-2xl shadow-sm">
       {% if confirmation %}
-        {% user_display confirmation.email_address.user as user_display_name %}
         {% if can_confirm %}
           <div class="mb-6">
             <p class="font-sans text-xs font-medium text-db-crust-dark mb-2">
@@ -23,11 +21,19 @@
             </p>
           </div>
 
-          <div class="p-4 sm:p-5 rounded-xl bg-db-paper border border-db-linen font-sans text-sm text-db-text leading-relaxed mb-8">
-            Будь ласка, підтвердіть, що адреса
-            <a href="mailto:{{ confirmation.email_address.email }}" class="font-semibold text-db-crust-dark hover:underline break-all">{{ confirmation.email_address.email }}</a>
-            належить користувачу <strong class="font-semibold">{{ user_display_name }}</strong>.
-          </div>
+          {% with full_name=confirmation.email_address.user.get_full_name %}
+            <div class="p-4 sm:p-5 rounded-xl bg-db-paper border border-db-linen font-sans text-sm text-db-text leading-relaxed mb-8">
+              {% if full_name and full_name != confirmation.email_address.email %}
+                Будь ласка, підтвердіть електронну адресу
+                <a href="mailto:{{ confirmation.email_address.email }}" class="font-semibold text-db-crust-dark hover:underline break-all">{{ confirmation.email_address.email }}</a>
+                для облікового запису <strong class="font-semibold">{{ full_name }}</strong> у Double Bite.
+              {% else %}
+                Будь ласка, підтвердіть електронну адресу
+                <a href="mailto:{{ confirmation.email_address.email }}" class="font-semibold text-db-crust-dark hover:underline break-all">{{ confirmation.email_address.email }}</a>
+                для вашого облікового запису Double Bite.
+              {% endif %}
+            </div>
+          {% endwith %}
 
           {% url 'account_confirm_email' confirmation.key as action_url %}
           <form method="post" action="{{ action_url }}" class="space-y-5">
