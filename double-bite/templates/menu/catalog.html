@@ -212,6 +212,24 @@
       >
         Усі страви
       </button>
+      <button
+        type="button"
+        @click="setCategory('{{ promotions_slug }}')"
+        :aria-pressed="category === '{{ promotions_slug }}' ? 'true' : 'false'"
+        :class="category === '{{ promotions_slug }}' ? 'bg-db-noir text-white border-db-noir shadow-sm' : 'bg-db-boucle border-db-crust/30 text-db-crust-dark hover:border-db-noir/40'"
+        class="rounded-lg min-h-[40px] px-4 py-2 text-sm font-sans font-medium whitespace-nowrap shrink-0 border inline-flex items-center gap-1.5 transition-[color,background-color,border-color] duration-150"
+      >
+        <svg class="w-4 h-4 shrink-0" fill="none" stroke="currentColor" stroke-width="1.9" viewBox="0 0 24 24" aria-hidden="true">
+          <path stroke-linecap="round" stroke-linejoin="round" d="M7 7h.01M7 3h5c.512 0 1.024.195 1.414.586l7 7a2 2 0 010 2.828l-7 7a2 2 0 01-2.828 0l-7-7A1.994 1.994 0 013 12V7a4 4 0 014-4z"/>
+        </svg>
+        <span>Акції</span>
+        {% if active_promotions_count %}
+          <span
+            :class="category === '{{ promotions_slug }}' ? 'bg-white/20 text-white' : 'bg-white text-db-crust-dark border border-db-crust/30'"
+            class="px-1.5 py-0.5 rounded-full text-[11px] font-mono db-tabular leading-none"
+          >{{ active_promotions_count }}</span>
+        {% endif %}
+      </button>
       {% for cat in categories %}
         <button
           type="button"
@@ -317,13 +335,46 @@
     {% if request.headers.hx_request and not request.headers.hx_history_restore_request %}
       <span id="total-dishes" hx-swap-oob="true">Всього позицій у меню: <strong class="text-fv-noir">{{ total_dishes }}</strong></span>
     {% endif %}
+    {% if is_promotions_tab and active_promotions %}
+      <div class="mb-6 grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4" aria-label="Актуальні акції">
+        {% for promo in active_promotions %}
+          <div class="bg-db-paper border border-db-linen rounded-2xl p-4 sm:p-5 flex flex-col justify-between gap-3">
+            <div class="space-y-2">
+              <div class="flex items-start justify-between gap-2">
+                <h2 class="font-display text-lg font-medium text-db-text leading-snug">{{ promo.title }}</h2>
+                <span class="px-2.5 py-1 rounded-full bg-db-noir text-white font-mono db-tabular text-xs font-semibold whitespace-nowrap shrink-0">
+                  {{ promo.badge }}
+                </span>
+              </div>
+              {% if promo.description %}
+                <p class="font-sans text-xs text-db-muted leading-relaxed">{{ promo.description }}</p>
+              {% endif %}
+            </div>
+            <div class="flex flex-wrap items-center gap-2 pt-2 border-t border-db-linen text-[11px] font-sans text-db-subtle">
+              <span class="px-2 py-0.5 rounded-md bg-white border border-db-linen text-db-text">{{ promo.scope_label }}</span>
+              {% if promo.min_order_label %}
+                <span class="px-2 py-0.5 rounded-md bg-white border border-db-linen font-mono db-tabular">{{ promo.min_order_label }}</span>
+              {% endif %}
+              {% if promo.ends_at %}
+                <span class="font-mono db-tabular">До {{ promo.ends_at|date:"d.m.Y" }}</span>
+              {% endif %}
+            </div>
+          </div>
+        {% endfor %}
+      </div>
+    {% endif %}
     <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-6">
       {% for dish in dishes %}
         {% include "menu/_dish_card.html" %}
       {% empty %}
         <div class="col-span-full py-16 px-6 text-center rounded-2xl border border-dashed border-db-linen bg-white">
-          <p class="font-display text-2xl sm:text-3xl font-medium text-db-text mb-2">Страв за обраними критеріями не знайдено</p>
-          <p class="font-sans text-sm text-db-muted mb-6">Спробуйте змінити параметри пошуку або скинути фільтри</p>
+          {% if is_promotions_tab and not active_promotions %}
+            <p class="font-display text-2xl sm:text-3xl font-medium text-db-text mb-2">Наразі активних акцій немає</p>
+            <p class="font-sans text-sm text-db-muted mb-6">Зазирніть пізніше або перегляньте всі страви з нашого меню</p>
+          {% else %}
+            <p class="font-display text-2xl sm:text-3xl font-medium text-db-text mb-2">Страв за обраними критеріями не знайдено</p>
+            <p class="font-sans text-sm text-db-muted mb-6">Спробуйте змінити параметри пошуку або скинути фільтри</p>
+          {% endif %}
           <a href="{% url 'menu:catalog' %}" class="db-btn-primary inline-flex items-center justify-center min-h-[44px] px-6 py-2.5 rounded-lg bg-db-noir text-white text-sm font-sans font-medium hover:bg-db-ink transition-colors">
             Показати все меню
           </a>

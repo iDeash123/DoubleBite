@@ -29,6 +29,7 @@ from .models import (
 logger = logging.getLogger('menu')
 
 _CENT = Decimal('0.01')
+PROMOTIONS_CATEGORY_SLUG = 'promotions'
 
 _ALLERGEN_EXACT_EN_ALIASES: dict[str, str] = {
     'sesame': AllergenCode.SESAME,
@@ -890,6 +891,8 @@ def filter_dishes(
     max_calories: int | None = None,
     exclude_allergens: Sequence[str] | None = None,
     only_available: bool = True,
+    only_promoted: bool = False,
+    active_promotions: Sequence[Promotion] | None = None,
     ordering: str | None = None,
     prefetch_options: bool = False,
 ) -> QuerySet[Dish]:
@@ -904,6 +907,31 @@ def filter_dishes(
         cleaned_slug = str(category_slug).strip()
         if cleaned_slug:
             queryset = queryset.filter(category__slug=cleaned_slug)
+
+    if only_promoted:
+        promos = list(active_promotions) if active_promotions is not None else get_active_promotions()
+        if not promos:
+            return queryset.none()
+        has_global_promo = False
+        promo_dish_ids: set[int] = set()
+        promo_cat_ids: set[int] = set()
+        for promo in promos:
+            raw_dishes = list(promo.applicable_dishes.all())
+            raw_cats = list(promo.applicable_categories.all())
+            if not raw_dishes and not raw_cats:
+                has_global_promo = True
+                break
+            promo_dish_ids.update(d.id for d in raw_dishes)
+            promo_cat_ids.update(c.id for c in raw_cats if c.is_active)
+        if not has_global_promo:
+            if not promo_dish_ids and not promo_cat_ids:
+                return queryset.none()
+            promo_q = Q()
+            if promo_dish_ids:
+                promo_q |= Q(id__in=promo_dish_ids)
+            if promo_cat_ids:
+                promo_q |= Q(category_id__in=promo_cat_ids)
+            queryset = queryset.filter(promo_q).distinct()
 
     if query:
         cleaned_query = str(query).strip()
@@ -1096,6 +1124,62 @@ def search_dishes_for_agent(
             dishes = list(fallback_qs.order_by('id')[:limit])
 
     return [serialize_dish_for_agent(dish) for dish in dishes[:limit]]
+
+
+def _format_decimal_compact(value: Decimal) -> str:
+    quantized = value.quantize(_CENT, rounding=ROUND_HALF_UP)
+    text = f'{quantized:.2f}'
+    if text.endswith('.00'):
+        return text[:-3]
+    if text.endswith('0'):
+        return text[:-1]
+    return text
+
+
+def format_promotion_badge(promo: Promotion) -> str:
+    val = promo.discount_value if promo.discount_value is not None else Decimal('0.00')
+    if promo.promo_type == PromoType.PERCENT:
+        return f'-{_format_decimal_compact(val)}%'
+    if promo.promo_type == PromoType.FIXED_AMOUNT:
+        return f'-{_format_decimal_compact(val)} ₴'
+    if val > Decimal('0.00'):
+        return f'-{_format_decimal_compact(val)} ₴'
+    return 'Спецпропозиція'
+
+
+def serialize_catalog_promotions(promotions: Sequence[Promotion]) -> list[dict[str, Any]]:
+    cards: list[dict[str, Any]] = []
+    for promo in promotions:
+        cats = [c.name for c in promo.applicable_categories.all() if c.is_active]
+        dishes = [
+            d.title
+            for d in promo.applicable_dishes.all()
+            if d.is_available and d.category.is_active
+        ]
+        if not cats and not dishes:
+            scope_label = 'На все меню'
+        else:
+            parts: list[str] = []
+            if cats:
+                parts.append(', '.join(cats[:3]))
+            if dishes:
+                parts.append(f'Обрані страви ({len(dishes)})')
+            scope_label = ' · '.join(parts)
+        cards.append({
+            'id': promo.id,
+            'title': promo.title,
+            'description': (promo.description or '').strip(),
+            'badge': format_promotion_badge(promo),
+            'min_order_amount': promo.min_order_amount,
+            'min_order_label': (
+                f'Від {_format_decimal_compact(promo.min_order_amount)} грн'
+                if promo.min_order_amount and promo.min_order_amount > Decimal('0.00')
+                else ''
+            ),
+            'scope_label': scope_label,
+            'ends_at': promo.ends_at,
+        })
+    return cards
 
 
 def get_active_promotions(*, now: datetime | None = None) -> list[Promotion]:

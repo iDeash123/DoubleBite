@@ -510,3 +510,56 @@ class MenuViewsTest(TestCase):
         free_cart = self.client.get(reverse('orders:cart'))
         self.assertIn('Безкоштовно', free_cart.content.decode('utf-8'))
 
+    def test_catalog_promotions_tab_filters_promoted_dishes_and_shows_promo_cards(self):
+        from menu.models import Promotion, PromoType
+
+        promo = Promotion.objects.create(
+            title='Бургер тижня -15%',
+            slug='burger-week-15',
+            description='Знижка 15% на фірмовий бургер.',
+            promo_type=PromoType.PERCENT,
+            discount_value=Decimal('15.00'),
+            min_order_amount=Decimal('250.00'),
+            is_active=True,
+        )
+        promo.applicable_dishes.add(self.dish_burger)
+
+        catalog_resp = self.client.get(reverse('menu:catalog'))
+        self.assertEqual(catalog_resp.status_code, 200)
+        catalog_html = catalog_resp.content.decode('utf-8')
+        self.assertIn('Акції', catalog_html)
+        self.assertIn("setCategory('promotions')", catalog_html)
+
+        promo_resp = self.client.get(reverse('menu:catalog'), {'category': 'promotions'})
+        self.assertEqual(promo_resp.status_code, 200)
+        self.assertTrue(promo_resp.context['is_promotions_tab'])
+        dishes = list(promo_resp.context['dishes'])
+        self.assertEqual(dishes, [self.dish_burger])
+        promo_html = promo_resp.content.decode('utf-8')
+        self.assertIn('Бургер тижня -15%', promo_html)
+        self.assertIn('-15%', promo_html)
+        self.assertIn('Від 250 грн', promo_html)
+
+        slug_resp = self.client.get(reverse('menu:dish_detail', kwargs={'dish_slug': 'promotions'}))
+        self.assertEqual(slug_resp.status_code, 200)
+        self.assertTemplateUsed(slug_resp, 'menu/catalog.html')
+        self.assertEqual(list(slug_resp.context['dishes']), [self.dish_burger])
+
+        htmx_resp = self.client.get(
+            reverse('menu:catalog'),
+            {'category': 'promotions'},
+            HTTP_HX_REQUEST='true',
+        )
+        self.assertEqual(htmx_resp.status_code, 200)
+        htmx_html = htmx_resp.content.decode('utf-8')
+        self.assertIn('Бургер тижня -15%', htmx_html)
+        self.assertIn(self.dish_burger.title, htmx_html)
+        self.assertNotIn(self.dish_margarita.title, htmx_html)
+
+    def test_catalog_promotions_tab_empty_state_when_no_active_promotions(self):
+        resp = self.client.get(reverse('menu:catalog'), {'category': 'promotions'})
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(list(resp.context['dishes']), [])
+        html = resp.content.decode('utf-8')
+        self.assertIn('Наразі активних акцій немає', html)
+

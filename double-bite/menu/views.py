@@ -11,11 +11,14 @@ from django.views.generic import TemplateView
 
 from .models import Category, Dish
 from .selectors import (
+    PROMOTIONS_CATEGORY_SLUG,
     SORT_OPTIONS,
     filter_dishes,
     get_active_categories,
+    get_active_promotions,
     get_available_dish_by_slug,
     get_home_page_context,
+    serialize_catalog_promotions,
 )
 
 DISHES_PER_PAGE = 12
@@ -75,19 +78,28 @@ def catalog_view(request: HttpRequest, category_slug: str | None = None) -> Http
     except (ValueError, TypeError):
         page_number = 1
 
+    is_promotions_tab = category_slug == PROMOTIONS_CATEGORY_SLUG
+    is_htmx_partial = (
+        request.headers.get('HX-Request', '').lower() in ('true', '1')
+        and request.headers.get('HX-History-Restore-Request', '').lower() not in ('true', '1')
+    )
+    active_promotions = (
+        get_active_promotions()
+        if (is_promotions_tab or not is_htmx_partial)
+        else []
+    )
+
     dishes_qs = filter_dishes(
-        category_slug=category_slug,
+        category_slug=None if is_promotions_tab else category_slug,
         query=query,
         max_price=max_price,
         is_vegetarian=is_vegetarian,
         is_spicy=is_spicy,
         only_available=True,
+        only_promoted=is_promotions_tab,
+        active_promotions=active_promotions if is_promotions_tab else None,
         ordering=ordering,
         prefetch_options=True,
-    )
-    is_htmx_partial = (
-        request.headers.get('HX-Request', '').lower() in ('true', '1')
-        and request.headers.get('HX-History-Restore-Request', '').lower() not in ('true', '1')
     )
     categories = [] if is_htmx_partial else get_active_categories()
 
@@ -100,6 +112,12 @@ def catalog_view(request: HttpRequest, category_slug: str | None = None) -> Http
         'paginator': paginator,
         'categories': categories,
         'selected_category': category_slug,
+        'is_promotions_tab': is_promotions_tab,
+        'promotions_slug': PROMOTIONS_CATEGORY_SLUG,
+        'active_promotions': (
+            serialize_catalog_promotions(active_promotions) if is_promotions_tab else []
+        ),
+        'active_promotions_count': len(active_promotions),
         'search_query': query or '',
         'is_vegetarian': is_vegetarian,
         'is_spicy': is_spicy,
@@ -115,6 +133,9 @@ def catalog_view(request: HttpRequest, category_slug: str | None = None) -> Http
 
 
 def menu_slug_dispatch_view(request: HttpRequest, dish_slug: str) -> HttpResponse:
+    if dish_slug == PROMOTIONS_CATEGORY_SLUG:
+        return catalog_view(request, category_slug=PROMOTIONS_CATEGORY_SLUG)
+
     category = Category.objects.filter(slug=dish_slug, is_active=True).first()
     if category:
         return catalog_view(request, category_slug=dish_slug)
