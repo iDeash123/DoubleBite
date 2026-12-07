@@ -5,6 +5,7 @@ from typing import Any
 
 from config.constants import DEFAULT_RESTAURANT_HOTLINE
 from django.conf import settings
+from django.core.exceptions import ValidationError
 from django.db.models import Q
 from django.http import Http404, HttpRequest
 from menu.models import Dish, DishOption, UpsellGroup
@@ -21,8 +22,11 @@ from orders.exceptions import (
     DishNotFoundError,
     DishUnavailableError,
     InvalidOptionError,
+    OrderMinimumAmountError,
+    StripeCheckoutError,
 )
-from orders.services import CartService
+from orders.models import PaymentMethod
+from orders.services import CartService, OrderService
 
 from support.media import user_can_access_attachment
 from support.memory import (
@@ -644,11 +648,62 @@ SUPPORT_AGENT_TOOLS: list[dict[str, Any]] = [
             'name': 'view_cart',
             'description': (
                 'Отримати поточний склад кошика клієнта (список страв, порції, '
-                'опції, проміжна та підсумкова сума).'
+                'опції, знижку за акцією, доставку та підсумкову суму).'
             ),
             'parameters': {
                 'type': 'object',
                 'properties': {},
+            },
+        },
+    },
+    {
+        'type': 'function',
+        'function': {
+            'name': 'prepare_or_create_chat_order',
+            'description': (
+                'Оформити замовлення прямо у чаті з поточного кошика клієнта. '
+                'Автоматично підставляє відомі імʼя, телефон, email і адресу '
+                'з профілю або памʼяті клієнта; якщо бракує обовʼязкових даних — '
+                'повертає missing_fields (запитай у клієнта лише їх). '
+                'Застосовує найкращу активну акцію, створює замовлення DB-XXXX-XXXX '
+                'і для ONLINE повертає платіжну картку Stripe Checkout.'
+            ),
+            'parameters': {
+                'type': 'object',
+                'properties': {
+                    'customer_name': {
+                        'type': 'string',
+                        'description': "Ім'я отримувача замовлення",
+                    },
+                    'customer_phone': {
+                        'type': 'string',
+                        'description': 'Контактний номер телефону (+380...)',
+                    },
+                    'customer_email': {
+                        'type': 'string',
+                        'description': 'Email клієнта для надсилання PDF-чека',
+                    },
+                    'delivery_address': {
+                        'type': 'string',
+                        'description': 'Повна адреса доставки (місто, вулиця, будинок, кв.)',
+                    },
+                    'payment_method': {
+                        'type': 'string',
+                        'enum': ['ONLINE', 'CASH', 'CARD'],
+                        'description': (
+                            "Спосіб оплати: 'ONLINE' (картка/Apple Pay/Google Pay через Stripe), "
+                            "'CASH' (готівкою курʼєру) або 'CARD' (терміналом курʼєру)"
+                        ),
+                    },
+                    'notes': {
+                        'type': 'string',
+                        'description': "Коментар до замовлення (необов'язково)",
+                    },
+                    'confirm_saved_profile': {
+                        'type': 'boolean',
+                        'description': 'Підтвердження використання збережених реквізитів профілю',
+                    },
+                },
             },
         },
     },
@@ -1782,15 +1837,236 @@ def _handle_remove_from_cart(
     }
 
 
+def _normalize_payment_method(raw: Any) -> str:
+    if raw is None or isinstance(raw, bool):
+        return ''
+    text = str(raw).strip()
+    if not text:
+        return ''
+    upper = text.upper()
+    if upper in PaymentMethod.values:
+        return upper
+    lower = text.casefold()
+    if any(tok in lower for tok in ('stripe', 'онлайн', 'online', 'apple pay', 'google pay', 'сайт')):
+        return PaymentMethod.ONLINE
+    if any(tok in lower for tok in ('готівк', 'налич', 'cash')):
+        return PaymentMethod.CASH
+    if any(tok in lower for tok in ('термінал', 'терминал', 'курʼєр', "кур'єр", 'курьер', 'card')):
+        return PaymentMethod.CARD
+    return ''
+
+
+def _extract_validation_error_message(exc: ValidationError) -> str:
+    if hasattr(exc, 'message_dict') and isinstance(exc.message_dict, dict):
+        parts: list[str] = []
+        for msgs in exc.message_dict.values():
+            if isinstance(msgs, (list, tuple)):
+                parts.extend(str(m) for m in msgs if m)
+            elif msgs:
+                parts.append(str(msgs))
+        if parts:
+            return ' '.join(parts)
+    if getattr(exc, 'messages', None):
+        return ' '.join(str(m) for m in exc.messages if m)
+    return str(exc)
+
+
+def _prefill_checkout_profile(
+    request: HttpRequest,
+    session: ChatSession | None,
+    arguments: dict[str, Any],
+) -> dict[str, str]:
+    memory = get_customer_memory(session=session, request=request)
+    user = getattr(request, 'user', None)
+    is_auth = bool(user is not None and getattr(user, 'is_authenticated', False))
+
+    user_name = ''
+    user_phone = ''
+    user_email = ''
+    user_address = ''
+    if is_auth and user is not None:
+        first_name = str(getattr(user, 'first_name', '') or '').strip()
+        last_name = str(getattr(user, 'last_name', '') or '').strip()
+        user_name = f'{first_name} {last_name}'.strip()
+        user_phone = str(getattr(user, 'phone', '') or '').strip()
+        user_email = str(getattr(user, 'email', '') or '').strip()
+        addresses_mgr = getattr(user, 'addresses', None)
+        if addresses_mgr is not None:
+            saved_addrs = list(addresses_mgr.all())
+            default_addr = next((a for a in saved_addrs if getattr(a, 'is_default', False)), None)
+            picked_addr = default_addr or (saved_addrs[0] if saved_addrs else None)
+            if picked_addr is not None and hasattr(picked_addr, 'format_full_address'):
+                user_address = str(picked_addr.format_full_address() or '').strip()
+
+    mem_name = str(getattr(memory, 'preferred_name', '') or '').strip() if memory else ''
+    mem_phone = str(getattr(memory, 'preferred_phone', '') or '').strip() if memory else ''
+    mem_email = str(getattr(memory, 'preferred_email', '') or '').strip() if memory else ''
+    mem_address = str(getattr(memory, 'preferred_address', '') or '').strip() if memory else ''
+
+    arg_name = str(arguments.get('customer_name') or '').strip()
+    arg_phone = str(arguments.get('customer_phone') or '').strip()
+    arg_email = str(arguments.get('customer_email') or '').strip()
+    arg_address = str(arguments.get('delivery_address') or '').strip()
+    arg_method = _normalize_payment_method(arguments.get('payment_method'))
+
+    return {
+        'customer_name': arg_name or user_name or mem_name,
+        'customer_phone': arg_phone or user_phone or mem_phone,
+        'customer_email': arg_email or user_email or mem_email,
+        'delivery_address': arg_address or user_address or mem_address,
+        'payment_method': arg_method,
+    }
+
+
+def _handle_prepare_or_create_chat_order(
+    arguments: dict[str, Any],
+    request: HttpRequest | None,
+    session: ChatSession | None = None,
+) -> dict[str, Any]:
+    if request is None:
+        return {
+            'status': 'error',
+            'error': 'Неможливо оформити замовлення: сесія не знайдена.',
+        }
+
+    effective_session = _resolve_active_session(request, session)
+    if effective_session is None:
+        effective_session = ChatSessionService.get_or_create_active_session(request)
+
+    resolved = _prefill_checkout_profile(request, effective_session, arguments)
+    prefilled = {k: v for k, v in resolved.items() if v}
+
+    missing: list[str] = []
+    for required_field in (
+        'customer_name',
+        'customer_phone',
+        'delivery_address',
+        'payment_method',
+    ):
+        if not resolved.get(required_field):
+            missing.append(required_field)
+
+    if missing and not resolved.get('customer_email'):
+        missing.append('customer_email')
+
+    if missing:
+        cart = CartService.get_cart(request)
+        has_cart_items = bool(
+            cart is not None
+            and any(
+                item.is_available
+                for item in cart.items.select_related('dish', 'dish__category').all()
+            )
+        )
+        if not has_cart_items:
+            return {
+                'status': 'error',
+                'error': 'Кошик порожній. Спочатку додайте страви для оформлення замовлення.',
+            }
+        return {
+            'status': 'missing_fields',
+            'missing': missing,
+            'prefilled': prefilled,
+            'message': 'Для оформлення замовлення уточніть, будь ласка, відсутні реквізити.',
+        }
+
+    notes = str(arguments.get('notes') or '').strip()
+    try:
+        result = OrderService.create_order_from_chat(
+            request=request,
+            session=effective_session,
+            customer_name=resolved['customer_name'],
+            customer_phone=resolved['customer_phone'],
+            delivery_address=resolved['delivery_address'],
+            payment_method=resolved['payment_method'],
+            customer_email=resolved['customer_email'],
+            notes=notes,
+        )
+    except ValidationError as exc:
+        return {
+            'status': 'error',
+            'error': _extract_validation_error_message(exc),
+        }
+    except (
+        CartEmptyError,
+        CartForbiddenError,
+        DishUnavailableError,
+        InvalidOptionError,
+        OrderMinimumAmountError,
+        StripeCheckoutError,
+    ) as exc:
+        return {
+            'status': 'error',
+            'error': str(exc),
+        }
+
+    if hasattr(request, 'session') and hasattr(request.session, 'save'):
+        request.session.save()
+
+    order = result.order
+    promo_title = (
+        str(order.applied_promotion.title)
+        if order.applied_promotion_id and order.applied_promotion is not None
+        else ''
+    )
+    payload: dict[str, Any] = {
+        'status': 'created',
+        'order_number': order.order_number,
+        'payment_method': order.payment_method,
+        'subtotal_amount': f'{order.subtotal_amount:.2f}',
+        'discount_amount': f'{order.discount_amount:.2f}',
+        'applied_promotion_title': promo_title,
+        'delivery_fee_amount': f'{order.delivery_fee_amount:.2f}',
+        'total_amount': f'{order.total_amount:.2f}',
+        'tracking_url': result.tracking_url,
+        'cart_items_count': 0,
+        'action': 'create_order',
+    }
+    if result.payment_url:
+        payload['payment_url'] = result.payment_url
+        payload['payment_card'] = {
+            'kind': 'payment_card',
+            'order_number': order.order_number,
+            'payment_method': order.payment_method,
+            'total_amount': f'{order.total_amount:.2f}',
+            'currency': 'грн',
+            'payment_url': result.payment_url,
+            'tracking_url': result.tracking_url,
+            'subtitle': 'Картка, Apple Pay, Google Pay',
+        }
+    if result.receipt_url:
+        payload['receipt_url'] = result.receipt_url
+
+    if order.is_online_payment:
+        payload['message'] = (
+            f'Замовлення #{order.order_number} на суму {order.total_amount:.2f} грн '
+            'створено. Натисніть кнопку «Оплатити» нижче для завершення оплати.'
+        )
+    else:
+        payload['message'] = (
+            f'Замовлення #{order.order_number} на суму {order.total_amount:.2f} грн '
+            'передано на кухню, а товарний PDF-чек надіслано на вашу пошту.'
+        )
+    return payload
+
+
 def _handle_view_cart(request: HttpRequest | None) -> dict[str, Any]:
     if request is None:
         return {'error': 'Неможливо отримати кошик: сесія не знайдена.'}
 
     cart = CartService.get_cart(request)
+    pricing = OrderService.calculate_cart_pricing(cart)
     if not cart or cart.items.count() == 0:
         return {
             'items': [],
+            'subtotal_amount': 0.0,
+            'discount_amount': 0.0,
+            'applied_promotion_title': '',
+            'delivery_fee_amount': 0.0,
             'total_amount': 0.0,
+            'estimated_order_total': 0.0,
+            'free_delivery_remaining': float(pricing.free_delivery_remaining),
+            'meets_min_amount': False,
             'cart_items_count': 0,
             'message': 'Ваш кошик наразі порожній.',
         }
@@ -1809,9 +2085,20 @@ def _handle_view_cart(request: HttpRequest | None) -> dict[str, Any]:
         }
         for item in cart.items.select_related('dish').all()
     ]
+    items_after_discount = max(
+        Decimal('0.00'),
+        pricing.subtotal_amount - pricing.discount_amount,
+    )
     return {
         'items': items_list,
-        'total_amount': float(cart.total_amount),
+        'subtotal_amount': float(pricing.subtotal_amount),
+        'discount_amount': float(pricing.discount_amount),
+        'applied_promotion_title': pricing.applied_promotion_title,
+        'delivery_fee_amount': float(pricing.delivery_fee_amount),
+        'total_amount': float(items_after_discount),
+        'estimated_order_total': float(pricing.total_amount),
+        'free_delivery_remaining': float(pricing.free_delivery_remaining),
+        'meets_min_amount': pricing.meets_min_amount,
         'cart_items_count': CartService.get_items_count(request),
     }
 
@@ -1845,4 +2132,6 @@ def execute_agent_tool(
         return _handle_remove_from_cart(arguments, request, session)
     if tool_name == 'view_cart':
         return _handle_view_cart(request)
+    if tool_name == 'prepare_or_create_chat_order':
+        return _handle_prepare_or_create_chat_order(arguments, request, session)
     return {'error': f'Невідомий інструмент: {tool_name}'}

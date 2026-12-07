@@ -902,6 +902,7 @@ class GeminiSupportAgent:
             'total_tokens': 0,
         }
         pending_cart_mutations: list[dict[str, Any]] = []
+        pending_payment_cards: list[dict[str, Any]] = []
         pending_tool_calls = False
         final_text_parts: list[str] = []
         verifier_passed = True
@@ -1069,6 +1070,23 @@ class GeminiSupportAgent:
                                 'dish_id': tool_res.get('dish_id'),
                             })
 
+                        if (
+                            fn_name == 'prepare_or_create_chat_order'
+                            and tool_res.get('status') == 'created'
+                        ):
+                            pending_cart_mutations.append({
+                                'cart_mutation': True,
+                                'cart_items_count': 0,
+                                'total_amount': 0.0,
+                                'action': 'create_order',
+                                'dish_id': None,
+                            })
+                            payment_card = tool_res.get('payment_card')
+                            if isinstance(payment_card, dict):
+                                pending_payment_cards.append({
+                                    'payment_card': payment_card,
+                                })
+
                     messages.append({
                         'role': 'tool',
                         'tool_call_id': tc_id,
@@ -1151,6 +1169,8 @@ class GeminiSupportAgent:
 
             for mutation_event in pending_cart_mutations:
                 yield mutation_event
+            for payment_card_event in pending_payment_cards:
+                yield payment_card_event
 
         latency_ms = round((time.monotonic() - start_time) * 1000, 1)
         await sync_to_async(self._record_audit_log, thread_sensitive=True)(

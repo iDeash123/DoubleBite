@@ -648,11 +648,37 @@ window.__formatMarkdown = function(text) {
         sender: 'ai',
         content: text,
         attachments: [],
+        structured_payload: null,
         created_at: '',
         error: '',
         showOperatorFallback: false,
         cartUpdated: false
       };
+    },
+    isSafeExternalUrl(url) {
+      if (!url || typeof url !== 'string') return false;
+      const trimmed = url.trim();
+      return /^https?:\/\/[^\s"'<>\\]+$/i.test(trimmed);
+    },
+    isSafeRelativeOrderUrl(url) {
+      if (!url || typeof url !== 'string') return false;
+      const trimmed = url.trim();
+      return /^\/orders\/(?:tracking|receipt)\/[^\s"'<>\\]+$/i.test(trimmed) && !trimmed.includes('//');
+    },
+    isPaymentCardMessage(msg) {
+      return Boolean(
+        msg &&
+        msg.structured_payload &&
+        msg.structured_payload.kind === 'payment_card' &&
+        this.isSafeExternalUrl(msg.structured_payload.payment_url)
+      );
+    },
+    isOrderPaidMessage(msg) {
+      return Boolean(
+        msg &&
+        msg.structured_payload &&
+        msg.structured_payload.kind === 'order_paid'
+      );
     },
     normalizeMessage(m) {
       return {
@@ -662,6 +688,7 @@ window.__formatMarkdown = function(text) {
         sender: m.sender || (m.role === 'user' ? 'user' : (m.role === 'operator' ? 'operator' : (m.role === 'system' ? 'system' : 'ai'))),
         content: m.content || '',
         attachments: Array.isArray(m.attachments) ? m.attachments : [],
+        structured_payload: (m && m.structured_payload && typeof m.structured_payload === 'object') ? m.structured_payload : null,
         created_at: m.created_at || '',
         error: '',
         showOperatorFallback: false,
@@ -714,7 +741,7 @@ window.__formatMarkdown = function(text) {
         const idx = this.messages.findIndex(m => m._key === this.streamingAssistantKey);
         if (idx !== -1) {
           const target = this.messages[idx];
-          if (!String(target.content || '').trim() && !target.error && !target.cartUpdated) {
+          if (!String(target.content || '').trim() && !target.error && !target.cartUpdated && !target.structured_payload) {
             this.messages.splice(idx, 1);
           }
         }
@@ -791,6 +818,9 @@ window.__formatMarkdown = function(text) {
               const target = this.messages[streamIdx];
               target.id = incomingId;
               target.created_at = incoming.created_at || target.created_at;
+              if (incoming.structured_payload && typeof incoming.structured_payload === 'object') {
+                target.structured_payload = incoming.structured_payload;
+              }
               this.lastMessageId = Math.max(this.lastMessageId, incomingId);
               return false;
             }
@@ -803,6 +833,9 @@ window.__formatMarkdown = function(text) {
             const target = this.messages[pendingAiIdx];
             target.id = incomingId;
             target.created_at = incoming.created_at || target.created_at;
+            if (incoming.structured_payload && typeof incoming.structured_payload === 'object') {
+              target.structured_payload = incoming.structured_payload;
+            }
             this.lastMessageId = Math.max(this.lastMessageId, incomingId);
             return false;
           }
@@ -876,6 +909,26 @@ window.__formatMarkdown = function(text) {
         this.stopPolling();
       };
       es.addEventListener('message', (evt) => {
+        if (this.eventSource !== es) return;
+        const payload = this.parseSsePayload(evt);
+        if (!payload) return;
+        if (payload.session_uuid) {
+          if (this.sessionUuid && payload.session_uuid !== this.sessionUuid) {
+            this.stopRealtime();
+            this.loadHistory();
+            return;
+          }
+          if (!this.sessionUuid) {
+            this.sessionUuid = payload.session_uuid;
+          }
+        }
+        const msg = payload.data && typeof payload.data === 'object' ? payload.data : payload;
+        this.lastHistorySyncAt = Date.now();
+        if (this.mergeIncomingMessage(msg)) {
+          this.scrollToBottom();
+        }
+      });
+      es.addEventListener('order_paid', (evt) => {
         if (this.eventSource !== es) return;
         const payload = this.parseSsePayload(evt);
         if (!payload) return;
@@ -1275,6 +1328,7 @@ window.__formatMarkdown = function(text) {
             sender: 'ai',
             content: '',
             attachments: [],
+            structured_payload: null,
             created_at: '',
             error: '',
             showOperatorFallback: false,
@@ -1289,6 +1343,10 @@ window.__formatMarkdown = function(text) {
               const data = JSON.parse(trimmed.slice(6));
               if (data.token) {
                 assistantMsg.content += data.token;
+                chunkUpdated = true;
+              }
+              if (data.payment_card && typeof data.payment_card === 'object') {
+                assistantMsg.structured_payload = data.payment_card;
                 chunkUpdated = true;
               }
               if (data.escalated) {
@@ -2183,11 +2241,13 @@ window.__formatMarkdown = function(text) {
             <div
               :class="msg.sender === 'user'
                 ? 'bg-db-noir text-white px-3.5 py-2.5 text-[13px] font-sans leading-relaxed max-w-[85%] rounded-2xl rounded-br-sm'
-                : (msg.sender === 'system'
-                  ? 'bg-amber-50 text-amber-950 border border-amber-200 px-3.5 py-2.5 text-[13px] font-sans leading-relaxed max-w-[85%] rounded-2xl rounded-bl-sm'
-                  : (msg.sender === 'operator'
-                    ? 'bg-emerald-50 text-db-text border border-emerald-200 px-3.5 py-2.5 text-[13px] font-sans leading-relaxed max-w-[85%] rounded-2xl rounded-bl-sm'
-                    : 'bg-db-boucle text-db-text px-3.5 py-2.5 text-[13px] font-sans leading-relaxed max-w-[85%] rounded-2xl rounded-bl-sm'))"
+                : (isOrderPaidMessage(msg)
+                  ? 'bg-emerald-50 text-emerald-800 border border-emerald-200 px-3.5 py-3 text-[13px] font-sans leading-relaxed max-w-[85%] rounded-2xl rounded-bl-sm'
+                  : (msg.sender === 'system'
+                    ? 'bg-amber-50 text-amber-950 border border-amber-200 px-3.5 py-2.5 text-[13px] font-sans leading-relaxed max-w-[85%] rounded-2xl rounded-bl-sm'
+                    : (msg.sender === 'operator'
+                      ? 'bg-emerald-50 text-db-text border border-emerald-200 px-3.5 py-2.5 text-[13px] font-sans leading-relaxed max-w-[85%] rounded-2xl rounded-bl-sm'
+                      : 'bg-db-boucle text-db-text px-3.5 py-2.5 text-[13px] font-sans leading-relaxed max-w-[85%] rounded-2xl rounded-bl-sm')))"
             >
               <div
                 :class="msg.sender === 'user' ? 'text-white/65 justify-end' : 'text-db-subtle justify-between'"
@@ -2230,7 +2290,57 @@ window.__formatMarkdown = function(text) {
                   </button>
                 </template>
               </div>
-              <div x-show="msg.content" class="whitespace-pre-wrap break-words" x-effect="$el.innerHTML = window.__formatMarkdown(msg.content)"></div>
+              <div x-show="msg.content && !isOrderPaidMessage(msg)" class="whitespace-pre-wrap break-words" x-effect="$el.innerHTML = window.__formatMarkdown(msg.content)"></div>
+              <div x-show="isOrderPaidMessage(msg)" class="space-y-2.5" role="status" aria-live="polite">
+                <div class="flex items-start gap-2">
+                  <svg class="w-4 h-4 text-emerald-700 shrink-0 mt-0.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M20 6L9 17l-5-5"></path>
+                  </svg>
+                  <div class="min-w-0">
+                    <div class="font-semibold text-emerald-800 leading-snug" x-text="msg.content || ('Оплачено · замовлення #' + (msg.structured_payload?.order_number || '') + ' передано на кухню')"></div>
+                    <div x-show="!msg.structured_payload || msg.structured_payload.receipt_emailed !== false" class="text-xs text-emerald-700 mt-0.5">Електронний чек надіслано на вашу пошту</div>
+                  </div>
+                </div>
+                <div class="flex flex-wrap items-center gap-2 pt-1">
+                  <a
+                    x-show="msg.structured_payload && isSafeRelativeOrderUrl(msg.structured_payload.tracking_url)"
+                    :href="msg.structured_payload && isSafeRelativeOrderUrl(msg.structured_payload.tracking_url) ? msg.structured_payload.tracking_url : '#'"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    class="min-h-[44px] px-3 py-1.5 rounded-lg bg-db-noir text-white hover:bg-db-ink text-xs font-sans font-medium inline-flex items-center justify-center transition-colors"
+                  >
+                    Відстежити замовлення
+                  </a>
+                  <a
+                    x-show="msg.structured_payload && isSafeRelativeOrderUrl(msg.structured_payload.receipt_url)"
+                    :href="msg.structured_payload && isSafeRelativeOrderUrl(msg.structured_payload.receipt_url) ? msg.structured_payload.receipt_url : '#'"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    class="min-h-[44px] px-3 py-1.5 rounded-lg bg-white border border-emerald-200 text-emerald-800 hover:bg-emerald-50 text-xs font-sans font-medium inline-flex items-center justify-center transition-colors"
+                  >
+                    Завантажити чек (PDF)
+                  </a>
+                </div>
+              </div>
+              <div x-show="isPaymentCardMessage(msg)" :class="msg.content ? 'mt-2.5' : ''" class="p-3 rounded-xl bg-white border border-db-linen space-y-2.5">
+                <div class="flex items-start justify-between gap-2">
+                  <div class="min-w-0">
+                    <div class="text-xs font-sans font-semibold text-db-text">
+                      <span>Оплата замовлення </span><span class="font-mono db-tabular" x-text="'#' + (msg.structured_payload?.order_number || '')"></span>
+                    </div>
+                    <div class="text-[11px] font-sans text-db-muted mt-0.5" x-text="msg.structured_payload?.subtitle || 'Картка, Apple Pay, Google Pay'"></div>
+                  </div>
+                  <div class="font-mono db-tabular text-sm font-semibold text-db-text whitespace-nowrap shrink-0" x-text="(msg.structured_payload?.total_amount || '0.00') + ' ' + (msg.structured_payload?.currency || 'грн')"></div>
+                </div>
+                <a
+                  :href="isPaymentCardMessage(msg) ? msg.structured_payload.payment_url : '#'"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  class="w-full min-h-[44px] px-4 py-2 rounded-xl bg-db-noir text-white hover:bg-db-ink text-xs font-sans font-semibold inline-flex items-center justify-center transition-colors"
+                >
+                  Оплатити
+                </a>
+              </div>
               <div x-show="msg.error" :class="msg.content ? 'mt-2' : ''" class="p-2.5 rounded-lg bg-red-50 border border-red-200 text-red-800 text-xs font-sans">
                 <div class="whitespace-pre-wrap break-words" x-text="msg.error"></div>
                 <div x-show="!isEscalated && !isResolved && msg.showOperatorFallback" class="mt-2 pt-2 border-t border-red-200">

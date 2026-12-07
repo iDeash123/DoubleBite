@@ -51,6 +51,7 @@ from support.realtime import (
     build_message_event_data,
     publish_desk_event,
     publish_session_event,
+    sanitize_structured_payload,
     subscribe_client_session_events,
 )
 from support.services import (
@@ -93,9 +94,11 @@ def _save_message(
     content: str,
     source: str | None = None,
     attachments: Sequence[ValidatedImage] | None = None,
+    structured_payload: dict[str, Any] | None = None,
 ) -> ChatMessage:
     _close_non_atomic_connections()
     validated_images = list(attachments or ())
+    clean_payload = sanitize_structured_payload(structured_payload)
     with transaction.atomic():
         session = ChatSession.objects.select_related('user').get(
             session_uuid=session_uuid
@@ -113,6 +116,7 @@ def _save_message(
             role=role,
             source=resolved_source,
             content=content,
+            structured_payload=clean_payload,
         )
         created_attachments: list[ChatAttachment] = [
             create_chat_attachment(
@@ -449,6 +453,7 @@ async def chat_stream_view(request: HttpRequest) -> HttpResponse:
 
     async def event_generator() -> AsyncGenerator[str, None]:
         assistant_chunks: list[str] = []
+        assistant_structured_payload: dict[str, Any] | None = None
         stream: Any = None
         stream_closed = False
 
@@ -468,13 +473,18 @@ async def chat_stream_view(request: HttpRequest) -> HttpResponse:
             async for event in stream:
                 if 'token' in event:
                     assistant_chunks.append(event['token'])
+                if 'payment_card' in event and isinstance(event['payment_card'], dict):
+                    assistant_structured_payload = event['payment_card']
                 line = f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
                 yield line
 
             full_reply = ''.join(assistant_chunks).strip()
-            if full_reply:
+            if full_reply or assistant_structured_payload is not None:
                 await sync_to_async(_save_message, thread_sensitive=True)(
-                    session_uuid, MessageRole.ASSISTANT, full_reply
+                    session_uuid,
+                    MessageRole.ASSISTANT,
+                    full_reply,
+                    structured_payload=assistant_structured_payload,
                 )
             yield f"data: {json.dumps({'done': True})}\n\n"
         except asyncio.CancelledError:
@@ -517,7 +527,7 @@ def _serialize_client_message(msg: ChatMessage) -> dict[str, Any]:
         if timezone.is_aware(msg.created_at)
         else msg.created_at
     )
-    return {
+    payload: dict[str, Any] = {
         'id': msg.id,
         'role': msg.role,
         'sender': _resolve_message_sender(msg.role),
@@ -525,6 +535,10 @@ def _serialize_client_message(msg: ChatMessage) -> dict[str, Any]:
         'attachments': serialize_message_attachments(msg),
         'created_at': created_at.strftime('%H:%M'),
     }
+    structured = sanitize_structured_payload(getattr(msg, 'structured_payload', None))
+    if structured is not None:
+        payload['structured_payload'] = structured
+    return payload
 
 
 def _is_operator_connected(session: ChatSession) -> bool:

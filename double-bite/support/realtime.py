@@ -52,12 +52,14 @@ SYSTEM_LABEL = 'Система'
 
 SESSION_EVENT_TYPES = frozenset({
     'message',
+    'order_paid',
     'operator_joined',
     'status_changed',
     'session_resolved',
 })
 DESK_EVENT_TYPES = frozenset({
     'message',
+    'order_paid',
     'operator_joined',
     'status_changed',
     'session_resolved',
@@ -293,6 +295,9 @@ def build_message_event_data(
         'attachments': serialize_message_attachments(msg, attachments=attachments),
         'created_at': created_str,
     }
+    structured = sanitize_structured_payload(getattr(msg, 'structured_payload', None))
+    if structured is not None:
+        payload['structured_payload'] = structured
     if msg.role == MessageRole.OPERATOR:
         resolved_op_name = operator_name
         if resolved_op_name is None:
@@ -376,6 +381,63 @@ def _is_safe_attachment_url(url: str) -> bool:
     return True
 
 
+def _is_safe_relative_order_url(url: str, prefix: str) -> bool:
+    if not url or not url.startswith(prefix):
+        return False
+    if '//' in url or '\\' in url or '\r' in url or '\n' in url or '\x00' in url:
+        return False
+    if any(ch in url for ch in ('"', "'", '<', '>')):
+        return False
+    return True
+
+
+def _is_safe_external_payment_url(url: str) -> bool:
+    if not url or not (url.startswith('https://') or url.startswith('http://')):
+        return False
+    if '\\' in url or '\r' in url or '\n' in url or '\x00' in url:
+        return False
+    if any(ch in url for ch in ('"', "'", '<', '>', ' ')):
+        return False
+    return True
+
+
+def sanitize_structured_payload(raw: Any) -> dict[str, Any] | None:
+    if not isinstance(raw, dict):
+        return None
+    kind = str(raw.get('kind') or '').strip()
+    if kind == 'payment_card':
+        payment_url = str(raw.get('payment_url') or '').strip()
+        tracking_url = str(raw.get('tracking_url') or '').strip()
+        if not _is_safe_external_payment_url(payment_url):
+            return None
+        clean_card: dict[str, Any] = {
+            'kind': 'payment_card',
+            'order_number': str(raw.get('order_number') or '').strip()[:32],
+            'payment_method': str(raw.get('payment_method') or 'ONLINE').strip()[:20],
+            'total_amount': str(raw.get('total_amount') or '0.00').strip()[:24],
+            'currency': str(raw.get('currency') or 'грн').strip()[:16],
+            'payment_url': payment_url,
+            'subtitle': str(raw.get('subtitle') or 'Картка, Apple Pay, Google Pay').strip()[:120],
+        }
+        if _is_safe_relative_order_url(tracking_url, '/orders/tracking/'):
+            clean_card['tracking_url'] = tracking_url
+        return clean_card
+    if kind == 'order_paid':
+        tracking_url = str(raw.get('tracking_url') or '').strip()
+        receipt_url = str(raw.get('receipt_url') or '').strip()
+        clean_paid: dict[str, Any] = {
+            'kind': 'order_paid',
+            'order_number': str(raw.get('order_number') or '').strip()[:32],
+            'receipt_emailed': bool(raw.get('receipt_emailed', False)),
+        }
+        if _is_safe_relative_order_url(tracking_url, '/orders/tracking/'):
+            clean_paid['tracking_url'] = tracking_url
+        if _is_safe_relative_order_url(receipt_url, '/orders/receipt/'):
+            clean_paid['receipt_url'] = receipt_url
+        return clean_paid
+    return None
+
+
 def _sanitize_attachment_list(raw_attachments: Any) -> list[dict[str, Any]]:
     if not isinstance(raw_attachments, list):
         return []
@@ -402,8 +464,8 @@ def sanitize_event_for_client(payload: dict[str, Any]) -> dict[str, Any]:
     event_id = payload.get('event_id')
     raw_data = payload.get('data') if isinstance(payload.get('data'), dict) else {}
 
-    if ev_type == 'message':
-        role = raw_data.get('role', '')
+    if ev_type in ('message', 'order_paid'):
+        role = raw_data.get('role', MessageRole.SYSTEM if ev_type == 'order_paid' else '')
         sender = raw_data.get('sender') or _resolve_sender_kind(str(role))
         if sender == 'operator':
             sender_label = OPERATOR_PUBLIC_LABEL
@@ -423,6 +485,9 @@ def sanitize_event_for_client(payload: dict[str, Any]) -> dict[str, Any]:
             'attachments': _sanitize_attachment_list(raw_data.get('attachments')),
             'created_at': raw_data.get('created_at', ''),
         }
+        structured = sanitize_structured_payload(raw_data.get('structured_payload'))
+        if structured is not None:
+            clean_data['structured_payload'] = structured
     elif ev_type == 'operator_joined':
         clean_data = {
             'status': raw_data.get('status', ChatSessionStatus.ESCALATED),
@@ -471,11 +536,16 @@ def format_event_for_desk(payload: dict[str, Any]) -> dict[str, Any]:
     event_id = payload.get('event_id')
     raw_data = dict(payload.get('data')) if isinstance(payload.get('data'), dict) else {}
 
-    if ev_type == 'message':
-        role = raw_data.get('role', '')
+    if ev_type in ('message', 'order_paid'):
+        role = raw_data.get('role', MessageRole.SYSTEM if ev_type == 'order_paid' else '')
         sender = raw_data.get('sender') or _resolve_sender_kind(str(role))
         raw_data['sender'] = sender
         raw_data['attachments'] = _sanitize_attachment_list(raw_data.get('attachments'))
+        structured = sanitize_structured_payload(raw_data.get('structured_payload'))
+        if structured is not None:
+            raw_data['structured_payload'] = structured
+        else:
+            raw_data.pop('structured_payload', None)
         if sender == 'operator':
             raw_data.setdefault('sender_label', OPERATOR_PUBLIC_LABEL)
             raw_data.setdefault('operator_name', OPERATOR_PUBLIC_LABEL)
@@ -507,7 +577,7 @@ def format_sse_event(payload: dict[str, Any]) -> str:
     event_id = payload.get('event_id')
     lines: list[str] = []
     if (
-        ev_type == 'message'
+        ev_type in ('message', 'order_paid')
         and isinstance(event_id, int)
         and not isinstance(event_id, bool)
         and event_id > 0
@@ -909,8 +979,14 @@ async def subscribe_client_session_events(
             msg_id = int(msg_data.get('id') or 0)
             if not dedup.should_deliver(msg_id):
                 continue
+            sp = msg_data.get('structured_payload')
+            msg_ev_type = (
+                'order_paid'
+                if isinstance(sp, dict) and sp.get('kind') == 'order_paid'
+                else 'message'
+            )
             ev = sanitize_event_for_client({
-                'type': 'message',
+                'type': msg_ev_type,
                 'session_uuid': session_uuid_str,
                 'event_id': msg_id,
                 'data': msg_data,
@@ -977,7 +1053,7 @@ async def subscribe_client_session_events(
                         if isinstance(payload.get('data'), dict)
                         else {}
                     )
-                    if ev_type == 'message':
+                    if ev_type in ('message', 'order_paid'):
                         if ev_data.get('role') == MessageRole.TOOL:
                             continue
                         msg_id = int(ev_data.get('id') or 0)
@@ -1047,8 +1123,14 @@ async def subscribe_client_session_events(
                 msg_id = int(msg_data.get('id') or 0)
                 if not dedup.should_deliver(msg_id):
                     continue
+                sp = msg_data.get('structured_payload')
+                msg_ev_type = (
+                    'order_paid'
+                    if isinstance(sp, dict) and sp.get('kind') == 'order_paid'
+                    else 'message'
+                )
                 ev = sanitize_event_for_client({
-                    'type': 'message',
+                    'type': msg_ev_type,
                     'session_uuid': session_uuid_str,
                     'event_id': msg_id,
                     'data': msg_data,

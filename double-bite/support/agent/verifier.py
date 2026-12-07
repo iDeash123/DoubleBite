@@ -476,7 +476,7 @@ class TurnFactLedger:
                         title=str(row.get('title') or ''),
                         price=row.get('unit_price'),
                     )
-            for key in ('total_amount', 'subtotal_amount'):
+            for key in ('total_amount', 'subtotal_amount', 'estimated_order_total'):
                 amt_dec = _to_decimal(result.get(key))
                 if amt_dec is not None:
                     self.cart_totals.add(amt_dec)
@@ -496,10 +496,16 @@ class TurnFactLedger:
         if tool_name == 'prepare_or_create_chat_order':
             if result.get('status') == 'created' and result.get('order_number'):
                 self.order_created_number = str(result['order_number']).strip()
-                for key in ('total_amount', 'subtotal_amount'):
+                for key in ('total_amount', 'subtotal_amount', 'delivery_fee_amount'):
                     amt_dec = _to_decimal(result.get(key))
                     if amt_dec is not None:
                         self.cart_totals.add(amt_dec)
+                promo_title = str(result.get('applied_promotion_title') or '').strip()
+                disc_dec = _to_decimal(result.get('discount_amount'))
+                if promo_title:
+                    self.active_promos.add(promo_title)
+                if disc_dec is not None and disc_dec > Decimal('0.00'):
+                    self.active_promo_fixed_amounts.add(disc_dec)
             return
 
         if tool_name == 'check_order_status':

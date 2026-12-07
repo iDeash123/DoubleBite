@@ -2235,7 +2235,22 @@ def check_order_status_for_request(
         for item in order.items.all()
     ]
 
-    return {
+    from orders.receipts import ReceiptService
+
+    tracking_url = reverse(
+        'orders:tracking',
+        kwargs={'order_number': order.order_number},
+    )
+    receipt_url = ''
+    if ReceiptService.is_receipt_available(order):
+        receipt_url = reverse(
+            'orders:order_receipt_pdf',
+            kwargs={'order_number': order.order_number},
+        )
+        if order.access_token:
+            receipt_url = f'{receipt_url}?t={order.access_token}'
+
+    payload: dict[str, Any] = {
         'order_id': order.id,
         'order_number': order.order_number,
         'status': order.status,
@@ -2245,13 +2260,13 @@ def check_order_status_for_request(
         'customer_name': order.customer_name,
         'total_amount': float(order.total_amount),
         'payment_status': order.get_payment_status_display(),
-        'tracking_url': reverse(
-            'orders:tracking',
-            kwargs={'order_number': order.order_number},
-        ),
+        'tracking_url': tracking_url,
         'created_at': order.created_at.strftime('%d.%m.%Y %H:%M'),
         'items': items_summary,
     }
+    if receipt_url:
+        payload['receipt_url'] = receipt_url
+    return payload
 
 
 def get_faq_answers(query: str, *, limit: int = 5) -> list[dict[str, Any]]:
