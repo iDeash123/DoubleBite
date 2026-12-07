@@ -900,7 +900,12 @@ window.__formatMarkdown = function(text) {
     },
     connectEventSource() {
       if (!this.shouldStreamSse()) {
-        this.stopRealtime();
+        this.closeEventSource(true);
+        if (this.shouldPoll()) {
+          this.startPolling(false);
+        } else {
+          this.stopPolling();
+        }
         return;
       }
       const EventSourceCtor = this.getEventSourceCtor();
@@ -1037,7 +1042,12 @@ window.__formatMarkdown = function(text) {
         if (this.eventSource !== es) return;
         this.sseConnected = false;
         if (!this.shouldStreamSse()) {
-          this.stopRealtime();
+          this.closeEventSource(true);
+          if (!this.shouldPoll()) {
+            this.stopPolling();
+          } else if (!this.pollTimer && !this.pollingInFlight) {
+            this.startPolling(false);
+          }
           return;
         }
         if (this.shouldPoll() && !this.pollTimer && !this.pollingInFlight) {
@@ -1116,6 +1126,7 @@ window.__formatMarkdown = function(text) {
         !this.escalating &&
         !this.resetting &&
         (this.sessionUuid ||
+          this.hasPendingPaymentCard() ||
           this.messages.some(m => m.role === 'user') ||
           Date.now() - this.lastHistorySyncAt > 3000)
       ) {
@@ -1189,7 +1200,9 @@ window.__formatMarkdown = function(text) {
         }
       } else if (!this.isEscalated) {
         this.confirmResetOpen = false;
-        this.stopPolling();
+        if (!this.shouldPoll()) {
+          this.stopPolling();
+        }
         if (!this.shouldStreamSse()) {
           this.closeEventSource(true);
         }
@@ -1697,7 +1710,9 @@ window.__formatMarkdown = function(text) {
               this.isEscalated = Boolean(data.is_escalated);
               if (!this.isEscalated) {
                 this.operatorConnected = false;
-                this.stopPolling();
+                if (!this.shouldPoll()) {
+                  this.stopPolling();
+                }
               }
               if (data.status === 'ACTIVE') {
                 this.input = query;
@@ -1819,7 +1834,7 @@ window.__formatMarkdown = function(text) {
             showOperatorFallback: false,
             cartUpdated: false
           });
-          if (this.shouldStreamSse()) {
+          if (this.shouldStreamSse() || this.shouldPoll()) {
             this.startRealtime(false);
           }
           this.scrollToBottom(true);
@@ -1836,7 +1851,7 @@ window.__formatMarkdown = function(text) {
           showOperatorFallback: false,
           cartUpdated: false
         });
-        if (this.shouldStreamSse()) {
+        if (this.shouldStreamSse() || this.shouldPoll()) {
           this.startRealtime(false);
         }
         this.scrollToBottom(true);

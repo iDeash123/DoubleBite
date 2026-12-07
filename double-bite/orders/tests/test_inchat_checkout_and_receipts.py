@@ -1676,6 +1676,8 @@ class InChatCheckoutAndReceiptsTest(TestCase):
         ].join('\\n') + '\\n';
         const encoded = new TextEncoder().encode(streamPayload);
         let readOnce = false;
+        let pollCalls = 0;
+        const pollUrls = [];
         const fetchImpl = async (url) => {{
           if (url.includes('/support/chat/stream/')) {{
             return {{
@@ -1696,6 +1698,55 @@ class InChatCheckoutAndReceiptsTest(TestCase):
               }},
             }};
           }}
+          if (url.includes('after_id=')) {{
+            pollCalls += 1;
+            pollUrls.push(url);
+            if (pollCalls === 1) {{
+              return {{
+                ok: true,
+                status: 200,
+                json: async () => ({{
+                  session_uuid: 'sess-poll-1',
+                  status: 'ACTIVE',
+                  is_escalated: false,
+                  operator_connected: false,
+                  is_working_hours: true,
+                  working_hours_label: '10:00–22:00',
+                  last_message_id: 102,
+                  messages: [],
+                }}),
+              }};
+            }}
+            return {{
+              ok: true,
+              status: 200,
+              json: async () => ({{
+                session_uuid: 'sess-poll-1',
+                status: 'ACTIVE',
+                is_escalated: false,
+                operator_connected: false,
+                is_working_hours: true,
+                working_hours_label: '10:00–22:00',
+                last_message_id: 501,
+                messages: [
+                  {{
+                    id: 501,
+                    role: 'system',
+                    sender: 'system',
+                    content: 'Оплачено · замовлення #DB-9M3K-2P4X передано на кухню',
+                    structured_payload: {{
+                      kind: 'order_paid',
+                      order_number: 'DB-9M3K-2P4X',
+                      tracking_url: '/orders/tracking/DB-9M3K-2P4X/?t=tok',
+                      receipt_url: '/orders/receipt/DB-9M3K-2P4X/?t=tok',
+                      receipt_emailed: true,
+                    }},
+                    created_at: '19:45',
+                  }},
+                ],
+              }}),
+            }};
+          }}
           return {{
             ok: true,
             status: 200,
@@ -1710,6 +1761,16 @@ class InChatCheckoutAndReceiptsTest(TestCase):
               messages: [],
             }}),
           }};
+        }};
+        let nextTimerId = 0;
+        const activeTimers = new Map();
+        const setTimeoutStub = (fn, delay) => {{
+          const id = ++nextTimerId;
+          activeTimers.set(id, {{ fn, delay }});
+          return id;
+        }};
+        const clearTimeoutStub = (id) => {{
+          activeTimers.delete(id);
         }};
         const doc = {{
           hidden: false,
@@ -1728,14 +1789,31 @@ class InChatCheckoutAndReceiptsTest(TestCase):
           encodeURIComponent,
           decodeURIComponent,
           JSON, Math, Array, Boolean, String, Number, Date,
-          setTimeout: () => 1,
-          clearTimeout: () => {{}},
+          setTimeout: setTimeoutStub,
+          clearTimeout: clearTimeoutStub,
         }};
         const w = vm.runInNewContext('(' + {json.dumps(xdata_expr)} + ')', sandbox);
         w.$nextTick = (cb) => cb();
         w.$refs = {{
           msgContainer: {{ scrollTop: 0, scrollHeight: 400, clientHeight: 400 }},
           chatInput: {{ style: {{ height: '' }}, scrollHeight: 44 }},
+        }};
+        let lastPollPromise = null;
+        const origPollHistory = w.pollHistory.bind(w);
+        w.pollHistory = function(...args) {{
+          lastPollPromise = origPollHistory.apply(this, args);
+          return lastPollPromise;
+        }};
+        const runScheduledPollTick = async () => {{
+          const timerId = w.pollTimer;
+          const entry = activeTimers.get(timerId);
+          if (!entry) return false;
+          activeTimers.delete(timerId);
+          entry.fn();
+          if (lastPollPromise) {{
+            await lastPollPromise;
+          }}
+          return true;
         }};
         (async () => {{
           await w.init();
@@ -1746,27 +1824,47 @@ class InChatCheckoutAndReceiptsTest(TestCase):
           const paymentMsg = w.messages.find(m => w.isPaymentCardMessage(m));
           const pollWithPendingCard = w.shouldPoll();
           const cartUpdatedOnCard = Boolean(paymentMsg && paymentMsg.cartUpdated);
-          w.mergeIncomingMessage({{
-            id: 501,
-            role: 'system',
-            sender: 'system',
-            content: 'Оплачено · замовлення #DB-9M3K-2P4X передано на кухню',
-            structured_payload: {{
-              kind: 'order_paid',
-              order_number: 'DB-9M3K-2P4X',
-              tracking_url: '/orders/tracking/DB-9M3K-2P4X/?t=tok',
-              receipt_url: '/orders/receipt/DB-9M3K-2P4X/?t=tok',
-              receipt_emailed: true,
-            }},
-            created_at: '19:45',
-          }});
+          const pollScheduledAfterSend = Boolean(w.pollTimer && activeTimers.has(w.pollTimer));
+
+          const ranTick1 = await runScheduledPollTick();
+          const pollAfterTick1 = w.shouldPoll();
+          const pollScheduledAfterTick1 = Boolean(w.pollTimer && activeTimers.has(w.pollTimer));
+          const paidPresentAfterTick1 = Boolean(w.messages.find(m => w.isOrderPaidMessage(m)));
+
+          const ranTick2 = await runScheduledPollTick();
+          const paidMsg = w.messages.find(m => w.isOrderPaidMessage(m)) || null;
           const pollAfterPaid = w.shouldPoll();
+          const pollTimerAfterPaid = w.pollTimer;
+          const activeTimersAfterPaid = activeTimers.size;
+
+          w.isEscalated = true;
+          w.startPolling(false);
+          const timerWhileEscalated = Boolean(w.pollTimer && activeTimers.has(w.pollTimer));
+          w.applySessionState({{ status: 'ACTIVE', is_escalated: false }}, false);
+          const timerAfterDeescalateNoCard = w.pollTimer;
+          const activeTimersAfterDeescalate = activeTimers.size;
+
           process.stdout.write(JSON.stringify({{
             pollBeforeCard,
             pollWithPendingCard,
             cartUpdatedOnCard,
             cartItemsCountAfterOrder: w.cartItemsCount,
+            pollScheduledAfterSend,
+            ranTick1,
+            pollAfterTick1,
+            pollScheduledAfterTick1,
+            paidPresentAfterTick1,
+            ranTick2,
+            pollCalls,
+            pollUrls,
+            paidContent: paidMsg ? paidMsg.content : '',
+            paidOrderNumber: paidMsg && paidMsg.structured_payload ? paidMsg.structured_payload.order_number : '',
             pollAfterPaid,
+            pollTimerAfterPaid,
+            activeTimersAfterPaid,
+            timerWhileEscalated,
+            timerAfterDeescalateNoCard,
+            activeTimersAfterDeescalate,
           }}));
         }})();
         """
@@ -1783,4 +1881,22 @@ class InChatCheckoutAndReceiptsTest(TestCase):
         self.assertTrue(out['pollWithPendingCard'])
         self.assertFalse(out['cartUpdatedOnCard'])
         self.assertEqual(out['cartItemsCountAfterOrder'], 0)
+        self.assertTrue(out['pollScheduledAfterSend'])
+        self.assertTrue(out['ranTick1'])
+        self.assertTrue(out['pollAfterTick1'])
+        self.assertTrue(out['pollScheduledAfterTick1'])
+        self.assertFalse(out['paidPresentAfterTick1'])
+        self.assertTrue(out['ranTick2'])
+        self.assertEqual(out['pollCalls'], 2)
+        self.assertIn('after_id=102', out['pollUrls'][1])
+        self.assertEqual(
+            out['paidContent'],
+            'Оплачено · замовлення #DB-9M3K-2P4X передано на кухню',
+        )
+        self.assertEqual(out['paidOrderNumber'], 'DB-9M3K-2P4X')
         self.assertFalse(out['pollAfterPaid'])
+        self.assertIsNone(out['pollTimerAfterPaid'])
+        self.assertEqual(out['activeTimersAfterPaid'], 0)
+        self.assertTrue(out['timerWhileEscalated'])
+        self.assertIsNone(out['timerAfterDeescalateNoCard'])
+        self.assertEqual(out['activeTimersAfterDeescalate'], 0)
