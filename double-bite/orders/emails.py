@@ -194,6 +194,7 @@ def send_order_confirmation_email(
             locked_order,
             domain=domain,
             protocol=protocol,
+            receipt_data=receipt_data,
         )
         filename = ReceiptService.get_receipt_filename(locked_order.order_number)
         context = _build_order_email_context(
@@ -278,6 +279,7 @@ def send_stripe_receipt_email(
             locked_order,
             domain=domain,
             protocol=protocol,
+            receipt_data=receipt_data,
         )
         filename = ReceiptService.get_receipt_filename(locked_order.order_number)
         context = _build_order_email_context(

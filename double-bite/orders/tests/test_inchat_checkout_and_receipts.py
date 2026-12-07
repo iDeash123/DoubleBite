@@ -1277,7 +1277,7 @@ class InChatCheckoutAndReceiptsTest(TestCase):
           TextDecoder,
           encodeURIComponent,
           decodeURIComponent,
-          JSON, Math, Array, Boolean, String, Number, Date,
+          JSON, Math, Array, Boolean, String, Number, Date, Set,
           setTimeout: () => 1,
           clearTimeout: () => {{}},
         }};
@@ -1351,3 +1351,436 @@ class InChatCheckoutAndReceiptsTest(TestCase):
         )
         self.assertTrue(out['blocksJsPaymentUrl'])
         self.assertTrue(out['blocksBadRelativeUrl'])
+
+    @override_settings(STRIPE_SECRET_KEY='sk_test_slice6_cancel_retry')
+    @patch('stripe.checkout.Session.create')
+    def test_cancelled_chat_order_allows_reordering_within_idempotency_window(
+        self,
+        mock_stripe_create: MagicMock,
+    ) -> None:
+        s1 = MagicMock()
+        s1.id = 'cs_cancel_retry_1'
+        s1.url = 'https://checkout.stripe.com/c/pay/cs_cancel_retry_1'
+        s2 = MagicMock()
+        s2.id = 'cs_cancel_retry_2'
+        s2.url = 'https://checkout.stripe.com/c/pay/cs_cancel_retry_2'
+        mock_stripe_create.side_effect = [s1, s2]
+
+        req = self._make_request(user=self.user)
+        chat_session = ChatSession.objects.create(user=self.user)
+        CartService.add_dish(req, dish_id=self.dish_pizza.id, quantity=1)
+
+        with self.captureOnCommitCallbacks(execute=True):
+            first = OrderService.create_order_from_chat(
+                req,
+                session=chat_session,
+                customer_name='Олександр Коваленко',
+                customer_phone='+380501234567',
+                delivery_address='Київ, вул. Євгена Коновальця, 15',
+                payment_method=PaymentMethod.ONLINE,
+                customer_email=self.user.email,
+            )
+        self.assertTrue(first.created)
+        first_order = first.order
+        self.assertTrue(first_order.chat_idempotency_key)
+
+        OrderService.cancel_order(first_order)
+        first_order.refresh_from_db()
+        self.assertEqual(first_order.status, OrderStatus.CANCELLED)
+        self.assertEqual(first_order.chat_idempotency_key, '')
+
+        CartService.add_dish(req, dish_id=self.dish_pizza.id, quantity=1)
+        with self.captureOnCommitCallbacks(execute=True):
+            second = OrderService.create_order_from_chat(
+                req,
+                session=chat_session,
+                customer_name='Олександр Коваленко',
+                customer_phone='+380501234567',
+                delivery_address='Київ, вул. Євгена Коновальця, 15',
+                payment_method=PaymentMethod.ONLINE,
+                customer_email=self.user.email,
+            )
+        self.assertTrue(second.created)
+        self.assertNotEqual(second.order.pk, first_order.pk)
+        self.assertEqual(second.order.status, OrderStatus.PENDING)
+        self.assertEqual(second.payment_url, s2.url)
+        self.assertEqual(Cart.objects.get(user=self.user).items.count(), 0)
+
+        legacy_cancelled = Order.objects.create(
+            user=self.user,
+            customer_name='Олександр Коваленко',
+            customer_phone='+380501234567',
+            customer_email=self.user.email,
+            delivery_address='Київ, вул. Євгена Коновальця, 15',
+            payment_method=PaymentMethod.CASH,
+            status=OrderStatus.CANCELLED,
+            payment_status=PaymentStatus.PENDING,
+            subtotal_amount=Decimal('320.00'),
+            total_amount=Decimal('385.00'),
+            source_chat_session=chat_session,
+            chat_idempotency_key='cancel-retry-explicit-1',
+        )
+        CartService.add_dish(req, dish_id=self.dish_pizza.id, quantity=1)
+        with self.captureOnCommitCallbacks(execute=True):
+            third = OrderService.create_order_from_chat(
+                req,
+                session=chat_session,
+                customer_name='Олександр Коваленко',
+                customer_phone='+380501234567',
+                delivery_address='Київ, вул. Євгена Коновальця, 15',
+                payment_method=PaymentMethod.CASH,
+                customer_email=self.user.email,
+                chat_idempotency_key='cancel-retry-explicit-1',
+            )
+        self.assertTrue(third.created)
+        self.assertNotEqual(third.order.pk, legacy_cancelled.pk)
+        self.assertEqual(third.order.status, OrderStatus.PREPARING)
+        legacy_cancelled.refresh_from_db()
+        self.assertEqual(legacy_cancelled.chat_idempotency_key, '')
+
+    @override_settings(STRIPE_SECRET_KEY='sk_test_slice6_mismatch_guard')
+    @patch('stripe.checkout.Session.create')
+    def test_stripe_checkout_falls_back_to_exact_total_even_with_zero_delivery(
+        self,
+        mock_stripe_create: MagicMock,
+    ) -> None:
+        from orders.services import StripeService
+
+        mock_session = MagicMock()
+        mock_session.id = 'cs_test_exact_total_001'
+        mock_session.url = 'https://checkout.stripe.com/c/pay/cs_test_exact_total_001'
+        mock_stripe_create.return_value = mock_session
+
+        order = Order.objects.create(
+            user=self.user,
+            customer_name='Олександр Коваленко',
+            customer_phone='+380501234567',
+            delivery_address='Київ, вул. Євгена Коновальця, 15',
+            payment_method=PaymentMethod.ONLINE,
+            status=OrderStatus.PENDING,
+            payment_status=PaymentStatus.PENDING,
+            subtotal_amount=Decimal('320.00'),
+            discount_amount=Decimal('0.00'),
+            delivery_fee_amount=Decimal('0.00'),
+            total_amount=Decimal('300.00'),
+        )
+        OrderItem.objects.create(
+            order=order,
+            dish=self.dish_pizza,
+            dish_title=self.dish_pizza.title,
+            price=Decimal('320.00'),
+            quantity=1,
+        )
+
+        StripeService.create_checkout_session(order)
+        _, stripe_kwargs = mock_stripe_create.call_args
+        charged_cents = sum(
+            li['price_data']['unit_amount'] * li['quantity']
+            for li in stripe_kwargs['line_items']
+        )
+        self.assertEqual(charged_cents, 30000)
+
+    @override_settings(
+        STRIPE_SECRET_KEY='sk_test_slice6_mem_sync',
+        STRIPE_WEBHOOK_SECRET='whsec_slice6_mem_sync',
+    )
+    @patch('support.realtime.publish_session_event')
+    @patch('stripe.Webhook.construct_event')
+    @patch('stripe.checkout.Session.create')
+    def test_stripe_webhook_email_backfill_updates_guest_customer_memory(
+        self,
+        mock_stripe_create: MagicMock,
+        mock_construct_event: MagicMock,
+        _mock_publish_sse: MagicMock,
+    ) -> None:
+        mock_session = MagicMock()
+        mock_session.id = 'cs_test_mem_backfill_1'
+        mock_session.url = 'https://checkout.stripe.com/c/pay/cs_test_mem_backfill_1'
+        mock_stripe_create.return_value = mock_session
+
+        guest_tok = 'guest-mem-backfill-001'
+        req = self._make_request(guest_token=guest_tok)
+        CartService.add_dish(req, dish_id=self.dish_pizza.id, quantity=2)
+        chat_session = ChatSession.objects.create(guest_token=guest_tok)
+
+        with self.captureOnCommitCallbacks(execute=True):
+            res = execute_agent_tool(
+                'prepare_or_create_chat_order',
+                {
+                    'customer_name': 'Іван Ґонта',
+                    'customer_phone': '+380509876543',
+                    'delivery_address': 'Київ, вул. Євгена Коновальця, 15',
+                    'payment_method': 'ONLINE',
+                },
+                request=req,
+                session=chat_session,
+            )
+        order = Order.objects.get(order_number=res['order_number'])
+        mock_construct_event.return_value = {
+            'id': 'evt_mem_backfill_1',
+            'type': 'checkout.session.completed',
+            'data': {
+                'object': {
+                    'id': 'cs_test_mem_backfill_1',
+                    'payment_status': 'paid',
+                    'amount_total': int(order.total_amount * 100),
+                    'currency': 'uah',
+                    'client_reference_id': order.order_number,
+                    'payment_intent': 'pi_mem_backfill_1',
+                    'customer_details': {'email': 'backfilled@example.com'},
+                    'metadata': {'order_number': order.order_number, 'order_id': str(order.pk)},
+                }
+            },
+        }
+        client = Client()
+        with self.captureOnCommitCallbacks(execute=True):
+            resp = client.post(
+                reverse('orders:stripe_webhook'),
+                data=json.dumps({'id': 'evt_mem_backfill_1'}),
+                content_type='application/json',
+                HTTP_STRIPE_SIGNATURE='t=123,v1=valid',
+            )
+        self.assertEqual(resp.status_code, 200)
+        memory = CustomerMemory.objects.get(guest_token=guest_tok)
+        self.assertEqual(memory.preferred_email, 'backfilled@example.com')
+
+    def test_response_verifier_accepts_view_cart_percent_discount_amount(self) -> None:
+        from support.agent.verifier import ResponseVerifier, TurnFactLedger
+
+        ledger = TurnFactLedger()
+        ledger.record_promotion(
+            title='Знижка 10% на все меню',
+            promo_type=PromoType.PERCENT,
+            discount_value=Decimal('10.00'),
+        )
+        ledger.record_tool_result(
+            'view_cart',
+            {},
+            {
+                'items': [{'dish_id': self.dish_pizza.id, 'title': self.dish_pizza.title, 'unit_price': 365.0}],
+                'subtotal_amount': 730.0,
+                'discount_amount': 73.0,
+                'applied_promotion_title': 'Знижка 10% на все меню',
+                'delivery_fee_amount': 65.0,
+                'total_amount': 657.0,
+                'estimated_order_total': 722.0,
+                'free_delivery_remaining': 0.0,
+            },
+        )
+        reply = (
+            f'У кошику {self.dish_pizza.title} (2 шт.) на 730.00 грн, '
+            'знижка 73.00 грн — разом 657.00 грн.'
+        )
+        res = ResponseVerifier.verify(reply, ledger)
+        self.assertTrue(res.passed, msg=f'Unexpected violations: {res.violations}')
+
+    def test_cod_without_email_and_paid_online_retry_messages_are_accurate(self) -> None:
+        guest_tok = 'guest-no-email-cod-001'
+        req = self._make_request(guest_token=guest_tok)
+        CartService.add_dish(req, dish_id=self.dish_pizza.id, quantity=1)
+        chat_session = ChatSession.objects.create(guest_token=guest_tok)
+
+        with self.captureOnCommitCallbacks(execute=True):
+            cod_res = execute_agent_tool(
+                'prepare_or_create_chat_order',
+                {
+                    'customer_name': 'Гість Без Пошти',
+                    'customer_phone': '+380501112233',
+                    'delivery_address': 'Київ, вул. Франка, 1',
+                    'payment_method': 'CASH',
+                },
+                request=req,
+                session=chat_session,
+            )
+        self.assertEqual(cod_res['status'], 'created')
+        self.assertEqual(len(mail.outbox), 0)
+        self.assertNotIn('надіслано на вашу пошту', cod_res['message'])
+
+        paid_session = ChatSession.objects.create(user=self.user)
+        paid_order = Order.objects.create(
+            user=self.user,
+            customer_name='Олександр Коваленко',
+            customer_phone='+380501234567',
+            customer_email=self.user.email,
+            delivery_address='Київ, вул. Євгена Коновальця, 15',
+            payment_method=PaymentMethod.ONLINE,
+            status=OrderStatus.PAID,
+            payment_status=PaymentStatus.PAID,
+            subtotal_amount=Decimal('320.00'),
+            total_amount=Decimal('320.00'),
+            source_chat_session=paid_session,
+        )
+        paid_req = self._make_request(user=self.user)
+        retry_res = execute_agent_tool(
+            'prepare_or_create_chat_order',
+            {'payment_method': 'ONLINE'},
+            request=paid_req,
+            session=paid_session,
+        )
+        self.assertEqual(retry_res['status'], 'created')
+        self.assertEqual(retry_res['order_number'], paid_order.order_number)
+        self.assertIn('вже оплачено', retry_res['message'])
+        self.assertNotIn('Оплатити', retry_res['message'])
+
+    def test_chat_widget_polling_fallback_and_no_cart_cta_on_payment_card(self) -> None:
+        from pathlib import Path
+
+        from django.conf import settings as dj_settings
+
+        css = (Path(dj_settings.BASE_DIR) / 'static' / 'css' / 'tailwind.css').read_text(
+            encoding='utf-8'
+        )
+        self.assertIn(r'.text-emerald-950', css)
+        self.assertIn(r'.hover\:bg-emerald-50', css)
+
+        node_bin = shutil.which('node')
+        self.assertIsNotNone(node_bin)
+        req = self.factory.get('/menu/')
+        req.user = AnonymousUser()
+        rendered = render_to_string(
+            'support/chat_widget.html',
+            {'cart_items_count': 2, 'csp_nonce': 'slice6-poll-nonce'},
+            request=req,
+        )
+        xdata_match = re.search(
+            r'id="ai-chat-widget"\s+x-data="(\{[\s\S]*?\n {2}\})"',
+            rendered,
+        )
+        self.assertIsNotNone(xdata_match)
+        xdata_expr = xdata_match.group(1)
+
+        harness = f"""
+        const vm = require('vm');
+        const streamPayload = [
+          'data: ' + JSON.stringify({{ token: 'Замовлення #DB-9M3K-2P4X створено.' }}),
+          'data: ' + JSON.stringify({{
+            cart_mutation: true,
+            cart_items_count: 0,
+            total_amount: 0.0,
+            action: 'create_order',
+            dish_id: null,
+          }}),
+          'data: ' + JSON.stringify({{
+            payment_card: {{
+              kind: 'payment_card',
+              order_number: 'DB-9M3K-2P4X',
+              payment_method: 'ONLINE',
+              total_amount: '640.00',
+              currency: 'грн',
+              payment_url: 'https://checkout.stripe.com/c/pay/cs_poll_test',
+              tracking_url: '/orders/tracking/DB-9M3K-2P4X/?t=tok',
+              subtitle: 'Картка, Apple Pay, Google Pay',
+            }}
+          }}),
+          'data: ' + JSON.stringify({{ done: true }}),
+        ].join('\\n') + '\\n';
+        const encoded = new TextEncoder().encode(streamPayload);
+        let readOnce = false;
+        const fetchImpl = async (url) => {{
+          if (url.includes('/support/chat/stream/')) {{
+            return {{
+              ok: true,
+              status: 200,
+              headers: {{ get: (k) => (k === 'X-Chat-Session-UUID' ? 'sess-poll-1' : null) }},
+              body: {{
+                getReader: () => ({{
+                  read: async () => {{
+                    if (!readOnce) {{
+                      readOnce = true;
+                      return {{ done: false, value: encoded }};
+                    }}
+                    return {{ done: true, value: undefined }};
+                  }},
+                  cancel: async () => {{}},
+                }}),
+              }},
+            }};
+          }}
+          return {{
+            ok: true,
+            status: 200,
+            json: async () => ({{
+              session_uuid: null,
+              status: 'ACTIVE',
+              is_escalated: false,
+              operator_connected: false,
+              is_working_hours: true,
+              working_hours_label: '10:00–22:00',
+              last_message_id: 0,
+              messages: [],
+            }}),
+          }};
+        }};
+        const doc = {{
+          hidden: false,
+          cookie: 'csrftoken=tok',
+          querySelector: () => null,
+          getElementById: () => null,
+          addEventListener: () => {{}},
+          removeEventListener: () => {{}},
+        }};
+        const sandbox = {{
+          document: doc,
+          window: {{ htmx: null }},
+          fetch: fetchImpl,
+          AbortController,
+          TextDecoder,
+          encodeURIComponent,
+          decodeURIComponent,
+          JSON, Math, Array, Boolean, String, Number, Date,
+          setTimeout: () => 1,
+          clearTimeout: () => {{}},
+        }};
+        const w = vm.runInNewContext('(' + {json.dumps(xdata_expr)} + ')', sandbox);
+        w.$nextTick = (cb) => cb();
+        w.$refs = {{
+          msgContainer: {{ scrollTop: 0, scrollHeight: 400, clientHeight: 400 }},
+          chatInput: {{ style: {{ height: '' }}, scrollHeight: 44 }},
+        }};
+        (async () => {{
+          await w.init();
+          w.open = true;
+          const pollBeforeCard = w.shouldPoll();
+          w.input = 'Оформи замовлення';
+          await w.sendMessage();
+          const paymentMsg = w.messages.find(m => w.isPaymentCardMessage(m));
+          const pollWithPendingCard = w.shouldPoll();
+          const cartUpdatedOnCard = Boolean(paymentMsg && paymentMsg.cartUpdated);
+          w.mergeIncomingMessage({{
+            id: 501,
+            role: 'system',
+            sender: 'system',
+            content: 'Оплачено · замовлення #DB-9M3K-2P4X передано на кухню',
+            structured_payload: {{
+              kind: 'order_paid',
+              order_number: 'DB-9M3K-2P4X',
+              tracking_url: '/orders/tracking/DB-9M3K-2P4X/?t=tok',
+              receipt_url: '/orders/receipt/DB-9M3K-2P4X/?t=tok',
+              receipt_emailed: true,
+            }},
+            created_at: '19:45',
+          }});
+          const pollAfterPaid = w.shouldPoll();
+          process.stdout.write(JSON.stringify({{
+            pollBeforeCard,
+            pollWithPendingCard,
+            cartUpdatedOnCard,
+            cartItemsCountAfterOrder: w.cartItemsCount,
+            pollAfterPaid,
+          }}));
+        }})();
+        """
+        proc = subprocess.run(  # noqa: S603
+            [str(node_bin), '-'],
+            input=harness,
+            capture_output=True,
+            text=True,
+            encoding='utf-8',
+            check=True,
+        )
+        out = json.loads(proc.stdout)
+        self.assertFalse(out['pollBeforeCard'])
+        self.assertTrue(out['pollWithPendingCard'])
+        self.assertFalse(out['cartUpdatedOnCard'])
+        self.assertEqual(out['cartItemsCountAfterOrder'], 0)
+        self.assertFalse(out['pollAfterPaid'])

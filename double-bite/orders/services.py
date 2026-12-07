@@ -894,7 +894,6 @@ class StripeService:
                     line_items
                     and expected_total_cents > 0
                     and items_cents_sum != expected_total_cents
-                    and delivery_cents > 0
                 ):
                     line_items = []
 
@@ -1128,6 +1127,7 @@ class StripeService:
 
         cust_details = _get_val(session, 'customer_details')
         stripe_email = _get_val(cust_details, 'email') or _get_val(session, 'customer_email')
+        email_backfilled = False
         if not (order.customer_email or '').strip() and stripe_email:
             cleaned_email = normalize_email(str(stripe_email))
             if cleaned_email:
@@ -1135,6 +1135,7 @@ class StripeService:
                     validate_email(cleaned_email)
                     order.customer_email = cleaned_email
                     update_fields.append('customer_email')
+                    email_backfilled = True
                 except ValidationError:
                     pass
 
@@ -1174,6 +1175,10 @@ class StripeService:
         if order.status == OrderStatus.PREPARING:
             schedule_on_commit(send_order_status_update_email, order)
         schedule_on_commit(send_stripe_receipt_email, order, session=session)
+        if email_backfilled:
+            from support.memory import update_customer_memory_from_order
+
+            schedule_on_commit(update_customer_memory_from_order, order.pk)
         return order
 
     @staticmethod
@@ -1703,7 +1708,7 @@ class OrderService:
             if payment_url:
                 cache.set(cache_key, payment_url, timeout=1800)
             return payment_url
-        except (stripe.StripeError, ValueError, OSError, TimeoutError) as exc:
+        except (Order.DoesNotExist, stripe.StripeError, ValueError, OSError, TimeoutError) as exc:
             raise StripeCheckoutError(
                 'Не вдалося створити платіжну сесію Stripe. Спробуйте ще раз або оберіть оплату курʼєру.'
             ) from exc
@@ -1800,7 +1805,11 @@ class OrderService:
                 if candidate is not None and cls._order_belongs_to_requester(
                     candidate, user=user, guest_token=guest_token, session=session
                 ):
-                    existing_order = candidate
+                    if candidate.status == OrderStatus.CANCELLED:
+                        candidate.chat_idempotency_key = ''
+                        candidate.save(update_fields=['chat_idempotency_key', 'updated_at'])
+                    else:
+                        existing_order = candidate
 
             if existing_order is None:
                 cart = CartService.get_cart(request)
@@ -1888,8 +1897,14 @@ class OrderService:
                         if dup_candidate is not None and cls._order_belongs_to_requester(
                             dup_candidate, user=user, guest_token=guest_token, session=session
                         ):
-                            existing_order = dup_candidate
-                        else:
+                            if dup_candidate.status == OrderStatus.CANCELLED:
+                                dup_candidate.chat_idempotency_key = ''
+                                dup_candidate.save(
+                                    update_fields=['chat_idempotency_key', 'updated_at']
+                                )
+                            else:
+                                existing_order = dup_candidate
+                        if existing_order is None:
                             active_promos = get_active_promotions(now=now)
                             promo_by_id = {promo.id: promo for promo in active_promos}
                             pricing = calculate_order_pricing(
@@ -2102,7 +2117,11 @@ class OrderService:
             order_number = locked_order.order_number
 
             locked_order.status = OrderStatus.CANCELLED
-            locked_order.save(update_fields=['status', 'updated_at'])
+            cancel_fields = ['status', 'updated_at']
+            if locked_order.chat_idempotency_key:
+                locked_order.chat_idempotency_key = ''
+                cancel_fields.append('chat_idempotency_key')
+            locked_order.save(update_fields=cancel_fields)
             schedule_on_commit(send_order_status_update_email, locked_order)
 
         if needs_stripe_refund:

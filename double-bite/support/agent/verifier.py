@@ -476,10 +476,22 @@ class TurnFactLedger:
                         title=str(row.get('title') or ''),
                         price=row.get('unit_price'),
                     )
-            for key in ('total_amount', 'subtotal_amount', 'estimated_order_total'):
+            for key in (
+                'total_amount',
+                'subtotal_amount',
+                'estimated_order_total',
+                'delivery_fee_amount',
+                'free_delivery_remaining',
+            ):
                 amt_dec = _to_decimal(result.get(key))
                 if amt_dec is not None:
                     self.cart_totals.add(amt_dec)
+            promo_title = str(result.get('applied_promotion_title') or '').strip()
+            disc_dec = _to_decimal(result.get('discount_amount'))
+            if promo_title:
+                self.active_promos.add(promo_title)
+            if disc_dec is not None and disc_dec > Decimal('0.00'):
+                self.active_promo_fixed_amounts.add(disc_dec)
             return
 
         if tool_name == 'get_active_promotions':

@@ -431,9 +431,14 @@ class ReceiptService:
         *,
         domain: str | None = None,
         protocol: str | None = None,
+        receipt_data: ReceiptData | None = None,
     ) -> bytes:
         _ensure_pdf_fonts_registered()
-        data = cls.build_receipt_data(order, domain=domain, protocol=protocol)
+        data = (
+            receipt_data
+            if receipt_data is not None
+            else cls.build_receipt_data(order, domain=domain, protocol=protocol)
+        )
 
         restaurant_address = str(
             getattr(settings, 'RESTAURANT_ADDRESS', '') or DEFAULT_RESTAURANT_ADDRESS

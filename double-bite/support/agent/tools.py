@@ -25,7 +25,7 @@ from orders.exceptions import (
     OrderMinimumAmountError,
     StripeCheckoutError,
 )
-from orders.models import PaymentMethod
+from orders.models import PaymentMethod, PaymentStatus
 from orders.services import CartService, OrderService
 
 from support.media import user_can_access_attachment
@@ -2037,15 +2037,34 @@ def _handle_prepare_or_create_chat_order(
     if result.receipt_url:
         payload['receipt_url'] = result.receipt_url
 
-    if order.is_online_payment:
+    has_order_email = bool(
+        (order.customer_email or '').strip()
+        or (order.user_id and order.user and (order.user.email or '').strip())
+    )
+    if order.is_online_payment and result.payment_url:
         payload['message'] = (
             f'Замовлення #{order.order_number} на суму {order.total_amount:.2f} грн '
             'створено. Натисніть кнопку «Оплатити» нижче для завершення оплати.'
         )
-    else:
+    elif order.is_online_payment and order.payment_status == PaymentStatus.PAID:
+        payload['message'] = (
+            f'Замовлення #{order.order_number} на суму {order.total_amount:.2f} грн '
+            'вже оплачено та передано на кухню.'
+        )
+    elif order.is_online_payment:
+        payload['message'] = (
+            f'Замовлення #{order.order_number} на суму {order.total_amount:.2f} грн '
+            'створено.'
+        )
+    elif has_order_email:
         payload['message'] = (
             f'Замовлення #{order.order_number} на суму {order.total_amount:.2f} грн '
             'передано на кухню, а товарний PDF-чек надіслано на вашу пошту.'
+        )
+    else:
+        payload['message'] = (
+            f'Замовлення #{order.order_number} на суму {order.total_amount:.2f} грн '
+            'передано на кухню. Товарний PDF-чек доступний за посиланням замовлення.'
         )
     return payload
 

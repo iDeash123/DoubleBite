@@ -680,6 +680,27 @@ window.__formatMarkdown = function(text) {
         msg.structured_payload.kind === 'order_paid'
       );
     },
+    hasPendingPaymentCard() {
+      const paidOrderNumbers = {};
+      for (const msg of this.messages) {
+        if (
+          this.isOrderPaidMessage(msg) &&
+          msg.structured_payload &&
+          msg.structured_payload.order_number
+        ) {
+          paidOrderNumbers[String(msg.structured_payload.order_number)] = true;
+        }
+      }
+      for (const msg of this.messages) {
+        if (this.isPaymentCardMessage(msg)) {
+          const ordNum = String((msg.structured_payload && msg.structured_payload.order_number) || '');
+          if (!ordNum || !paidOrderNumbers[ordNum]) {
+            return true;
+          }
+        }
+      }
+      return false;
+    },
     normalizeMessage(m) {
       return {
         _key: m.id ? ('m-' + m.id) : ('tmp-' + (++this.msgKeySeq)),
@@ -768,7 +789,12 @@ window.__formatMarkdown = function(text) {
       return Boolean(this.open && !this.isResolved && !document.hidden && (this.isEscalated || this.sessionUuid));
     },
     shouldPoll() {
-      return Boolean(this.open && this.isEscalated && !this.isResolved && !document.hidden);
+      return Boolean(
+        this.open &&
+        !this.isResolved &&
+        !document.hidden &&
+        (this.isEscalated || this.hasPendingPaymentCard())
+      );
     },
     shouldStaySynced() {
       return this.shouldPoll();
@@ -1357,7 +1383,9 @@ window.__formatMarkdown = function(text) {
               }
               if (data.cart_mutation) {
                 cartMutated = true;
-                assistantMsg.cartUpdated = true;
+                if (data.action !== 'create_order') {
+                  assistantMsg.cartUpdated = true;
+                }
                 chunkUpdated = true;
                 if (typeof data.cart_items_count === 'number') {
                   this.cartItemsCount = data.cart_items_count;
@@ -1539,7 +1567,7 @@ window.__formatMarkdown = function(text) {
           this.streaming = false;
           this.loading = false;
         }
-        if (!escalatedInStream && this.shouldStreamSse() && !this.eventSource && !this.pollTimer) {
+        if (!escalatedInStream && (this.shouldStreamSse() || this.shouldPoll()) && !this.eventSource && !this.pollTimer) {
           this.startRealtime(false);
         }
         if (!controller.signal.aborted && shouldScrollInFinally) {
@@ -2242,7 +2270,7 @@ window.__formatMarkdown = function(text) {
               :class="msg.sender === 'user'
                 ? 'bg-db-noir text-white px-3.5 py-2.5 text-[13px] font-sans leading-relaxed max-w-[85%] rounded-2xl rounded-br-sm'
                 : (isOrderPaidMessage(msg)
-                  ? 'bg-emerald-50 text-emerald-800 border border-emerald-200 px-3.5 py-3 text-[13px] font-sans leading-relaxed max-w-[85%] rounded-2xl rounded-bl-sm'
+                  ? 'bg-emerald-50 text-emerald-950 border border-emerald-200 px-3.5 py-3 text-[13px] font-sans leading-relaxed max-w-[85%] rounded-2xl rounded-bl-sm'
                   : (msg.sender === 'system'
                     ? 'bg-amber-50 text-amber-950 border border-amber-200 px-3.5 py-2.5 text-[13px] font-sans leading-relaxed max-w-[85%] rounded-2xl rounded-bl-sm'
                     : (msg.sender === 'operator'
@@ -2297,7 +2325,7 @@ window.__formatMarkdown = function(text) {
                     <path d="M20 6L9 17l-5-5"></path>
                   </svg>
                   <div class="min-w-0">
-                    <div class="font-semibold text-emerald-800 leading-snug" x-text="msg.content || ('Оплачено · замовлення #' + (msg.structured_payload?.order_number || '') + ' передано на кухню')"></div>
+                    <div class="font-semibold text-emerald-950 leading-snug" x-text="msg.content || ('Оплачено · замовлення #' + (msg.structured_payload?.order_number || '') + ' передано на кухню')"></div>
                     <div x-show="!msg.structured_payload || msg.structured_payload.receipt_emailed !== false" class="text-xs text-emerald-700 mt-0.5">Електронний чек надіслано на вашу пошту</div>
                   </div>
                 </div>
@@ -2354,7 +2382,7 @@ window.__formatMarkdown = function(text) {
                   </button>
                 </div>
               </div>
-              <div x-show="msg.cartUpdated" class="mt-2.5 pt-2.5 border-t border-db-linen">
+              <div x-show="msg.cartUpdated && !isPaymentCardMessage(msg)" class="mt-2.5 pt-2.5 border-t border-db-linen">
                 <button
                   type="button"
                   @click="window.dispatchEvent(new CustomEvent('open-cart-drawer'))"
