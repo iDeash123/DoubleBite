@@ -2224,3 +2224,65 @@ class InChatCheckoutAndReceiptsTest(TestCase):
         self.assertEqual(out['paidOrderNumber'], 'DB-7K4M-9P2X')
         self.assertIsNone(out['pollTimerAfterPaid'])
         self.assertFalse(out['shouldPollAfterPaid'])
+
+    def test_chat_widget_xdata_html_attribute_integrity(self):
+        from html.parser import HTMLParser
+
+        from django.template.loader import render_to_string
+
+        node_bin = shutil.which('node')
+        if node_bin is None:
+            self.skipTest('Node.js is not installed')
+
+        rendered = render_to_string(
+            'support/chat_widget.html',
+            {'csp_nonce': 'test-nonce', 'cart_items_count': 0},
+        )
+        extracted: list[str] = []
+
+        class _WidgetParser(HTMLParser):
+            def handle_starttag(self, tag, attrs):
+                attr_map = dict(attrs)
+                if attr_map.get('id') == 'ai-chat-widget' and 'x-data' in attr_map:
+                    extracted.append(attr_map['x-data'])
+
+        _WidgetParser().feed(rendered)
+        self.assertEqual(len(extracted), 1)
+        xdata_expr = extracted[0]
+        self.assertTrue(xdata_expr.strip().endswith('}'))
+
+        harness = f"""
+        const vm = require('vm');
+        const sandbox = {{
+          document: {{
+            hidden: false,
+            cookie: '',
+            querySelector: () => null,
+            getElementById: () => null,
+            addEventListener: () => {{}},
+            removeEventListener: () => {{}},
+          }},
+          window: {{}},
+          JSON, Math, Array, Boolean, String, Number, Date,
+        }};
+        const w = vm.runInNewContext('(' + {json.dumps(xdata_expr)} + ')', sandbox);
+        process.stdout.write(JSON.stringify({{
+          validExternal: w.isSafeExternalUrl('https://checkout.stripe.com/c/pay/cs_123'),
+          rejectsQuoteExternal: w.isSafeExternalUrl('https://checkout.stripe.com/c/pay/"xss'),
+          validRelative: w.isSafeRelativeOrderUrl('/orders/tracking/DB-7K4M-9P2X/?t=abc'),
+          rejectsQuoteRelative: w.isSafeRelativeOrderUrl('/orders/tracking/DB-7K4M-9P2X/"xss'),
+        }}));
+        """
+        proc = subprocess.run(  # noqa: S603
+            [str(node_bin), '-'],
+            input=harness,
+            capture_output=True,
+            text=True,
+            encoding='utf-8',
+            check=True,
+        )
+        out = json.loads(proc.stdout)
+        self.assertTrue(out['validExternal'])
+        self.assertFalse(out['rejectsQuoteExternal'])
+        self.assertTrue(out['validRelative'])
+        self.assertFalse(out['rejectsQuoteRelative'])

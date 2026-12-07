@@ -658,12 +658,12 @@ window.__formatMarkdown = function(text) {
     isSafeExternalUrl(url) {
       if (!url || typeof url !== 'string') return false;
       const trimmed = url.trim();
-      return /^https?:\/\/[^\s"'<>\\]+$/i.test(trimmed);
+      return /^https?:\/\/[^\s\x22'<>\\]+$/i.test(trimmed);
     },
     isSafeRelativeOrderUrl(url) {
       if (!url || typeof url !== 'string') return false;
       const trimmed = url.trim();
-      return /^\/orders\/(?:tracking|receipt)\/[^\s"'<>\\]+$/i.test(trimmed) && !trimmed.includes('//');
+      return /^\/orders\/(?:tracking|receipt)\/[^\s\x22'<>\\]+$/i.test(trimmed) && !trimmed.includes('//');
     },
     isPaymentCardMessage(msg) {
       return Boolean(
