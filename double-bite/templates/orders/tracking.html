@@ -284,8 +284,21 @@
         </div>
       {% endif %}
 
-      {% if can_pay_online or can_cancel %}
+      {% if can_pay_online or can_cancel or can_download_receipt %}
         <div class="pt-5 mt-5 border-t border-db-linen flex flex-wrap items-center justify-end gap-3">
+          {% if can_download_receipt %}
+            <a
+              href="{% url 'orders:order_receipt_pdf' order.order_number %}{% if request.GET.t %}?t={{ request.GET.t|urlencode }}{% endif %}"
+              target="_blank"
+              rel="noopener noreferrer"
+              class="min-h-[44px] px-5 py-2.5 rounded-lg border border-db-linen bg-db-boucle text-db-text text-sm font-sans font-medium hover:border-db-noir/40 hover:bg-white transition-colors inline-flex items-center gap-2"
+            >
+              <svg class="w-4 h-4 shrink-0" fill="none" stroke="currentColor" stroke-width="1.9" viewBox="0 0 24 24" aria-hidden="true">
+                <path stroke-linecap="round" stroke-linejoin="round" d="M12 3v12m0 0l4-4m-4 4l-4-4M4 17v2a2 2 0 002 2h12a2 2 0 002-2v-2"/>
+              </svg>
+              <span>Завантажити чек (PDF)</span>
+            </a>
+          {% endif %}
           {% if can_pay_online %}
             <form method="post" action="{% url 'orders:stripe_checkout' order.order_number %}">
               {% csrf_token %}
@@ -342,6 +355,25 @@
           {% endfor %}
         </div>
 
+        {% if order.discount_amount > 0 or order.delivery_fee_amount > 0 %}
+          <div class="border-t border-db-linen pt-4 mt-4 space-y-2 text-sm font-sans">
+            <div class="flex justify-between items-baseline text-db-muted">
+              <span>Сума страв</span>
+              <span class="font-mono db-tabular text-db-text">{{ order.subtotal_amount|format_price }}</span>
+            </div>
+            {% if order.discount_amount > 0 %}
+              <div class="flex justify-between items-baseline text-emerald-700">
+                <span>Знижка{% if order.applied_promotion %} ({{ order.applied_promotion.title }}){% endif %}</span>
+                <span class="font-mono db-tabular font-medium">-{{ order.discount_amount|format_price }}</span>
+              </div>
+            {% endif %}
+            <div class="flex justify-between items-baseline text-db-muted">
+              <span>Доставка</span>
+              <span class="font-mono db-tabular text-db-text">{% if order.delivery_fee_amount > 0 %}{{ order.delivery_fee_amount|format_price }}{% else %}Безкоштовно{% endif %}</span>
+            </div>
+          </div>
+        {% endif %}
+
         <div class="border-t border-db-linen pt-4 mt-4 flex justify-between items-baseline">
           <span class="font-sans text-sm font-medium text-db-muted">Загальна вартість</span>
           <span class="font-mono db-tabular text-2xl font-semibold text-db-text">{{ order.total_amount|format_price }}</span>
@@ -370,6 +402,12 @@
             <dt class="text-xs text-db-subtle">Спосіб оплати</dt>
             <dd class="text-db-text font-medium mt-0.5">{{ order.get_payment_method_display }} ({{ order.get_payment_status_display }})</dd>
           </div>
+          {% if order.receipt_number %}
+            <div>
+              <dt class="text-xs text-db-subtle">Номер чека</dt>
+              <dd class="font-mono db-tabular text-db-text font-medium mt-0.5">{{ order.receipt_number }}</dd>
+            </div>
+          {% endif %}
           {% if order.notes %}
             <div>
               <dt class="text-xs text-db-subtle">Коментар</dt>

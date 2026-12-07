@@ -42,6 +42,8 @@ from .exceptions import (
 from .forms import OrderCheckoutForm
 from .middleware import get_guest_token, get_pre_login_guest_token
 from .models import Order, OrderStatus, PaymentMethod, PaymentStatus, ProcessedStripeEvent
+from .receipts import ReceiptService
+from .selectors import get_order_for_receipt
 from .services import CartService, OrderService, StripeService
 
 logger = logging.getLogger('orders')
@@ -620,6 +622,7 @@ def tracking_view(request: HttpRequest, order_number: str) -> HttpResponse:
             'order': order,
             'can_cancel': _user_can_cancel_order(request, order),
             'can_pay_online': _can_pay_order_online(order),
+            'can_download_receipt': ReceiptService.is_receipt_available(order),
         },
     )
 
@@ -636,8 +639,30 @@ def tracking_status_view(request: HttpRequest, order_number: str) -> HttpRespons
             'order': order,
             'can_cancel': _user_can_cancel_order(request, order),
             'can_pay_online': _can_pay_order_online(order),
+            'can_download_receipt': ReceiptService.is_receipt_available(order),
         },
     )
+
+
+@require_GET
+def order_receipt_pdf_view(request: HttpRequest, order_number: str) -> HttpResponse:
+    order = get_order_for_receipt(order_number)
+    if order is None or not user_can_view_order(request, order):
+        raise Http404('Замовлення не знайдено.')
+    if not ReceiptService.is_receipt_available(order):
+        raise Http404('Чек для цього замовлення ще недоступний.')
+
+    pdf_bytes = ReceiptService.build_receipt_pdf(
+        order,
+        domain=request.get_host(),
+        protocol='https' if request.is_secure() else 'http',
+    )
+    filename = ReceiptService.get_receipt_filename(order.order_number)
+    response = HttpResponse(pdf_bytes, content_type='application/pdf')
+    response['Content-Disposition'] = f'inline; filename="{filename}"'
+    response['X-Content-Type-Options'] = 'nosniff'
+    response['Cache-Control'] = 'private, no-store'
+    return response
 
 
 @require_POST

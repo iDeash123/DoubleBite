@@ -16,6 +16,7 @@ urlpatterns = [
     path('track/', views.order_lookup_view, name='order_lookup'),
     path('tracking/<str:order_number>/', views.tracking_view, name='tracking'),
     path('tracking/<str:order_number>/status/', views.tracking_status_view, name='tracking_status'),
+    path('receipt/<str:order_number>/', views.order_receipt_pdf_view, name='order_receipt_pdf'),
     path('cancel/<str:order_number>/', views.order_cancel_view, name='order_cancel'),
     path('history/', views.order_list_view, name='order_list'),
     path('webhook/stripe/', views.stripe_webhook_view, name='stripe_webhook'),

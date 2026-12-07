@@ -1,6 +1,8 @@
 from django.contrib import admin
 from django.db.models import Q, Value
 from django.db.models.functions import Replace
+from django.urls import reverse
+from django.utils.html import format_html
 
 from .codes import normalize_order_code, strip_order_code_separators
 from .exceptions import InvalidStatusTransitionError
@@ -12,6 +14,7 @@ from .models import (
     OrderStatus,
     ProcessedStripeEvent,
 )
+from .receipts import ReceiptService
 from .services import OrderService
 
 
@@ -29,6 +32,7 @@ class OrderItemInline(admin.TabularInline):
 class OrderAdmin(admin.ModelAdmin):
     list_display = (
         'order_number',
+        'receipt_number',
         'customer_name',
         'customer_phone',
         'status',
@@ -36,6 +40,7 @@ class OrderAdmin(admin.ModelAdmin):
         'payment_status',
         'requires_manual_refund',
         'total_amount',
+        'receipt_pdf_link',
         'created_at',
     )
     list_filter = ('status', 'payment_method', 'payment_status', 'requires_manual_refund', 'created_at')
@@ -56,7 +61,17 @@ class OrderAdmin(admin.ModelAdmin):
         'payment_status',
         'stripe_session_id',
         'stripe_payment_intent_id',
+        'subtotal_amount',
+        'discount_amount',
+        'delivery_fee_amount',
+        'applied_promotion',
+        'source_chat_session',
         'total_amount',
+        'receipt_number',
+        'receipt_issued_at',
+        'receipt_fiscal_code',
+        'receipt_sent_at',
+        'receipt_pdf_link',
         'created_at',
         'updated_at',
     )
@@ -68,6 +83,16 @@ class OrderAdmin(admin.ModelAdmin):
         'action_mark_cancelled',
     ]
     inlines = (OrderItemInline,)
+
+    @admin.display(description='PDF-чек')
+    def receipt_pdf_link(self, obj: Order) -> str:
+        if not obj or not obj.order_number or not ReceiptService.is_receipt_available(obj):
+            return '—'
+        url = reverse('orders:order_receipt_pdf', kwargs={'order_number': obj.order_number})
+        return format_html(
+            '<a href="{}" target="_blank" rel="noopener noreferrer">Завантажити чек (PDF)</a>',
+            url,
+        )
 
     def get_search_results(self, request, queryset, search_term):
         base_qs, may_have_duplicates = super().get_search_results(

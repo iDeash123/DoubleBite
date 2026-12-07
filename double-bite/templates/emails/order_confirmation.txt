@@ -1,27 +1,29 @@
 Double Bite — Замовлення #{{ order.order_number }} підтверджено!
 
 Шановний(-а) {{ order.customer_name }},
-{% if order.is_online_payment and order.status == 'PENDING' %}
-Дякуємо за ваше замовлення! Воно очікує на онлайн-оплату; після підтвердження платежу ми одразу передамо його на кухню.
-{% else %}
-Дякуємо за ваше замовлення в Double Bite! Ми отримали ваше замовлення та вже передаємо його на кухню.
-{% endif %}
+{% if order.is_online_payment and order.status == 'PENDING' %}Дякуємо за ваше замовлення! Воно очікує на онлайн-оплату; після підтвердження платежу ми одразу передамо його на кухню.{% else %}Дякуємо за ваше замовлення в Double Bite! Ми отримали ваше замовлення та вже передаємо його на кухню.{% if receipt %} Товарний PDF-чек прикріплено до цього листа.{% endif %}{% endif %}
 
-Номер замовлення: #{{ order.order_number }}
+{% if receipt %}Чек № {{ receipt.receipt_number }} · ФК: {{ receipt.fiscal_code }}
+Дата та час (Київ): {{ receipt.issued_at_kyiv }}
+{% endif %}Номер замовлення: #{{ order.order_number }}
 Орієнтовний час доставки (ETA): ~{{ order.eta_minutes|default:"30" }} хв
 Адреса доставки: {{ order.delivery_address }}
 
 Склад замовлення:
-{% for item in order.items.all %}
-- {{ item.dish_title }} x {{ item.quantity }} — {{ item.price }} грн{% if item.selected_options %} ({% for opt in item.selected_options %}{{ opt.name }}{% if not forloop.last %}, {% endif %}{% endfor %}){% endif %}
+{% for item in order.items.all %}- {{ item.dish_title }} x {{ item.quantity }} — {{ item.price }} грн{% if item.selected_options %} ({% for opt in item.selected_options %}{{ opt.name }}{% if not forloop.last %}, {% endif %}{% endfor %}){% endif %}
 {% endfor %}
-
-Загальна сума: {{ order.total_amount }} грн
+{% if receipt %}Сума страв: {{ receipt.subtotal_amount }} грн
+{% if receipt.discount_amount > 0 %}Знижка{% if receipt.promotion_title %} ({{ receipt.promotion_title }}){% endif %}: -{{ receipt.discount_amount }} грн
+{% endif %}Доставка: {% if receipt.delivery_fee_amount > 0 %}{{ receipt.delivery_fee_amount }} грн{% else %}Безкоштовно{% endif %}
+{% endif %}Загальна сума: {{ order.total_amount }} грн
 Спосіб оплати: {{ order.get_payment_method_display }}
 
 Відстежуйте статус замовлення в реальному часі:
 {{ tracking_url }}
-
+{% if receipt and receipt_url %}
+Завантажити PDF-чек:
+{{ receipt_url }}
+{% endif %}
 —
 Double Bite
 {{ restaurant_address|default:'вул. Володимирська, 42, Київ' }} · Щодня 10:00–22:00
