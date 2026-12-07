@@ -1900,3 +1900,327 @@ class InChatCheckoutAndReceiptsTest(TestCase):
         self.assertTrue(out['timerWhileEscalated'])
         self.assertIsNone(out['timerAfterDeescalateNoCard'])
         self.assertEqual(out['activeTimersAfterDeescalate'], 0)
+
+    def test_chat_widget_sse_degradation_connecting_recovery_and_reopen_resilience(self) -> None:
+        node_bin = shutil.which('node')
+        self.assertIsNotNone(node_bin)
+        req = self.factory.get('/menu/')
+        req.user = AnonymousUser()
+        rendered = render_to_string(
+            'support/chat_widget.html',
+            {'cart_items_count': 2, 'csp_nonce': 'slice6-sse-degrade-nonce'},
+            request=req,
+        )
+        xdata_match = re.search(
+            r'id="ai-chat-widget"\s+x-data="(\{[\s\S]*?\n {2}\})"',
+            rendered,
+        )
+        self.assertIsNotNone(xdata_match)
+        xdata_expr = xdata_match.group(1)
+
+        harness = f"""
+        const vm = require('vm');
+        let streamCalls = 0;
+        let pollCalls = 0;
+        let failHistoryOnce = false;
+        const fetchImpl = async (url) => {{
+          if (url.includes('/support/chat/stream/')) {{
+            streamCalls += 1;
+            const payload = streamCalls === 1
+              ? [
+                  'data: ' + JSON.stringify({{ token: 'Вітаю, чим допомогти?' }}),
+                  'data: ' + JSON.stringify({{ done: true }}),
+                ].join('\\n') + '\\n'
+              : [
+                  'data: ' + JSON.stringify({{ token: 'Замовлення #DB-7K4M-9P2X створено.' }}),
+                  'data: ' + JSON.stringify({{
+                    cart_mutation: true,
+                    cart_items_count: 0,
+                    action: 'create_order',
+                  }}),
+                  'data: ' + JSON.stringify({{
+                    payment_card: {{
+                      kind: 'payment_card',
+                      order_number: 'DB-7K4M-9P2X',
+                      payment_method: 'ONLINE',
+                      total_amount: '480.00',
+                      currency: 'грн',
+                      payment_url: 'https://checkout.stripe.com/c/pay/cs_sse_test',
+                      tracking_url: '/orders/tracking/DB-7K4M-9P2X/?t=tok',
+                      subtitle: 'Картка, Apple Pay, Google Pay',
+                    }},
+                  }}),
+                  'data: ' + JSON.stringify({{ done: true }}),
+                ].join('\\n') + '\\n';
+            const encoded = new TextEncoder().encode(payload);
+            let sent = false;
+            return {{
+              ok: true,
+              status: 200,
+              headers: {{ get: (k) => (k === 'X-Chat-Session-UUID' ? 'sess-sse-1' : null) }},
+              body: {{
+                getReader: () => ({{
+                  read: async () => {{
+                    if (!sent) {{
+                      sent = true;
+                      return {{ done: false, value: encoded }};
+                    }}
+                    return {{ done: true, value: undefined }};
+                  }},
+                  cancel: async () => {{}},
+                }}),
+              }},
+            }};
+          }}
+          if (url.includes('after_id=')) {{
+            pollCalls += 1;
+            if (pollCalls === 1) {{
+              return {{
+                ok: true,
+                status: 200,
+                json: async () => ({{
+                  session_uuid: 'sess-sse-1',
+                  status: 'ACTIVE',
+                  is_escalated: false,
+                  operator_connected: false,
+                  is_working_hours: true,
+                  working_hours_label: '10:00–22:00',
+                  last_message_id: 202,
+                  messages: [
+                    {{
+                      id: 201,
+                      role: 'user',
+                      sender: 'user',
+                      content: 'Оформи замовлення',
+                      created_at: '19:40',
+                    }},
+                    {{
+                      id: 202,
+                      role: 'assistant',
+                      sender: 'ai',
+                      content: 'Замовлення #DB-7K4M-9P2X створено.',
+                      structured_payload: {{
+                        kind: 'payment_card',
+                        order_number: 'DB-7K4M-9P2X',
+                        payment_method: 'ONLINE',
+                        total_amount: '480.00',
+                        currency: 'грн',
+                        payment_url: 'https://checkout.stripe.com/c/pay/cs_sse_test',
+                        tracking_url: '/orders/tracking/DB-7K4M-9P2X/?t=tok',
+                        subtitle: 'Картка, Apple Pay, Google Pay',
+                      }},
+                      created_at: '19:40',
+                    }},
+                  ],
+                }}),
+              }};
+            }}
+            return {{
+              ok: true,
+              status: 200,
+              json: async () => ({{
+                session_uuid: 'sess-sse-1',
+                status: 'ACTIVE',
+                is_escalated: false,
+                operator_connected: false,
+                is_working_hours: true,
+                working_hours_label: '10:00–22:00',
+                last_message_id: 203,
+                messages: [
+                  {{
+                    id: 203,
+                    role: 'system',
+                    sender: 'system',
+                    content: 'Оплачено · замовлення #DB-7K4M-9P2X передано на кухню',
+                    structured_payload: {{
+                      kind: 'order_paid',
+                      order_number: 'DB-7K4M-9P2X',
+                      tracking_url: '/orders/tracking/DB-7K4M-9P2X/?t=tok',
+                      receipt_url: '/orders/receipt/DB-7K4M-9P2X/?t=tok',
+                      receipt_emailed: true,
+                    }},
+                    created_at: '19:42',
+                  }},
+                ],
+              }}),
+            }};
+          }}
+          if (failHistoryOnce) {{
+            failHistoryOnce = false;
+            return {{ ok: false, status: 502 }};
+          }}
+          return {{
+            ok: true,
+            status: 200,
+            json: async () => ({{
+              session_uuid: null,
+              status: 'ACTIVE',
+              is_escalated: false,
+              operator_connected: false,
+              is_working_hours: true,
+              working_hours_label: '10:00–22:00',
+              last_message_id: 0,
+              messages: [],
+            }}),
+          }};
+        }};
+        const createdES = [];
+        class FakeEventSource {{
+          constructor(url) {{
+            this.url = url;
+            this.readyState = 0;
+            this.listeners = {{}};
+            this.onopen = null;
+            this.onerror = null;
+            createdES.push(this);
+          }}
+          addEventListener(type, fn) {{
+            this.listeners[type] = fn;
+          }}
+          close() {{
+            this.readyState = 2;
+          }}
+        }}
+        FakeEventSource.CLOSED = 2;
+        let nextTimerId = 0;
+        const activeTimers = new Map();
+        const setTimeoutStub = (fn, delay) => {{
+          const id = ++nextTimerId;
+          activeTimers.set(id, {{ fn, delay }});
+          return id;
+        }};
+        const clearTimeoutStub = (id) => {{
+          activeTimers.delete(id);
+        }};
+        const doc = {{
+          hidden: false,
+          cookie: 'csrftoken=tok',
+          querySelector: () => null,
+          getElementById: () => null,
+          addEventListener: () => {{}},
+          removeEventListener: () => {{}},
+        }};
+        const sandbox = {{
+          document: doc,
+          window: {{ htmx: null, EventSource: FakeEventSource }},
+          EventSource: FakeEventSource,
+          fetch: fetchImpl,
+          AbortController,
+          TextDecoder,
+          encodeURIComponent,
+          decodeURIComponent,
+          JSON, Math, Array, Boolean, String, Number, Date,
+          setTimeout: setTimeoutStub,
+          clearTimeout: clearTimeoutStub,
+        }};
+        const w = vm.runInNewContext('(' + {json.dumps(xdata_expr)} + ')', sandbox);
+        w.$nextTick = (cb) => cb();
+        w.$refs = {{
+          msgContainer: {{ scrollTop: 0, scrollHeight: 400, clientHeight: 400 }},
+          chatInput: {{ style: {{ height: '' }}, scrollHeight: 44 }},
+        }};
+        let lastPollPromise = null;
+        const origPollHistory = w.pollHistory.bind(w);
+        w.pollHistory = function(...args) {{
+          lastPollPromise = origPollHistory.apply(this, args);
+          return lastPollPromise;
+        }};
+        const runScheduledPollTick = async () => {{
+          const timerId = w.pollTimer;
+          const entry = activeTimers.get(timerId);
+          if (!entry) return false;
+          activeTimers.delete(timerId);
+          entry.fn();
+          if (lastPollPromise) {{
+            await lastPollPromise;
+          }}
+          return true;
+        }};
+        (async () => {{
+          await w.init();
+          w.open = true;
+          w.input = 'Привіт';
+          await w.sendMessage();
+          const es0 = createdES[0];
+          es0.readyState = 0;
+          es0.onerror();
+          const pollBeforeCard = w.pollTimer;
+
+          w.input = 'Оформи замовлення';
+          await w.sendMessage();
+          const pollTimerWhileEsConnecting = w.pollTimer;
+          w.startPolling(false);
+          const pollTimerUnchangedOnRepeatStart = w.pollTimer === pollTimerWhileEsConnecting;
+
+          es0.onopen();
+          const pollTimerAfterEsOpen = w.pollTimer;
+
+          es0.readyState = 2;
+          es0.onerror();
+          const pollTimerAfterEsClosed = w.pollTimer;
+
+          const ranTick1 = await runScheduledPollTick();
+          const paymentCardCountAfterTick1 = w.messages.filter(m => w.isPaymentCardMessage(m)).length;
+          const pollStillActiveAfterTick1 = Boolean(w.pollTimer && activeTimers.has(w.pollTimer));
+
+          w.sseClosedErrors = 4;
+          w.closeChat();
+          failHistoryOnce = true;
+          w.openChat();
+          await new Promise(resolve => setImmediate(resolve));
+          const sseErrorsResetOnReopen = w.sseClosedErrors;
+          const esReconnectedAfterFailedHistory = Boolean(w.eventSource);
+
+          const esAfterReopen = w.eventSource;
+          esAfterReopen.readyState = 2;
+          esAfterReopen.onerror();
+          const pollTimerAfterReopenEsClosed = w.pollTimer;
+
+          const ranTick2 = await runScheduledPollTick();
+          const paidMsg = w.messages.find(m => w.isOrderPaidMessage(m)) || null;
+          const pollTimerAfterPaid = w.pollTimer;
+          const shouldPollAfterPaid = w.shouldPoll();
+
+          process.stdout.write(JSON.stringify({{
+            pollBeforeCard,
+            pollTimerWhileEsConnecting,
+            pollTimerUnchangedOnRepeatStart,
+            pollTimerAfterEsOpen,
+            pollTimerAfterEsClosed,
+            ranTick1,
+            paymentCardCountAfterTick1,
+            pollStillActiveAfterTick1,
+            sseErrorsResetOnReopen,
+            esReconnectedAfterFailedHistory,
+            pollTimerAfterReopenEsClosed,
+            ranTick2,
+            paidOrderNumber: paidMsg && paidMsg.structured_payload ? paidMsg.structured_payload.order_number : '',
+            pollTimerAfterPaid,
+            shouldPollAfterPaid,
+          }}));
+        }})();
+        """
+        proc = subprocess.run(  # noqa: S603
+            [str(node_bin), '-'],
+            input=harness,
+            capture_output=True,
+            text=True,
+            encoding='utf-8',
+            check=True,
+        )
+        out = json.loads(proc.stdout)
+        self.assertIsNone(out['pollBeforeCard'])
+        self.assertIsNotNone(out['pollTimerWhileEsConnecting'])
+        self.assertTrue(out['pollTimerUnchangedOnRepeatStart'])
+        self.assertIsNone(out['pollTimerAfterEsOpen'])
+        self.assertIsNotNone(out['pollTimerAfterEsClosed'])
+        self.assertTrue(out['ranTick1'])
+        self.assertEqual(out['paymentCardCountAfterTick1'], 1)
+        self.assertTrue(out['pollStillActiveAfterTick1'])
+        self.assertEqual(out['sseErrorsResetOnReopen'], 0)
+        self.assertTrue(out['esReconnectedAfterFailedHistory'])
+        self.assertIsNotNone(out['pollTimerAfterReopenEsClosed'])
+        self.assertTrue(out['ranTick2'])
+        self.assertEqual(out['paidOrderNumber'], 'DB-7K4M-9P2X')
+        self.assertIsNone(out['pollTimerAfterPaid'])
+        self.assertFalse(out['shouldPollAfterPaid'])
