@@ -1,3 +1,4 @@
+import json
 import uuid
 from dataclasses import dataclass
 from datetime import datetime
@@ -12,11 +13,14 @@ from orders.services import CartService, CartSummary
 
 from support.media import serialize_message_attachments
 from support.models import (
+    AITurnAuditLog,
     ChatMessage,
     ChatSession,
     ChatSessionStatus,
     MessageRole,
     MessageSource,
+    StaffAuditDomain,
+    StaffAuditLog,
     SupportTicket,
     TicketStatus,
 )
@@ -116,6 +120,7 @@ class DeskMessageView:
     created_at_str: str
     show_divider_before: bool
     attachments: tuple[dict[str, Any], ...] = ()
+    ai_audit: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -446,6 +451,7 @@ def serialize_desk_message(
     *,
     customer_name: str,
     show_divider_before: bool = False,
+    ai_audit: dict[str, Any] | None = None,
 ) -> DeskMessageView:
     created_local = _to_localtime(msg.created_at)
     created_str = created_local.strftime('%H:%M') if created_local else ''
@@ -479,6 +485,7 @@ def serialize_desk_message(
         created_at_str=created_str,
         show_divider_before=show_divider_before,
         attachments=tuple(serialize_message_attachments(msg)),
+        ai_audit=ai_audit,
     )
 
 
@@ -624,14 +631,35 @@ def get_desk_session_context(
                     divider_msg_id = m.id
                     break
 
+    session_audit_logs = list(
+        AITurnAuditLog.objects.filter(session=session)
+        .select_related('session', 'session__user', 'user_message', 'assistant_message')
+        .order_by('-created_at', '-id')[:50]
+    )
+    audit_by_assistant_id: dict[int, dict[str, Any]] = {}
+    for audit_row in session_audit_logs:
+        if (
+            audit_row.assistant_message_id is not None
+            and audit_row.assistant_message_id not in audit_by_assistant_id
+        ):
+            audit_by_assistant_id[audit_row.assistant_message_id] = serialize_ai_audit_log(
+                audit_row
+            )
+
     messages = [
         serialize_desk_message(
             m,
             customer_name=customer_name,
             show_divider_before=(divider_msg_id is not None and m.id == divider_msg_id),
+            ai_audit=(
+                audit_by_assistant_id.get(m.id)
+                if m.role == MessageRole.ASSISTANT
+                else None
+            ),
         )
         for m in raw_messages
     ]
+    audit_panel_data = get_session_ai_audit_logs(session.session_uuid, limit=20)
     show_escalation_divider_at_end = bool(
         latest_ticket is not None and divider_msg_id is None
     )
@@ -707,6 +735,7 @@ def get_desk_session_context(
         'recent_orders': recent_orders,
         'cart_summary': cart_summary,
         'past_sessions': past_sessions,
+        'audit_logs': audit_panel_data,
         'is_owned_by_me': is_owned_by_me,
         'assigned_operator_name': assigned_operator_name,
         'can_reply': can_reply,
@@ -775,4 +804,368 @@ def get_past_session_for_desk(
         'ticket': ticket,
         'date_label': dt.strftime('%d.%m.%Y %H:%M') if dt else '',
         'messages': messages,
+    }
+
+
+def parse_positive_int_param(
+    raw_value: Any,
+    *,
+    default: int | None = None,
+    min_value: int = 1,
+    max_value: int = _INT32_MAX,
+) -> int | None:
+    if raw_value is None or raw_value == '':
+        return default
+    cleaned = str(raw_value).strip()
+    if not cleaned.isascii() or not cleaned.isdigit():
+        return default
+    parsed = int(cleaned)
+    if parsed < min_value:
+        return min_value
+    if parsed > max_value:
+        return max_value
+    return parsed
+
+
+def serialize_ai_audit_log(log: AITurnAuditLog) -> dict[str, Any]:
+    created_local = _to_localtime(log.created_at)
+    raw_tools = log.tools_invoked if isinstance(log.tools_invoked, list) else []
+    tools: list[dict[str, Any]] = []
+    for entry in raw_tools:
+        if not isinstance(entry, dict):
+            continue
+        args = entry.get('arguments')
+        tools.append({
+            'name': str(entry.get('name') or ''),
+            'arguments': args if isinstance(args, dict) else {},
+            'arguments_json': (
+                json.dumps(args, ensure_ascii=False, indent=2)
+                if args
+                else '{}'
+            ),
+            'result_summary': str(entry.get('result_summary') or ''),
+            'ok': bool(entry.get('ok', True)),
+        })
+
+    raw_trace = log.execution_trace if isinstance(log.execution_trace, list) else []
+    trace_steps: list[dict[str, Any]] = []
+    for step in raw_trace:
+        if not isinstance(step, dict):
+            continue
+        step_args = step.get('arguments')
+        trace_steps.append({
+            'round': step.get('round', 1),
+            'phase': str(step.get('phase') or 'step'),
+            'summary': str(step.get('summary') or ''),
+            'reasoning_text': str(step.get('reasoning_text') or ''),
+            'tool_name': str(step.get('tool_name') or ''),
+            'arguments': step_args if isinstance(step_args, dict) else None,
+            'arguments_json': (
+                json.dumps(step_args, ensure_ascii=False)
+                if isinstance(step_args, dict) and step_args
+                else ''
+            ),
+            'result_summary': str(step.get('result_summary') or ''),
+            'ok': step.get('ok'),
+            'duration_ms': step.get('duration_ms'),
+        })
+
+    user_msg = getattr(log, 'user_message', None)
+    assistant_msg = getattr(log, 'assistant_message', None)
+    session_obj = getattr(log, 'session', None)
+    customer_name = (
+        format_session_customer_name(session_obj)
+        if session_obj is not None
+        else ''
+    )
+
+    return {
+        'id': log.id,
+        'session_uuid': str(log.session_id),
+        'customer_name': customer_name,
+        'user_message_id': log.user_message_id,
+        'assistant_message_id': log.assistant_message_id,
+        'user_message_preview': (
+            _truncate_preview(user_msg.content, limit=180)
+            if user_msg is not None and user_msg.content
+            else ''
+        ),
+        'assistant_message_preview': (
+            _truncate_preview(assistant_msg.content, limit=240)
+            if assistant_msg is not None and assistant_msg.content
+            else ''
+        ),
+        'model_used': log.model_used,
+        'fallback_used': bool(log.fallback_used),
+        'reasoning_effort': log.reasoning_effort,
+        'rounds_used': log.rounds_used,
+        'prompt_tokens': log.prompt_tokens,
+        'cached_tokens': log.cached_tokens,
+        'completion_tokens': log.completion_tokens,
+        'latency_ms': log.latency_ms,
+        'reasoning_trace': log.reasoning_trace or '',
+        'execution_trace': trace_steps,
+        'tools_invoked': tools,
+        'tools_count': len(tools),
+        'verifier_passed': bool(log.verifier_passed),
+        'verifier_corrections': (
+            list(log.verifier_corrections)
+            if isinstance(log.verifier_corrections, list)
+            else []
+        ),
+        'safety_flags': (
+            list(log.safety_flags)
+            if isinstance(log.safety_flags, list)
+            else []
+        ),
+        'created_at_str': (
+            created_local.strftime('%d.%m.%Y %H:%M:%S')
+            if created_local is not None
+            else ''
+        ),
+        'created_at_iso': (
+            created_local.isoformat() if created_local is not None else ''
+        ),
+    }
+
+
+def serialize_staff_audit_log(log: StaffAuditLog) -> dict[str, Any]:
+    created_local = _to_localtime(log.created_at)
+    before = log.before_state if isinstance(log.before_state, dict) else None
+    after = log.after_state if isinstance(log.after_state, dict) else None
+
+    changed_fields: list[dict[str, str]] = []
+    all_keys: list[str] = []
+    if before:
+        all_keys.extend(before.keys())
+    if after:
+        for k in after:
+            if k not in all_keys:
+                all_keys.append(k)
+
+    for key in all_keys:
+        b_val = before.get(key) if before is not None else None
+        a_val = after.get(key) if after is not None else None
+        if before is None or after is None or b_val != a_val:
+            changed_fields.append({
+                'field': str(key),
+                'before': (
+                    json.dumps(b_val, ensure_ascii=False)
+                    if isinstance(b_val, (dict, list))
+                    else ('—' if b_val is None else str(b_val))
+                ),
+                'after': (
+                    json.dumps(a_val, ensure_ascii=False)
+                    if isinstance(a_val, (dict, list))
+                    else ('—' if a_val is None else str(a_val))
+                ),
+            })
+
+    actor_label = (
+        get_operator_display_name(log.actor)
+        if log.actor is not None
+        else 'Система'
+    )
+    if log.actor is not None and getattr(log.actor, 'email', ''):
+        actor_email = log.actor.email
+    else:
+        actor_email = ''
+
+    return {
+        'id': log.id,
+        'actor_label': actor_label,
+        'actor_email': actor_email,
+        'actor_role': log.actor_role or '—',
+        'domain': log.domain,
+        'domain_display': log.get_domain_display(),
+        'action': log.action,
+        'target_model': log.target_model,
+        'target_id': log.target_id,
+        'before_state': before,
+        'after_state': after,
+        'before_state_json': (
+            json.dumps(before, ensure_ascii=False, indent=2)
+            if before is not None
+            else '—'
+        ),
+        'after_state_json': (
+            json.dumps(after, ensure_ascii=False, indent=2)
+            if after is not None
+            else '—'
+        ),
+        'changed_fields': changed_fields,
+        'ip_address': log.ip_address or '—',
+        'created_at_str': (
+            created_local.strftime('%d.%m.%Y %H:%M:%S')
+            if created_local is not None
+            else ''
+        ),
+    }
+
+
+def get_session_ai_audit_logs(
+    session_uuid: uuid.UUID,
+    *,
+    before_id: int | None = None,
+    limit: int = 20,
+) -> dict[str, Any]:
+    clamped_limit = max(1, min(50, int(limit)))
+    base_qs = AITurnAuditLog.objects.filter(session_id=session_uuid)
+    total_count = base_qs.count()
+    qs = base_qs.select_related(
+        'session',
+        'session__user',
+        'user_message',
+        'assistant_message',
+    ).order_by('-created_at', '-id')
+    if before_id is not None and before_id > 0:
+        qs = qs.filter(id__lt=before_id)
+
+    rows = list(qs[: clamped_limit + 1])
+    has_more = len(rows) > clamped_limit
+    page_rows = rows[:clamped_limit]
+    serialized = [serialize_ai_audit_log(row) for row in page_rows]
+    next_before_id = page_rows[-1].id if has_more and page_rows else None
+
+    return {
+        'session_uuid': str(session_uuid),
+        'logs': serialized,
+        'has_more': has_more,
+        'next_before_id': next_before_id,
+        'total_count': total_count,
+    }
+
+
+def get_logs_page_data(params: Any) -> dict[str, Any]:
+    raw_tab = str(params.get('tab', 'ai') or 'ai').strip().lower()
+    tab = raw_tab if raw_tab in ('ai', 'staff') else 'ai'
+    q = str(params.get('q', '') or '').strip()
+    session_param = str(params.get('session', '') or '').strip()
+    model_param = str(params.get('model', '') or '').strip()
+    tool_param = str(params.get('tool', '') or '').strip()
+    domain_param = str(params.get('domain', '') or '').strip().upper()
+    verifier_param = str(params.get('verifier', '') or '').strip().lower()
+    fallback_param = str(params.get('fallback', '') or '').strip().lower()
+    before_id = parse_positive_int_param(params.get('before_id'), default=None, min_value=1)
+    limit = parse_positive_int_param(params.get('limit'), default=25, min_value=1, max_value=50) or 25
+
+    ai_total_count = AITurnAuditLog.objects.count()
+    staff_total_count = StaffAuditLog.objects.count()
+    available_models = list(
+        AITurnAuditLog.objects.order_by('model_used')
+        .values_list('model_used', flat=True)
+        .distinct()
+    )
+    available_domains = [
+        {'value': code, 'label': label} for code, label in StaffAuditDomain.choices
+    ]
+
+    items: list[dict[str, Any]] = []
+    has_more = False
+    next_before_id: int | None = None
+
+    if tab == 'ai':
+        qs = AITurnAuditLog.objects.select_related(
+            'session',
+            'session__user',
+            'user_message',
+            'assistant_message',
+        ).order_by('-created_at', '-id')
+
+        if session_param:
+            try:
+                parsed_uuid = uuid.UUID(session_param)
+                qs = qs.filter(session_id=parsed_uuid)
+            except ValueError:
+                qs = qs.none()
+        if model_param:
+            qs = qs.filter(model_used=model_param)
+        if verifier_param in ('passed', 'true', '1'):
+            qs = qs.filter(verifier_passed=True)
+        elif verifier_param in ('failed', 'false', '0'):
+            qs = qs.filter(verifier_passed=False)
+        if fallback_param in ('true', '1', 'yes'):
+            qs = qs.filter(fallback_used=True)
+        elif fallback_param in ('false', '0', 'no'):
+            qs = qs.filter(fallback_used=False)
+        if q:
+            q_filter = (
+                Q(model_used__icontains=q)
+                | Q(reasoning_trace__icontains=q)
+                | Q(user_message__content__icontains=q)
+                | Q(assistant_message__content__icontains=q)
+                | Q(session__user__email__icontains=q)
+            )
+            try:
+                q_uuid = uuid.UUID(q)
+                q_filter |= Q(session_id=q_uuid)
+            except ValueError:
+                pass
+            qs = qs.filter(q_filter)
+        if before_id is not None:
+            qs = qs.filter(id__lt=before_id)
+
+        if tool_param:
+            tool_cf = tool_param.casefold()
+            matched_rows: list[AITurnAuditLog] = []
+            for row in qs[:500]:
+                invoked = row.tools_invoked if isinstance(row.tools_invoked, list) else []
+                if any(
+                    isinstance(t, dict)
+                    and tool_cf in str(t.get('name') or '').casefold()
+                    for t in invoked
+                ):
+                    matched_rows.append(row)
+                    if len(matched_rows) > limit:
+                        break
+            has_more = len(matched_rows) > limit
+            page_rows = matched_rows[:limit]
+        else:
+            rows = list(qs[: limit + 1])
+            has_more = len(rows) > limit
+            page_rows = rows[:limit]
+
+        items = [serialize_ai_audit_log(row) for row in page_rows]
+        next_before_id = page_rows[-1].id if has_more and page_rows else None
+    else:
+        qs = StaffAuditLog.objects.select_related('actor').order_by('-created_at', '-id')
+        if domain_param and domain_param in StaffAuditDomain.values:
+            qs = qs.filter(domain=domain_param)
+        if q:
+            qs = qs.filter(
+                Q(action__icontains=q)
+                | Q(target_model__icontains=q)
+                | Q(target_id__icontains=q)
+                | Q(actor__email__icontains=q)
+                | Q(actor_role__icontains=q)
+                | Q(ip_address__icontains=q)
+            )
+        if before_id is not None:
+            qs = qs.filter(id__lt=before_id)
+
+        rows = list(qs[: limit + 1])
+        has_more = len(rows) > limit
+        page_rows = rows[:limit]
+        items = [serialize_staff_audit_log(row) for row in page_rows]
+        next_before_id = page_rows[-1].id if has_more and page_rows else None
+
+    return {
+        'tab': tab,
+        'filters': {
+            'q': q,
+            'session': session_param,
+            'model': model_param,
+            'tool': tool_param,
+            'domain': domain_param,
+            'verifier': verifier_param,
+            'fallback': fallback_param,
+            'limit': limit,
+        },
+        'items': items,
+        'has_more': has_more,
+        'next_before_id': next_before_id,
+        'ai_total_count': ai_total_count,
+        'staff_total_count': staff_total_count,
+        'available_models': available_models,
+        'available_domains': available_domains,
     }

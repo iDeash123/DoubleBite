@@ -26,6 +26,7 @@ from support.models import (
 )
 from support.selectors import format_session_customer_name
 from support.services import (
+    format_order_delivery_info,
     get_operator_display_name,
     get_support_working_hours,
     get_working_hours_label,
@@ -579,12 +580,15 @@ def build_ticket_card_text(
     customer_parts = [_escape_truncated(customer_name, 200)]
     if user is not None and user.email:
         customer_parts.append(_escape_truncated(user.email, 200))
+    elif ticket.order is not None and ticket.order.customer_email:
+        customer_parts.append(_escape_truncated(ticket.order.customer_email, 200))
     else:
         customer_parts.append('Гість')
 
     phone = (
         ticket.customer_phone
         or (user.phone if user is not None and user.phone else '')
+        or (ticket.order.customer_phone if ticket.order is not None and ticket.order.customer_phone else '')
     )
 
     start_hour, _ = get_support_working_hours()
@@ -611,6 +615,19 @@ def build_ticket_card_text(
             f'({_escape_truncated(order.get_status_display(), 80)}, '
             f'{order.total_amount} грн)'
         )
+        delivered_at_kyiv, delivery_info = format_order_delivery_info(order)
+        if delivered_at_kyiv:
+            lines.append(f'Доставлено: {_escape_truncated(delivered_at_kyiv, 120)}')
+        elif delivery_info:
+            lines.append(f'Доставка: {_escape_truncated(delivery_info, 200)}')
+        if order.delivery_address:
+            lines.append(f'Адреса: {_escape_truncated(order.delivery_address, 240)}')
+        order_items = list(order.items.all())
+        if order_items:
+            composition = ', '.join(
+                f'{item.dish_title} × {item.quantity}' for item in order_items
+            )
+            lines.append(f'Склад: {_escape_truncated(composition, 360)}')
     if ticket.details:
         details_budget = max(
             120,
@@ -805,6 +822,7 @@ def sync_ticket_escalated_to_telegram(ticket_id: int) -> bool:
             'order',
             'assigned_operator',
         )
+        .prefetch_related('order__items')
         .filter(pk=ticket_id)
         .first()
     )
@@ -1043,6 +1061,7 @@ def sync_ticket_card_updated_to_telegram(
             'order',
             'assigned_operator',
         )
+        .prefetch_related('order__items')
         .filter(pk=ticket_id)
         .first()
     )
@@ -1097,6 +1116,7 @@ def sync_ticket_claimed_to_telegram(
             'order',
             'assigned_operator',
         )
+        .prefetch_related('order__items')
         .filter(pk=ticket_id)
         .first()
     )
@@ -1149,6 +1169,7 @@ def sync_ticket_closed_to_telegram(
             'order',
             'assigned_operator',
         )
+        .prefetch_related('order__items')
         .filter(pk=ticket_id)
         .first()
     )

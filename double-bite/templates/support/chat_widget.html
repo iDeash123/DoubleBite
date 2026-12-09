@@ -97,6 +97,50 @@ window.__formatMarkdown = function(text) {
     previewClosedAt: 0,
     trackedBlobUrls: [],
     attKeySeq: 0,
+    {% if is_support_operator %}
+    staffLogsEnabled: false,
+    staffLogsLoading: false,
+    staffAuditLogs: [],
+    async loadStaffAuditLogs() {
+      if (!this.sessionUuid) {
+        this.staffAuditLogs = [];
+        return;
+      }
+      this.staffLogsLoading = true;
+      try {
+        const url = '/support/desk/partials/audit/' + encodeURIComponent(this.sessionUuid) + '/?format=json&limit=20';
+        const res = await fetch(url, { cache: 'no-store' });
+        if (res.ok) {
+          const data = await res.json();
+          this.staffAuditLogs = Array.isArray(data.logs) ? data.logs : [];
+        }
+      } catch (e) {
+      } finally {
+        this.staffLogsLoading = false;
+      }
+    },
+    async toggleStaffLogs() {
+      this.staffLogsEnabled = !this.staffLogsEnabled;
+      if (this.staffLogsEnabled) {
+        await this.loadStaffAuditLogs();
+      }
+    },
+    getStaffAuditForMessage(msg) {
+      if (!msg || msg.sender !== 'ai' || !Array.isArray(this.staffAuditLogs) || this.staffAuditLogs.length === 0) {
+        return null;
+      }
+      if (msg.id) {
+        const byId = this.staffAuditLogs.find((item) => item && item.assistant_message_id === msg.id);
+        if (byId) return byId;
+      }
+      const aiMsgs = this.messages.filter((m) => m && m.sender === 'ai' && m._key !== 'welcome');
+      const posFromEnd = aiMsgs.length - 1 - aiMsgs.indexOf(msg);
+      if (posFromEnd >= 0 && posFromEnd < this.staffAuditLogs.length) {
+        return this.staffAuditLogs[posFromEnd];
+      }
+      return null;
+    },
+    {% endif %}
     messages: [],
     get isResolved() {
       return this.status === 'RESOLVED';
@@ -1431,6 +1475,11 @@ window.__formatMarkdown = function(text) {
                 assistantMsg.showOperatorFallback = true;
                 chunkUpdated = true;
               }
+              {% if is_support_operator %}
+              if (data.done && this.staffLogsEnabled) {
+                this.loadStaffAuditLogs();
+              }
+              {% endif %}
             } catch (err) {}
           };
 
@@ -2118,6 +2167,32 @@ window.__formatMarkdown = function(text) {
           ></span>
         </div>
         <div class="flex items-center gap-1 shrink-0">
+          {% if is_support_operator %}
+          <button
+            type="button"
+            @click="toggleStaffLogs()"
+            :aria-pressed="staffLogsEnabled.toString()"
+            :class="staffLogsEnabled ? 'bg-db-noir text-white border-db-noir' : 'bg-white text-db-crust-dark border-db-linen hover:bg-db-boucle'"
+            title="Показати міркування та виклики AI (лише для персоналу)"
+            class="min-h-[36px] px-2 py-1 rounded-lg border text-[11px] font-sans font-medium inline-flex items-center gap-1 transition-colors whitespace-nowrap cursor-pointer"
+          >
+            <span>Логи AI</span>
+          </button>
+          <a
+            :href="sessionUuid ? ('/support/desk/logs/?tab=ai&session=' + encodeURIComponent(sessionUuid)) : '/support/desk/logs/'"
+            target="_blank"
+            rel="noopener noreferrer"
+            title="Відкрити журнал логів"
+            aria-label="Відкрити журнал логів"
+            class="min-w-[36px] min-h-[36px] inline-flex items-center justify-center rounded-lg text-db-subtle hover:text-db-crust-dark hover:bg-db-boucle transition-colors"
+          >
+            <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"></path>
+              <polyline points="15 3 21 3 21 9"></polyline>
+              <line x1="10" y1="14" x2="21" y2="3"></line>
+            </svg>
+          </a>
+          {% endif %}
           <button
             type="button"
             x-show="!isEscalated && !isResolved && hasUserMessages"
@@ -2423,6 +2498,33 @@ window.__formatMarkdown = function(text) {
                   Відкрити кошик
                 </button>
               </div>
+              {% if is_support_operator %}
+              <template x-if="staffLogsEnabled && msg.sender === 'ai' && getStaffAuditForMessage(msg)">
+                <details class="mt-2.5 pt-2 border-t border-db-linen text-[11px]">
+                  <summary class="cursor-pointer font-sans font-medium text-db-crust-dark select-none flex items-center justify-between gap-2">
+                    <span x-text="'Міркування та виклики (' + (getStaffAuditForMessage(msg)?.tools_count || 0) + ' інстр.) ▾'"></span>
+                    <span class="font-mono text-[10px] text-db-subtle" x-text="(getStaffAuditForMessage(msg)?.latency_ms || 0) + ' мс'"></span>
+                  </summary>
+                  <div class="mt-1.5 space-y-1.5">
+                    <div class="font-mono text-[10px] text-db-muted" x-text="(getStaffAuditForMessage(msg)?.model_used || '') + ' · кеш ' + (getStaffAuditForMessage(msg)?.cached_tokens || 0)"></div>
+                    <template x-if="getStaffAuditForMessage(msg)?.reasoning_trace">
+                      <pre class="whitespace-pre-wrap break-words font-mono text-[10px] text-db-text bg-white p-2 rounded border border-db-linen max-h-36 overflow-y-auto" x-text="getStaffAuditForMessage(msg).reasoning_trace"></pre>
+                    </template>
+                    <template x-if="getStaffAuditForMessage(msg)?.tools_invoked && getStaffAuditForMessage(msg).tools_invoked.length > 0">
+                      <ul class="space-y-1">
+                        <template x-for="(tool, tIdx) in getStaffAuditForMessage(msg).tools_invoked" :key="tIdx">
+                          <li class="p-1.5 rounded bg-white border border-db-linen font-mono text-[10px]">
+                            <span class="font-semibold text-db-text" x-text="tool.name"></span>
+                            <span class="ml-1" :class="tool.ok ? 'text-emerald-700' : 'text-red-700'" x-text="tool.ok ? 'OK' : 'ERR'"></span>
+                            <div class="font-sans text-db-muted mt-0.5 break-words" x-text="tool.result_summary"></div>
+                          </li>
+                        </template>
+                      </ul>
+                    </template>
+                  </div>
+                </details>
+              </template>
+              {% endif %}
             </div>
           </div>
         </template>

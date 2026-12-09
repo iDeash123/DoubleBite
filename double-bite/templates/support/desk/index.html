@@ -29,7 +29,16 @@
     <div class="px-3.5 pt-3.5 pb-2.5 border-b border-db-linen bg-db-paper shrink-0 space-y-2.5">
       <div class="flex items-center justify-between gap-2">
         <h1 class="font-display text-xl font-medium text-db-text">Пульт підтримки</h1>
-        <span class="font-mono tabular-nums text-[11px] text-db-subtle">{{ working_hours_label|default:"10:00–22:00" }}</span>
+        <div class="flex items-center gap-2">
+          <a
+            href="{% url 'support:desk_logs' %}"
+            class="px-2.5 py-1 rounded-md border border-db-linen bg-white hover:bg-db-boucle text-db-crust-dark text-[11px] font-sans font-medium inline-flex items-center gap-1 transition-colors whitespace-nowrap"
+            title="Перейти до журналу логів AI та дій персоналу"
+          >
+            <span>Логи та дії</span>
+          </a>
+          <span class="font-mono tabular-nums text-[11px] text-db-subtle">{{ working_hours_label|default:"10:00–22:00" }}</span>
+        </div>
       </div>
       <div class="relative">
         <label for="desk-search-input" class="sr-only">Пошук звернень</label>

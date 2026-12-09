@@ -695,8 +695,10 @@ class StaticPrefixRealCommitInvalidationTest(TransactionTestCase):
         finally:
             MigrationExecutor(connection).migrate(leaf_targets)
         self.assertIn(('menu', '0006_dish_nutrition_allergens_and_promotions'), leaf_targets)
-        self.assertIn(('orders', '0006_order_alphanumeric_receipt_and_chat_promo'), leaf_targets)
-        self.assertIn(('support', '0005_gemini_concierge_pro'), leaf_targets)
+        self.assertIn(('orders', '0006_order_alphanumeric_receipt_and_chat_promo'), executor.loader.graph.nodes)
+        self.assertIn(('support', '0005_gemini_concierge_pro'), executor.loader.graph.nodes)
+        self.assertIn(('orders', '0007_order_delivered_at'), leaf_targets)
+        self.assertIn(('support', '0006_ai_reasoning_trace'), leaf_targets)
 
 
 class GeminiMessageNormalizationPropertyTest(SimpleTestCase):

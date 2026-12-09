@@ -43,7 +43,9 @@ from support.services import (
     ChatSessionService,
     SupportDeskError,
     check_order_status_for_request,
+    format_order_delivery_info,
     get_faq_answers,
+    get_latest_order_for_request,
 )
 
 _STRICT_INT_RE = re.compile(r'-?[0-9]+')
@@ -710,10 +712,68 @@ SUPPORT_AGENT_TOOLS: list[dict[str, Any]] = [
     {
         'type': 'function',
         'function': {
+            'name': 'submit_complaint_or_escalate',
+            'description': (
+                'Оформити скаргу або викликати чергового адміністратора ресторану. '
+                'Автоматично підтягує вказаний order_id або останнє замовлення клієнта '
+                '(номер, статус, точний час доставки delivered_at_kyiv, адресу, склад, '
+                'суму), одразу створює тікет, переводить сесію в ESCALATED і передає '
+                'всю інформацію та фото у пульт і Telegram Forum Topic.'
+            ),
+            'parameters': {
+                'type': 'object',
+                'properties': {
+                    'reason': {
+                        'type': 'string',
+                        'enum': [
+                            'COMPLAINT',
+                            'ORDER_ISSUE',
+                            'HUMAN_REQUESTED',
+                            'BOT_CONFUSED',
+                        ],
+                        'description': (
+                            "Причина звернення: 'COMPLAINT', 'ORDER_ISSUE', "
+                            "'HUMAN_REQUESTED', 'BOT_CONFUSED'"
+                        ),
+                    },
+                    'details': {
+                        'type': 'string',
+                        'description': (
+                            'Опис проблеми або суті скарги клієнта (якщо вже відомі)'
+                        ),
+                    },
+                    'order_id': {
+                        'type': 'string',
+                        'description': (
+                            'Номер замовлення (#DB-XXXX-XXXX або числовий ID), якщо '
+                            "клієнт його назвав (необов'язково — сервер підтягне останнє)"
+                        ),
+                    },
+                    'customer_declined_photo': {
+                        'type': 'boolean',
+                        'description': (
+                            'true, якщо клієнт явно повідомив, що не може або не хоче '
+                            'надсилати фото'
+                        ),
+                    },
+                    'customer_phone': {
+                        'type': 'string',
+                        'description': (
+                            'Контактний телефон клієнта (якщо відомий або наданий)'
+                        ),
+                    },
+                },
+                'required': ['reason'],
+            },
+        },
+    },
+    {
+        'type': 'function',
+        'function': {
             'name': 'escalate_to_operator',
             'description': (
-                'Викликати чергового адміністратора/оператора ресторану при скарзі, '
-                'конфлікті, нездатності вирішити проблему чи прямому проханні клієнта.'
+                'Аліас submit_complaint_or_escalate для виклику чергового '
+                'адміністратора/оператора ресторану.'
             ),
             'parameters': {
                 'type': 'object',
@@ -737,6 +797,10 @@ SUPPORT_AGENT_TOOLS: list[dict[str, Any]] = [
                             'Номер замовлення (наприклад: DB-0001 або 1042), '
                             'якщо відомий або згаданий клієнтом'
                         ),
+                    },
+                    'customer_declined_photo': {
+                        'type': 'boolean',
+                        'description': 'Чи відмовився клієнт надсилати фото',
                     },
                     'customer_phone': {
                         'type': 'string',
@@ -1551,59 +1615,138 @@ def _handle_get_faq_answer(arguments: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _handle_escalate_to_operator(
+def _handle_submit_complaint_or_escalate(
     arguments: dict[str, Any],
     request: HttpRequest | None,
     session: ChatSession | None,
+    *,
+    legacy_alias: bool = False,
 ) -> dict[str, Any]:
-    reason = arguments.get('reason', TicketReason.HUMAN_REQUESTED)
-    details = str(
-        arguments.get('details') or 'Клієнт звернувся за допомогою оператора.'
-    )[:1000]
+    raw_reason = str(arguments.get('reason') or TicketReason.HUMAN_REQUESTED).strip().upper()
+    valid_reasons = {choice[0] for choice in TicketReason.choices}
+    reason = raw_reason if raw_reason in valid_reasons else TicketReason.HUMAN_REQUESTED
+
+    raw_details = str(arguments.get('details') or '').strip()
+    effective_details = (
+        raw_details[:1000]
+        if raw_details
+        else 'Клієнт звернувся за допомогою оператора.'
+    )
+
     order_id_raw = arguments.get('order_id')
     if order_id_raw is None or isinstance(order_id_raw, bool):
         order_ref = ''
     else:
         order_ref = str(order_id_raw).strip()
+
+    declined_photo, _ = _parse_optional_bool(
+        arguments.get('customer_declined_photo'),
+        'customer_declined_photo',
+    )
+    customer_declined_photo = bool(declined_photo)
     customer_phone = str(arguments.get('customer_phone') or '')
-
-    order = None
-    if order_ref and request is not None:
-        order_data = check_order_status_for_request(request, order_ref)
-        if 'error' not in order_data and order_data.get('order_id'):
-            from orders.models import Order
-
-            order = Order.objects.filter(id=order_data['order_id']).first()
 
     if session is None and request is not None:
         session = ChatSessionService.get_or_create_active_session(request)
+
+    order = None
+    if order_ref:
+        if request is not None:
+            order_data = check_order_status_for_request(request, order_ref)
+            if 'error' not in order_data and order_data.get('order_id'):
+                from orders.models import Order
+
+                order = (
+                    Order.objects.prefetch_related('items')
+                    .filter(id=order_data['order_id'])
+                    .first()
+                )
+    else:
+        order = get_latest_order_for_request(request, session)
+
+    has_attached_photos = bool(
+        session is not None
+        and session.pk is not None
+        and ChatAttachment.objects.filter(session=session).exists()
+    )
+
+    is_complaint_reason = reason in (TicketReason.COMPLAINT, TicketReason.ORDER_ISSUE)
+    missing_for_reply: list[str] = []
+    if is_complaint_reason:
+        if not raw_details:
+            missing_for_reply.append('what_happened')
+        if not has_attached_photos and not customer_declined_photo:
+            missing_for_reply.append('photo')
 
     if session is not None:
         try:
             ticket = ChatSessionService.escalate_session(
                 session=session,
                 reason=reason,
-                details=details,
+                details=effective_details,
                 order=order,
                 customer_phone=customer_phone,
             )
         except SupportDeskError as exc:
             return {'error': str(exc)}
+        if missing_for_reply and not session.complaint_details_requested:
+            ChatSession.objects.filter(pk=session.pk).update(
+                complaint_details_requested=True
+            )
+            session.complaint_details_requested = True
         ticket_id = ticket.id
         ticket_status = ticket.status
     else:
         ticket_id = None
         ticket_status = 'PENDING'
 
+    order_found = order is not None
+    order_number = order.order_number if order is not None else ''
+    order_status_display = order.get_status_display() if order is not None else ''
+    delivered_at_kyiv, delivery_info = (
+        format_order_delivery_info(order) if order is not None else (None, '')
+    )
+    delivery_address = order.delivery_address if order is not None else ''
+    items_summary = (
+        [f'{item.dish_title} × {item.quantity}' for item in order.items.all()]
+        if order is not None
+        else []
+    )
+    total_amount = f'{order.total_amount:.2f}' if order is not None else ''
+
     return {
         'ticket_id': ticket_id,
-        'status': ticket_status,
+        'status': ticket_status if legacy_alias else 'ESCALATED',
+        'ticket_status': ticket_status,
+        'order_found': order_found,
+        'order_number': order_number,
+        'order_status_display': order_status_display,
+        'delivered_at_kyiv': delivered_at_kyiv,
+        'delivery_info': delivery_info,
+        'delivery_address': delivery_address,
+        'items_summary': items_summary,
+        'total_amount': total_amount,
+        'has_attached_photos': has_attached_photos,
+        'missing_for_reply': missing_for_reply,
         'assigned_role': 'RESTAURANT_ADMIN',
         'support_phone': _get_hotline(),
         'message': (
             'Звернення зареєстровано та передано черговому адміністратору ресторану.'
         ),
     }
+
+
+def _handle_escalate_to_operator(
+    arguments: dict[str, Any],
+    request: HttpRequest | None,
+    session: ChatSession | None,
+) -> dict[str, Any]:
+    return _handle_submit_complaint_or_escalate(
+        arguments,
+        request,
+        session,
+        legacy_alias=True,
+    )
 
 
 def _handle_add_to_cart(
@@ -2141,6 +2284,13 @@ def execute_agent_tool(
         return _handle_get_active_promotions(arguments, request)
     if tool_name == 'get_faq_answer':
         return _handle_get_faq_answer(arguments)
+    if tool_name == 'submit_complaint_or_escalate':
+        return _handle_submit_complaint_or_escalate(
+            arguments,
+            request,
+            session,
+            legacy_alias=False,
+        )
     if tool_name == 'escalate_to_operator':
         return _handle_escalate_to_operator(arguments, request, session)
     if tool_name == 'add_to_cart':

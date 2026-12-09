@@ -26,8 +26,9 @@ from django.urls import reverse
 from django.utils import timezone
 from orders.codes import normalize_order_code, strip_order_code_separators
 from orders.middleware import get_guest_token, get_pre_login_guest_token
-from orders.models import Order
+from orders.models import Order, OrderStatus
 
+from support.audit import record_staff_audit
 from support.media import ValidatedImage, create_chat_attachment
 from support.models import (
     ChatAttachment,
@@ -37,6 +38,7 @@ from support.models import (
     FAQKnowledge,
     MessageRole,
     MessageSource,
+    StaffAuditDomain,
     SupportTicket,
     TicketReason,
     TicketStatus,
@@ -864,6 +866,16 @@ class ChatSessionService:
                 .first()
             )
             if existing_ticket is not None:
+                if existing_ticket.order_id is None and order is not None:
+                    existing_ticket.order = order
+                    existing_ticket.save(update_fields=['order'])
+                    if existing_ticket.telegram_thread_id is not None:
+                        from support.telegram import sync_ticket_card_updated_to_telegram
+
+                        schedule_on_commit(
+                            sync_ticket_card_updated_to_telegram,
+                            existing_ticket.id,
+                        )
                 if (
                     locked_session.status != ChatSessionStatus.ESCALATED
                     or not locked_session.is_escalated
@@ -1116,11 +1128,17 @@ def _proactive_takeover_locked(
     locked_session: ChatSession,
     operator: Any,
     details: str = '',
+    *,
+    ip_address: str = '',
 ) -> DeskActionResult:
     now = timezone.now()
     cleaned_details = (
         str(details or '').strip()[:1000] or 'Менеджер перехопив діалог із AI.'
     )
+    before_state = {
+        'session_status': locked_session.status,
+        'assigned_operator_id': locked_session.assigned_operator_id,
+    }
 
     ticket = (
         SupportTicket.objects.select_for_update()
@@ -1212,6 +1230,20 @@ def _proactive_takeover_locked(
             operator_name=get_operator_display_name(operator),
             is_takeover=True,
         )
+    record_staff_audit(
+        domain=StaffAuditDomain.SUPPORT,
+        action='TICKET_CLAIMED',
+        target_model='support.SupportTicket',
+        target_id=str(ticket.id),
+        actor=operator,
+        before_state=before_state,
+        after_state={
+            'session_status': locked_session.status,
+            'ticket_status': ticket.status,
+            'assigned_operator_id': operator.id if operator is not None else None,
+        },
+        ip_address=ip_address,
+    )
     return DeskActionResult(
         session=locked_session,
         ticket=ticket,
@@ -1228,6 +1260,7 @@ class SupportDeskService:
         source: str = MessageSource.WEB,
         actor_name: str = '',
         expected_ticket_id: int | None = None,
+        ip_address: str = '',
     ) -> DeskActionResult:
         validated_source = _validate_message_source(
             source, allowed=_OPERATOR_MESSAGE_SOURCES
@@ -1299,6 +1332,11 @@ class SupportDeskService:
                 )
 
             now = timezone.now()
+            before_state = {
+                'session_status': locked_session.status,
+                'assigned_operator_id': locked_session.assigned_operator_id,
+                'ticket_status': ticket.status if ticket is not None else None,
+            }
             already_in_progress = (
                 ticket is not None and ticket.status == TicketStatus.IN_PROGRESS
             )
@@ -1377,6 +1415,25 @@ class SupportDeskService:
                     operator_name=resolved_actor,
                     is_takeover=False,
                 )
+            record_staff_audit(
+                domain=StaffAuditDomain.SUPPORT,
+                action='TICKET_CLAIMED',
+                target_model=(
+                    'support.SupportTicket' if ticket is not None else 'support.ChatSession'
+                ),
+                target_id=(
+                    str(ticket.id) if ticket is not None else str(locked_session.session_uuid)
+                ),
+                actor=operator,
+                before_state=before_state,
+                after_state={
+                    'session_status': locked_session.status,
+                    'assigned_operator_id': locked_session.assigned_operator_id,
+                    'ticket_status': ticket.status if ticket is not None else None,
+                    'source': validated_source,
+                },
+                ip_address=ip_address,
+            )
             return DeskActionResult(
                 session=locked_session,
                 ticket=ticket,
@@ -1388,6 +1445,8 @@ class SupportDeskService:
         session: ChatSession | uuid.UUID | str,
         operator: Any,
         details: str = '',
+        *,
+        ip_address: str = '',
     ) -> DeskActionResult:
         _require_operator(operator)
         with _sqlite_support_guard(), transaction.atomic():
@@ -1400,6 +1459,7 @@ class SupportDeskService:
                 locked_session,
                 operator,
                 details=details,
+                ip_address=ip_address,
             )
             _sync_session_attrs(session, locked_session)
             return result
@@ -1411,6 +1471,7 @@ class SupportDeskService:
         *,
         allow_proactive: bool = False,
         details: str = '',
+        ip_address: str = '',
     ) -> DeskActionResult:
         _require_operator(operator)
         with _sqlite_support_guard(), transaction.atomic():
@@ -1421,6 +1482,7 @@ class SupportDeskService:
                         locked_session,
                         operator,
                         details=details,
+                        ip_address=ip_address,
                     )
                     _sync_session_attrs(session, locked_session)
                     return result
@@ -1453,6 +1515,11 @@ class SupportDeskService:
                     system_message=None,
                 )
 
+            before_state = {
+                'session_status': locked_session.status,
+                'assigned_operator_id': locked_session.assigned_operator_id,
+                'ticket_status': ticket.status if ticket is not None else None,
+            }
             had_previous_operator = locked_session.assigned_operator_id is not None
             sys_text = (
                 'Діалог продовжить інший адміністратор ресторану.'
@@ -1526,6 +1593,25 @@ class SupportDeskService:
                     operator_name=get_operator_display_name(operator),
                     is_takeover=had_previous_operator,
                 )
+            record_staff_audit(
+                domain=StaffAuditDomain.SUPPORT,
+                action='TICKET_CLAIMED',
+                target_model=(
+                    'support.SupportTicket' if ticket is not None else 'support.ChatSession'
+                ),
+                target_id=(
+                    str(ticket.id) if ticket is not None else str(locked_session.session_uuid)
+                ),
+                actor=operator,
+                before_state=before_state,
+                after_state={
+                    'session_status': locked_session.status,
+                    'assigned_operator_id': locked_session.assigned_operator_id,
+                    'ticket_status': ticket.status if ticket is not None else None,
+                    'takeover': had_previous_operator,
+                },
+                ip_address=ip_address,
+            )
             return DeskActionResult(
                 session=locked_session,
                 ticket=ticket,
@@ -1863,6 +1949,7 @@ class SupportDeskService:
         source: str = MessageSource.WEB,
         actor_name: str = '',
         expected_ticket_id: int | None = None,
+        ip_address: str = '',
     ) -> DeskActionResult:
         validated_source = _validate_message_source(
             source, allowed=_OPERATOR_MESSAGE_SOURCES
@@ -1902,6 +1989,11 @@ class SupportDeskService:
                 .order_by('-created_at', '-id')
             )
             ticket = open_tickets[0] if open_tickets else None
+            before_state = {
+                'session_status': locked_session.status,
+                'assigned_operator_id': locked_session.assigned_operator_id,
+                'ticket_status': ticket.status if ticket is not None else None,
+            }
             if open_tickets:
                 SupportTicket.objects.filter(
                     pk__in=[t.pk for t in open_tickets]
@@ -1938,6 +2030,25 @@ class SupportDeskService:
                 ]
             )
             _sync_session_attrs(session, locked_session)
+            record_staff_audit(
+                domain=StaffAuditDomain.SUPPORT,
+                action='RETURN_TO_AI',
+                target_model=(
+                    'support.SupportTicket' if ticket is not None else 'support.ChatSession'
+                ),
+                target_id=(
+                    str(ticket.id) if ticket is not None else str(locked_session.session_uuid)
+                ),
+                actor=operator,
+                before_state=before_state,
+                after_state={
+                    'session_status': locked_session.status,
+                    'assigned_operator_id': None,
+                    'ticket_status': ticket.status if ticket is not None else None,
+                    'source': validated_source,
+                },
+                ip_address=ip_address,
+            )
             schedule_on_commit(
                 publish_session_event,
                 locked_session.session_uuid,
@@ -1991,6 +2102,7 @@ class SupportDeskService:
         source: str = MessageSource.WEB,
         actor_name: str = '',
         expected_ticket_id: int | None = None,
+        ip_address: str = '',
     ) -> DeskActionResult:
         validated_source = _validate_message_source(
             source, allowed=_OPERATOR_MESSAGE_SOURCES
@@ -2028,6 +2140,11 @@ class SupportDeskService:
                 .order_by('-created_at', '-id')
             )
             ticket = open_tickets[0] if open_tickets else None
+            before_state = {
+                'session_status': locked_session.status,
+                'assigned_operator_id': locked_session.assigned_operator_id,
+                'ticket_status': ticket.status if ticket is not None else None,
+            }
             if open_tickets:
                 SupportTicket.objects.filter(
                     pk__in=[t.pk for t in open_tickets]
@@ -2064,6 +2181,25 @@ class SupportDeskService:
                 ]
             )
             _sync_session_attrs(session, locked_session)
+            record_staff_audit(
+                domain=StaffAuditDomain.SUPPORT,
+                action='TICKET_RESOLVED',
+                target_model=(
+                    'support.SupportTicket' if ticket is not None else 'support.ChatSession'
+                ),
+                target_id=(
+                    str(ticket.id) if ticket is not None else str(locked_session.session_uuid)
+                ),
+                actor=operator,
+                before_state=before_state,
+                after_state={
+                    'session_status': locked_session.status,
+                    'assigned_operator_id': None,
+                    'ticket_status': ticket.status if ticket is not None else None,
+                    'source': validated_source,
+                },
+                ip_address=ip_address,
+            )
             from support.memory import update_customer_memory_from_session
 
             schedule_on_commit(
@@ -2172,6 +2308,61 @@ def _sync_session_attrs(target: Any, source: ChatSession) -> None:
     target.updated_at = source.updated_at
 
 
+def format_order_delivery_info(order: Order) -> tuple[str | None, str]:
+    tz_name = getattr(settings, 'TIME_ZONE', 'Europe/Kyiv') or 'Europe/Kyiv'
+    tz = ZoneInfo(tz_name)
+
+    def _to_kyiv_str(dt: datetime | None) -> str:
+        if dt is None:
+            return ''
+        local_dt = dt.replace(tzinfo=tz) if timezone.is_naive(dt) else dt.astimezone(tz)
+        return local_dt.strftime('%d.%m.%Y о %H:%M (Київ)')
+
+    if order.status == OrderStatus.DELIVERED:
+        effective_dt = order.delivered_at or order.updated_at or order.created_at
+        delivered_str = _to_kyiv_str(effective_dt)
+        return delivered_str, f'Доставлено: {delivered_str}'
+
+    created_str = _to_kyiv_str(order.created_at)
+    status_display = order.get_status_display()
+    eta = int(order.eta_minutes or 30)
+    if created_str:
+        info = f'{status_display} (оформлено {created_str}, орієнтовний час доставки {eta} хв)'
+    else:
+        info = f'{status_display} (орієнтовний час доставки {eta} хв)'
+    return None, info
+
+
+def get_latest_order_for_request(
+    request: HttpRequest | None,
+    session: ChatSession | None = None,
+) -> Order | None:
+    user = _get_authenticated_user(request)
+    if user is None and session is not None and session.user_id is not None:
+        user = session.user
+
+    qs = Order.objects.prefetch_related('items').order_by('-created_at', '-id')
+    if user is not None:
+        order = qs.filter(user_id=user.pk).first()
+        if order is not None and (request is None or validate_order_access(order, request)):
+            return order
+
+    candidate_tokens = _get_candidate_guest_tokens(request)
+    if session is not None and session.guest_token:
+        sess_token = session.guest_token.strip()
+        if sess_token and sess_token not in candidate_tokens:
+            candidate_tokens.append(sess_token)
+
+    if candidate_tokens:
+        order = qs.filter(
+            user__isnull=True,
+            guest_token__in=candidate_tokens,
+        ).first()
+        if order is not None and (request is None or validate_order_access(order, request)):
+            return order
+    return None
+
+
 def validate_order_access(order: Order, request: HttpRequest) -> bool:
     user = _get_authenticated_user(request)
     if user is not None and order.user_id == user.id:
@@ -2250,12 +2441,14 @@ def check_order_status_for_request(
         if order.access_token:
             receipt_url = f'{receipt_url}?t={order.access_token}'
 
+    delivered_at_kyiv, delivery_info = format_order_delivery_info(order)
     payload: dict[str, Any] = {
         'order_id': order.id,
         'order_number': order.order_number,
         'status': order.status,
         'status_display': order.get_status_display(),
         'eta_minutes': order.eta_minutes,
+        'delivery_info': delivery_info,
         'address': order.delivery_address,
         'customer_name': order.customer_name,
         'total_amount': float(order.total_amount),
@@ -2264,6 +2457,8 @@ def check_order_status_for_request(
         'created_at': order.created_at.strftime('%d.%m.%Y %H:%M'),
         'items': items_summary,
     }
+    if delivered_at_kyiv:
+        payload['delivered_at_kyiv'] = delivered_at_kyiv
     if receipt_url:
         payload['receipt_url'] = receipt_url
     return payload

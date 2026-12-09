@@ -4,7 +4,7 @@ from dataclasses import replace
 from typing import Any
 
 from asgiref.sync import sync_to_async
-from config.security import consume_rate_limit, rate_limit_429_response
+from config.security import consume_rate_limit, get_client_ip, rate_limit_429_response
 from django.http import (
     Http404,
     HttpRequest,
@@ -35,8 +35,11 @@ from support.selectors import (
     format_session_customer_name,
     get_desk_queue,
     get_desk_session_context,
+    get_logs_page_data,
     get_past_session_for_desk,
+    get_session_ai_audit_logs,
     normalize_desk_tab,
+    parse_positive_int_param,
     resolve_default_tab_for_session,
     serialize_desk_message,
 )
@@ -361,6 +364,78 @@ def desk_messages_api_view(
     })
 
 
+@support_operator_required(forbid_anonymous=True)
+@require_GET
+def desk_audit_partial_view(
+    request: HttpRequest,
+    session_uuid: uuid.UUID,
+) -> HttpResponse:
+    if not ChatSession.objects.filter(session_uuid=session_uuid).exists():
+        if (request.GET.get('format') or '').strip().lower() == 'json':
+            return _no_store_json(
+                {'error': 'Сесію чату не знайдено.', 'error_code': 'NOT_FOUND'},
+                status=404,
+            )
+        raise Http404('Сесію чату не знайдено.')
+
+    before_id = parse_positive_int_param(
+        request.GET.get('before_id'),
+        default=None,
+        min_value=1,
+    )
+    limit = (
+        parse_positive_int_param(
+            request.GET.get('limit'),
+            default=20,
+            min_value=1,
+            max_value=50,
+        )
+        or 20
+    )
+    audit_data = get_session_ai_audit_logs(
+        session_uuid,
+        before_id=before_id,
+        limit=limit,
+    )
+    if (request.GET.get('format') or '').strip().lower() == 'json':
+        return _no_store_json(audit_data)
+
+    return render(
+        request,
+        'support/desk/_audit_panel.html',
+        {
+            'audit_logs': audit_data,
+            'session_uuid': str(session_uuid),
+        },
+    )
+
+
+@support_operator_required(forbid_anonymous=True)
+@require_GET
+def desk_logs_view(request: HttpRequest) -> HttpResponse:
+    logs_data = get_logs_page_data(request.GET)
+    return render(
+        request,
+        'support/desk/logs.html',
+        {
+            'logs': logs_data,
+        },
+    )
+
+
+@support_operator_required(forbid_anonymous=True)
+@require_GET
+def desk_logs_partial_view(request: HttpRequest) -> HttpResponse:
+    logs_data = get_logs_page_data(request.GET)
+    return render(
+        request,
+        'support/desk/_logs_table.html',
+        {
+            'logs': logs_data,
+        },
+    )
+
+
 @support_operator_required
 @require_POST
 def desk_claim_view(
@@ -368,7 +443,11 @@ def desk_claim_view(
     session_uuid: uuid.UUID,
 ) -> JsonResponse:
     try:
-        result = SupportDeskService.claim_session(session_uuid, request.user)
+        result = SupportDeskService.claim_session(
+            session_uuid,
+            request.user,
+            ip_address=get_client_ip(request),
+        )
     except SessionNotFoundError as exc:
         return _no_store_json({'error': str(exc)}, status=404)
     except SessionOwnershipConflictError as exc:
@@ -420,6 +499,7 @@ def desk_takeover_view(
             request.user,
             allow_proactive=True,
             details=details,
+            ip_address=get_client_ip(request),
         )
     except SessionNotFoundError as exc:
         return _no_store_json({'error': str(exc)}, status=404)
@@ -545,6 +625,7 @@ def desk_return_ai_view(
             session_uuid,
             request.user,
             source=MessageSource.WEB,
+            ip_address=get_client_ip(request),
         )
     except SessionNotFoundError as exc:
         return _no_store_json({'error': str(exc)}, status=404)
@@ -572,6 +653,7 @@ def desk_resolve_view(
             session_uuid,
             request.user,
             source=MessageSource.WEB,
+            ip_address=get_client_ip(request),
         )
     except SessionNotFoundError as exc:
         return _no_store_json({'error': str(exc)}, status=404)

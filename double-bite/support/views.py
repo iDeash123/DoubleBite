@@ -27,6 +27,7 @@ from orders.middleware import get_guest_token
 
 from support import services as support_services
 from support.agent.client import GeminiSupportAgent
+from support.audit import link_ai_turn_audit_messages
 from support.media import (
     MediaValidationError,
     ValidatedImage,
@@ -441,12 +442,13 @@ async def chat_stream_view(request: HttpRequest) -> HttpResponse:
 
     session_uuid = session.session_uuid
 
-    await sync_to_async(_save_message, thread_sensitive=True)(
+    user_msg = await sync_to_async(_save_message, thread_sensitive=True)(
         session_uuid,
         MessageRole.USER,
         user_text,
         attachments=validated_images,
     )
+    user_msg_id = user_msg.id if user_msg is not None else None
 
     history = await sync_to_async(_get_history, thread_sensitive=True)(session_uuid)
     agent = GeminiSupportAgent()
@@ -467,8 +469,11 @@ async def chat_stream_view(request: HttpRequest) -> HttpResponse:
                 await aclose()
 
         try:
+            agent.current_user_message_id = user_msg_id
             stream = agent.stream_chat_response(
-                history, request=request, session=session
+                history,
+                request=request,
+                session=session,
             )
             async for event in stream:
                 if 'token' in event:
@@ -479,12 +484,24 @@ async def chat_stream_view(request: HttpRequest) -> HttpResponse:
                 yield line
 
             full_reply = ''.join(assistant_chunks).strip()
+            assistant_msg = None
             if full_reply or assistant_structured_payload is not None:
-                await sync_to_async(_save_message, thread_sensitive=True)(
+                assistant_msg = await sync_to_async(_save_message, thread_sensitive=True)(
                     session_uuid,
                     MessageRole.ASSISTANT,
                     full_reply,
                     structured_payload=assistant_structured_payload,
+                )
+            audit_log_id = getattr(agent, 'last_audit_log_id', None)
+            if audit_log_id:
+                await sync_to_async(
+                    link_ai_turn_audit_messages, thread_sensitive=True
+                )(
+                    audit_log_id,
+                    user_message_id=user_msg_id,
+                    assistant_message_id=(
+                        assistant_msg.id if assistant_msg is not None else None
+                    ),
                 )
             yield f"data: {json.dumps({'done': True})}\n\n"
         except asyncio.CancelledError:

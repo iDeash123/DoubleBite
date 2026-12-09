@@ -258,6 +258,57 @@
                 {% if msg.content %}
                   <div class="font-sans text-sm leading-relaxed break-words">{{ msg.content|linebreaksbr }}</div>
                 {% endif %}
+                {% if msg.ai_audit %}
+                  <details class="mt-2.5 pt-2 border-t border-db-linen/80 text-xs">
+                    <summary class="cursor-pointer font-sans font-medium text-db-crust-dark select-none flex flex-wrap items-center justify-between gap-2">
+                      <span>Міркування та виклики ({{ msg.ai_audit.tools_count }} інстр.) ▾</span>
+                      <span class="font-mono text-[10px] text-db-subtle">
+                        {{ msg.ai_audit.model_used }} · {{ msg.ai_audit.latency_ms }} мс
+                      </span>
+                    </summary>
+                    <div class="mt-2 space-y-2 text-[11px]">
+                      {% if msg.ai_audit.reasoning_trace %}
+                        <div class="space-y-1">
+                          <div class="font-sans font-semibold text-db-subtle uppercase text-[10px]">Міркування</div>
+                          <pre class="whitespace-pre-wrap break-words font-mono text-[11px] text-db-text bg-db-paper p-2 rounded border border-db-linen max-h-44 overflow-y-auto">{{ msg.ai_audit.reasoning_trace }}</pre>
+                        </div>
+                      {% endif %}
+                      {% if msg.ai_audit.tools_invoked %}
+                        <div class="space-y-1">
+                          <div class="font-sans font-semibold text-db-subtle uppercase text-[10px]">Інструменти</div>
+                          <ul class="space-y-1">
+                            {% for tool in msg.ai_audit.tools_invoked %}
+                              <li class="p-1.5 rounded bg-db-paper border border-db-linen">
+                                <div class="flex items-center justify-between gap-2 font-mono">
+                                  <span class="font-semibold text-db-text">{{ tool.name }}</span>
+                                  <span class="{% if tool.ok %}text-emerald-700{% else %}text-red-700{% endif %}">
+                                    {% if tool.ok %}OK{% else %}ERR{% endif %}
+                                  </span>
+                                </div>
+                                {% if tool.result_summary %}
+                                  <div class="font-sans text-db-muted mt-0.5 break-words">{{ tool.result_summary }}</div>
+                                {% endif %}
+                              </li>
+                            {% endfor %}
+                          </ul>
+                        </div>
+                      {% endif %}
+                      {% if msg.ai_audit.execution_trace %}
+                        <div class="space-y-1">
+                          <div class="font-sans font-semibold text-db-subtle uppercase text-[10px]">Кроки</div>
+                          <ol class="space-y-0.5 font-sans text-db-muted">
+                            {% for step in msg.ai_audit.execution_trace %}
+                              <li>
+                                <span class="font-mono text-[10px] text-db-crust-dark">R{{ step.round }}·{{ step.phase }}:</span>
+                                <span>{{ step.summary }}</span>
+                              </li>
+                            {% endfor %}
+                          </ol>
+                        </div>
+                      {% endif %}
+                    </div>
+                  </details>
+                {% endif %}
               </div>
             </div>
           {% else %}

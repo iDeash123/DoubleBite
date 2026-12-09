@@ -531,6 +531,16 @@ class AITurnAuditLog(models.Model):
     cached_tokens = models.PositiveIntegerField('Кешовані токени', default=0)
     completion_tokens = models.PositiveIntegerField('Вихідні токени', default=0)
     latency_ms = models.PositiveIntegerField('Затримка (мс)', default=0)
+    reasoning_trace = models.TextField(
+        'Лог міркувань моделі',
+        blank=True,
+        default='',
+    )
+    execution_trace = models.JSONField(
+        'Траса виконання кроків',
+        default=list,
+        blank=True,
+    )
     tools_invoked = models.JSONField(
         'Викликані інструменти',
         default=list,

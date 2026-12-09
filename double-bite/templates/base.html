@@ -150,7 +150,7 @@
           {% if is_support_operator %}
             <a
               href="{% url 'support:desk_index' %}"
-              class="h-10 px-3 rounded-lg border {% if request and '/support/desk/' in request.path %}border-db-crust bg-db-boucle text-db-crust-dark{% else %}border-db-linen bg-white text-db-text hover:border-db-noir/30{% endif %} inline-flex items-center gap-2 text-sm font-sans font-medium transition-colors shrink-0"
+              class="h-10 px-3 rounded-lg border {% if request and '/support/desk/' in request.path and '/support/desk/logs/' not in request.path %}border-db-crust bg-db-boucle text-db-crust-dark{% else %}border-db-linen bg-white text-db-text hover:border-db-noir/30{% endif %} inline-flex items-center gap-2 text-sm font-sans font-medium transition-colors shrink-0"
               title="Пульт підтримки"
               aria-label="Пульт підтримки"
             >
@@ -163,6 +163,20 @@
                   {{ support_waiting_count }}
                 </span>
               {% endif %}
+            </a>
+            <a
+              href="{% url 'support:desk_logs' %}"
+              class="h-10 px-3 rounded-lg border {% if request and '/support/desk/logs/' in request.path %}border-db-crust bg-db-boucle text-db-crust-dark{% else %}border-db-linen bg-white text-db-text hover:border-db-noir/30{% endif %} inline-flex items-center gap-2 text-sm font-sans font-medium transition-colors shrink-0"
+              title="Логи та дії"
+              aria-label="Логи та дії"
+            >
+              <svg class="w-4 h-4 text-db-crust-dark shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path>
+                <polyline points="14 2 14 8 20 8"></polyline>
+                <line x1="8" y1="13" x2="16" y2="13"></line>
+                <line x1="8" y1="17" x2="13" y2="17"></line>
+              </svg>
+              <span class="hidden lg:inline">Логи та дії</span>
             </a>
           {% endif %}
 
@@ -339,7 +353,7 @@
               <a
                 href="{% url 'support:desk_index' %}"
                 @click="mobileOpen = false"
-                class="flex items-center justify-between min-h-[44px] px-3 py-2 rounded-lg border {% if request and '/support/desk/' in request.path %}border-db-crust bg-db-boucle text-db-crust-dark{% else %}border-db-linen bg-white text-db-text hover:border-db-noir/30{% endif %} transition-colors"
+                class="flex items-center justify-between min-h-[44px] px-3 py-2 rounded-lg border {% if request and '/support/desk/' in request.path and '/support/desk/logs/' not in request.path %}border-db-crust bg-db-boucle text-db-crust-dark{% else %}border-db-linen bg-white text-db-text hover:border-db-noir/30{% endif %} transition-colors"
               >
                 <span class="inline-flex items-center gap-2 text-sm font-medium">
                   <svg class="w-4 h-4 text-db-crust-dark shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -352,6 +366,21 @@
                     {{ support_waiting_count }}
                   </span>
                 {% endif %}
+              </a>
+              <a
+                href="{% url 'support:desk_logs' %}"
+                @click="mobileOpen = false"
+                class="flex items-center justify-between min-h-[44px] px-3 py-2 rounded-lg border {% if request and '/support/desk/logs/' in request.path %}border-db-crust bg-db-boucle text-db-crust-dark{% else %}border-db-linen bg-white text-db-text hover:border-db-noir/30{% endif %} transition-colors"
+              >
+                <span class="inline-flex items-center gap-2 text-sm font-medium">
+                  <svg class="w-4 h-4 text-db-crust-dark shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path>
+                    <polyline points="14 2 14 8 20 8"></polyline>
+                    <line x1="8" y1="13" x2="16" y2="13"></line>
+                    <line x1="8" y1="17" x2="13" y2="17"></line>
+                  </svg>
+                  <span>Логи та дії</span>
+                </span>
               </a>
             {% endif %}
 

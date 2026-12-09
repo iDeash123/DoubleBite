@@ -9,6 +9,7 @@ from django.core.exceptions import ObjectDoesNotExist
 from django.core.validators import MaxValueValidator, MinValueValidator
 from django.db import IntegrityError, models, transaction
 from django.db.models import Q
+from django.utils import timezone
 from menu.models import Dish
 
 from .codes import generate_alphanumeric_order_number
@@ -347,6 +348,12 @@ class Order(models.Model):
         null=True,
         blank=True,
     )
+    delivered_at = models.DateTimeField(
+        'Час доставки',
+        null=True,
+        blank=True,
+        db_index=True,
+    )
     eta_minutes = models.PositiveIntegerField(
         'Орієнтовний час доставки (хв)',
         default=30,
@@ -410,17 +417,22 @@ class Order(models.Model):
                     f"Неприпустимий перехід статусу з {locked_order.status} до {target_status}."
                 )
             locked_order.status = target_status
+            update_fields = ['status', 'payment_status', 'updated_at']
             if target_status == OrderStatus.PAID:
                 locked_order.payment_status = PaymentStatus.PAID
-            elif (
-                target_status == OrderStatus.DELIVERED
-                and not locked_order.is_online_payment
-                and locked_order.payment_status == PaymentStatus.PENDING
-            ):
-                locked_order.payment_status = PaymentStatus.PAID
-            locked_order.save(update_fields=['status', 'payment_status', 'updated_at'])
+            elif target_status == OrderStatus.DELIVERED:
+                if (
+                    not locked_order.is_online_payment
+                    and locked_order.payment_status == PaymentStatus.PENDING
+                ):
+                    locked_order.payment_status = PaymentStatus.PAID
+                if locked_order.delivered_at is None:
+                    locked_order.delivered_at = timezone.now()
+                    update_fields.append('delivered_at')
+            locked_order.save(update_fields=update_fields)
             self.status = locked_order.status
             self.payment_status = locked_order.payment_status
+            self.delivered_at = locked_order.delivered_at
             self.updated_at = locked_order.updated_at
 
             if target_status in (

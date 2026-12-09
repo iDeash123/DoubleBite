@@ -256,5 +256,32 @@
         <p class="font-sans text-xs text-db-subtle">Попередніх завершених звернень немає.</p>
       {% endif %}
     </section>
+
+    <section class="bg-white border border-db-linen rounded-xl p-3.5 space-y-2.5 min-w-0">
+      <div class="flex items-center justify-between gap-2">
+        <h3 class="font-sans text-xs font-semibold uppercase tracking-wider text-db-subtle">
+          Логи AI (міркування та інструменти)
+        </h3>
+        <div class="flex items-center gap-2 shrink-0">
+          <button
+            type="button"
+            hx-get="{% url 'support:desk_audit_partial' thread.session_uuid %}?limit=20"
+            hx-target="#desk-audit-panel-body"
+            hx-swap="outerHTML"
+            class="text-[11px] font-sans font-medium text-db-muted hover:text-db-text cursor-pointer"
+            title="Оновити логи AI"
+          >
+            Оновити
+          </button>
+          <a
+            href="{% url 'support:desk_logs' %}?tab=ai&session={{ thread.session_uuid }}"
+            class="text-[11px] font-sans font-medium text-db-crust-dark hover:underline"
+          >
+            Журнал ↗
+          </a>
+        </div>
+      </div>
+      {% include "support/desk/_audit_panel.html" with audit_logs=thread.audit_logs %}
+    </section>
   </div>
 </aside>

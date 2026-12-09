@@ -520,7 +520,11 @@ class TurnFactLedger:
                     self.active_promo_fixed_amounts.add(disc_dec)
             return
 
-        if tool_name == 'check_order_status':
+        if tool_name in (
+            'check_order_status',
+            'submit_complaint_or_escalate',
+            'escalate_to_operator',
+        ):
             total_dec = _to_decimal(result.get('total_amount'))
             if total_dec is not None:
                 self.cart_totals.add(total_dec)

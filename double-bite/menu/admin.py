@@ -4,7 +4,9 @@ from datetime import UTC, datetime
 from config.transactions import schedule_on_commit
 from django.contrib import admin
 from django.utils import timezone
+from support.audit import record_staff_audit, staff_audit_context
 from support.cache import invalidate_static_ai_prefix
+from support.models import StaffAuditDomain
 from support.vector_search import (
     build_dish_embedding_text,
     get_embedding,
@@ -140,9 +142,14 @@ class DishAdmin(admin.ModelAdmin):
                 changed_data is None
                 or bool(_EMBEDDING_SOURCE_FIELDS.intersection(changed_data))
             )
-        super().save_model(request, obj, form, change)
+        with staff_audit_context(request=request):
+            super().save_model(request, obj, form, change)
         if should_refresh and obj.pk:
             schedule_on_commit(refresh_dish_embedding, obj.pk)
+
+    def delete_model(self, request, obj):
+        with staff_audit_context(request=request):
+            super().delete_model(request, obj)
 
     @admin.action(description='Перебудувати векторні ембедінги обраних страв')
     def rebuild_embeddings_action(self, request, queryset):
@@ -201,17 +208,41 @@ class DishAdmin(admin.ModelAdmin):
 
     @admin.action(description='Повернути обрані страви в наявність')
     def mark_available_action(self, request, queryset):
+        targets = list(queryset.values('id', 'title', 'is_available'))
         updated = queryset.update(is_available=True)
         if updated:
             schedule_on_commit(invalidate_static_ai_prefix)
+            for row in targets:
+                if not row['is_available']:
+                    record_staff_audit(
+                        domain=StaffAuditDomain.MENU,
+                        action='STOPLIST_TOGGLED',
+                        target_model='menu.Dish',
+                        target_id=str(row['id']),
+                        before_state={'title': row['title'], 'is_available': False},
+                        after_state={'title': row['title'], 'is_available': True},
+                        request=request,
+                    )
         if request is not None:
             self.message_user(request, f'Повернуто в наявність {updated} страв.')
 
     @admin.action(description='Додати обрані страви до стоп-листа')
     def mark_unavailable_action(self, request, queryset):
+        targets = list(queryset.values('id', 'title', 'is_available'))
         updated = queryset.update(is_available=False)
         if updated:
             schedule_on_commit(invalidate_static_ai_prefix)
+            for row in targets:
+                if row['is_available']:
+                    record_staff_audit(
+                        domain=StaffAuditDomain.MENU,
+                        action='STOPLIST_TOGGLED',
+                        target_model='menu.Dish',
+                        target_id=str(row['id']),
+                        before_state={'title': row['title'], 'is_available': True},
+                        after_state={'title': row['title'], 'is_available': False},
+                        request=request,
+                    )
         if request is not None:
             self.message_user(request, f'Переведено в стоп-лист {updated} страв.')
 
@@ -259,18 +290,50 @@ class PromotionAdmin(admin.ModelAdmin):
             return False
         return True
 
+    def save_model(self, request, obj, form, change):
+        with staff_audit_context(request=request):
+            super().save_model(request, obj, form, change)
+
+    def delete_model(self, request, obj):
+        with staff_audit_context(request=request):
+            super().delete_model(request, obj)
+
     @admin.action(description='Активувати обрані акції')
     def activate_promotions_action(self, request, queryset):
+        targets = list(queryset.values('id', 'title', 'is_active'))
         updated = queryset.update(is_active=True)
         if updated:
             schedule_on_commit(invalidate_static_ai_prefix)
+            for row in targets:
+                if not row['is_active']:
+                    record_staff_audit(
+                        domain=StaffAuditDomain.PROMO,
+                        action='PROMO_SAVED',
+                        target_model='menu.Promotion',
+                        target_id=str(row['id']),
+                        before_state={'title': row['title'], 'is_active': False},
+                        after_state={'title': row['title'], 'is_active': True},
+                        request=request,
+                    )
         if request is not None:
             self.message_user(request, f'Активовано {updated} акцій.')
 
     @admin.action(description='Деактивувати обрані акції')
     def deactivate_promotions_action(self, request, queryset):
+        targets = list(queryset.values('id', 'title', 'is_active'))
         updated = queryset.update(is_active=False)
         if updated:
             schedule_on_commit(invalidate_static_ai_prefix)
+            for row in targets:
+                if row['is_active']:
+                    record_staff_audit(
+                        domain=StaffAuditDomain.PROMO,
+                        action='PROMO_SAVED',
+                        target_model='menu.Promotion',
+                        target_id=str(row['id']),
+                        before_state={'title': row['title'], 'is_active': True},
+                        after_state={'title': row['title'], 'is_active': False},
+                        request=request,
+                    )
         if request is not None:
             self.message_user(request, f'Деактивовано {updated} акцій.')

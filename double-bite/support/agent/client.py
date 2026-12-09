@@ -12,6 +12,8 @@ from typing import Any
 import httpx
 from asgiref.sync import sync_to_async
 from config.constants import (
+    DEFAULT_GEMINI_FALLBACK_MODEL,
+    DEFAULT_GEMINI_INCLUDE_THOUGHTS,
     DEFAULT_GEMINI_MAX_TOKENS,
     DEFAULT_GEMINI_MODEL,
     DEFAULT_GEMINI_REASONING_EFFORT,
@@ -25,6 +27,7 @@ from django.core.exceptions import ObjectDoesNotExist, SynchronousOnlyOperation
 from django.db import DatabaseError
 from django.http import HttpRequest
 
+from support.audit import ExecutionTraceStep, record_ai_turn_audit
 from support.cache import get_static_ai_prefix
 from support.media import attachment_to_data_url
 from support.memory import (
@@ -35,15 +38,20 @@ from support.memory import (
     get_customer_memory,
     trim_history_after_compression,
 )
-from support.models import AITurnAuditLog, ChatAttachment, ChatSession
+from support.models import ChatAttachment, ChatSession
 
 from .gemini import (
+    CB_STATE_OPEN,
     DEFAULT_IMAGE_ONLY_PROMPT,
     GeminiAPIError,
+    GeminiCircuitBreaker,
     GeminiClient,
     build_multimodal_user_content,
+    extract_delta_reasoning,
+    is_circuit_breaker_error,
     resolve_gemini_model,
 )
+from .prompts import build_provocation_reply, classify_provocation_or_offtopic
 from .tools import SUPPORT_AGENT_TOOLS, execute_agent_tool
 from .verifier import ResponseVerifier, TurnFactLedger, build_turn_fact_ledger_from_db
 
@@ -97,6 +105,11 @@ def _has_complete_json_object(bucket: dict[str, Any]) -> bool:
 
 
 class GeminiSupportAgent:
+    fallback_model: str = DEFAULT_GEMINI_FALLBACK_MODEL
+    include_thoughts: bool = DEFAULT_GEMINI_INCLUDE_THOUGHTS
+    last_audit_log_id: int | None = None
+    current_user_message_id: int | None = None
+
     def __init__(
         self,
         api_key: str | None = None,
@@ -106,6 +119,8 @@ class GeminiSupportAgent:
         timeout_ms: int | None = None,
         max_rounds: int = DEFAULT_MAX_ROUNDS,
         vision_model: str | None = None,
+        fallback_model: str | None = None,
+        include_thoughts: bool | None = None,
     ):
         if api_key is not None:
             self.api_key = str(api_key).strip()
@@ -120,6 +135,19 @@ class GeminiSupportAgent:
             or _env_stripped('GEMINI_MODEL')
             or str(getattr(settings, 'GEMINI_MODEL', DEFAULT_GEMINI_MODEL) or '').strip()
             or DEFAULT_GEMINI_MODEL
+        )
+        self.fallback_model = (
+            (fallback_model.strip() if isinstance(fallback_model, str) else '')
+            or _env_stripped('GEMINI_FALLBACK_MODEL')
+            or str(
+                getattr(
+                    settings,
+                    'GEMINI_FALLBACK_MODEL',
+                    DEFAULT_GEMINI_FALLBACK_MODEL,
+                )
+                or ''
+            ).strip()
+            or DEFAULT_GEMINI_FALLBACK_MODEL
         )
         self.vision_model = (
             (vision_model.strip() if isinstance(vision_model, str) else '')
@@ -173,7 +201,24 @@ class GeminiSupportAgent:
                 or ''
             ).strip()
         )
+        if include_thoughts is not None:
+            self.include_thoughts = bool(include_thoughts)
+        else:
+            raw_inc = _env_stripped('GEMINI_INCLUDE_THOUGHTS').lower()
+            if raw_inc in ('true', '1', 'yes', 'on'):
+                self.include_thoughts = True
+            elif raw_inc in ('false', '0', 'no', 'off'):
+                self.include_thoughts = False
+            else:
+                self.include_thoughts = bool(
+                    getattr(
+                        settings,
+                        'GEMINI_INCLUDE_THOUGHTS',
+                        DEFAULT_GEMINI_INCLUDE_THOUGHTS,
+                    )
+                )
         self.max_rounds = max(1, int(max_rounds))
+        self.last_audit_log_id: int | None = None
 
     @staticmethod
     def _get_hotline() -> str:
@@ -507,43 +552,51 @@ class GeminiSupportAgent:
         *,
         session: ChatSession | None,
         model_used: str,
+        fallback_used: bool = False,
         reasoning_effort: str,
         rounds_used: int,
         usage_totals: dict[str, int],
         latency_ms: int,
+        reasoning_trace: str = '',
+        execution_trace: list[ExecutionTraceStep] | None = None,
         tools_invoked: list[dict[str, Any]],
         verifier_passed: bool,
         verifier_corrections: list[str],
-    ) -> None:
-        if session is None or session.pk is None:
-            return
-        try:
-            if not ChatSession.objects.filter(pk=session.pk).exists():
-                return
-            AITurnAuditLog.objects.create(
-                session=session,
-                model_used=str(model_used or '')[:100],
-                fallback_used=False,
-                reasoning_effort=str(reasoning_effort or '')[:32],
-                rounds_used=max(1, int(rounds_used)),
-                prompt_tokens=max(0, int(usage_totals.get('prompt_tokens', 0))),
-                cached_tokens=max(0, int(usage_totals.get('cached_tokens', 0))),
-                completion_tokens=max(0, int(usage_totals.get('completion_tokens', 0))),
-                latency_ms=max(0, int(latency_ms)),
-                tools_invoked=tools_invoked,
-                verifier_passed=bool(verifier_passed),
-                verifier_corrections=verifier_corrections,
-                safety_flags=[],
-            )
-        except (DatabaseError, ObjectDoesNotExist, SynchronousOnlyOperation) as exc:
-            logger.warning('Failed to persist AITurnAuditLog: %s', exc)
+        safety_flags: list[str] | None = None,
+        user_message_id: int | None = None,
+    ) -> int | None:
+        log = record_ai_turn_audit(
+            session=session,
+            model_used=model_used,
+            fallback_used=fallback_used,
+            reasoning_effort=reasoning_effort,
+            rounds_used=rounds_used,
+            usage_totals=usage_totals,
+            latency_ms=latency_ms,
+            reasoning_trace=reasoning_trace,
+            execution_trace=execution_trace or (),
+            tools_invoked=tools_invoked,
+            verifier_passed=verifier_passed,
+            verifier_corrections=verifier_corrections,
+            safety_flags=safety_flags or (),
+            user_message_id=user_message_id,
+        )
+        return log.id if log is not None else None
 
     async def stream_chat_response(
         self,
         chat_history: list[dict[str, Any]],
         request: HttpRequest | None = None,
         session: ChatSession | None = None,
+        *,
+        user_message_id: int | None = None,
     ) -> AsyncGenerator[dict[str, Any], None]:
+        self.last_audit_log_id = None
+        effective_user_message_id = (
+            user_message_id
+            if user_message_id is not None
+            else self.current_user_message_id
+        )
         hotline = self._get_hotline()
         if not self.api_key:
             logger.warning('GEMINI_API_KEY is not configured.')
@@ -557,6 +610,40 @@ class GeminiSupportAgent:
             return
 
         latest_user_text = self._extract_latest_user_text(chat_history)
+        provocation_kind = classify_provocation_or_offtopic(latest_user_text)
+        if provocation_kind is not None:
+            start_guard = time.monotonic()
+            reply = build_provocation_reply(latest_user_text)
+            guard_latency_ms = int(round((time.monotonic() - start_guard) * 1000))
+            self.last_audit_log_id = await sync_to_async(
+                self._record_audit_log, thread_sensitive=True
+            )(
+                session=session,
+                model_used='deterministic-guard',
+                fallback_used=False,
+                reasoning_effort='',
+                rounds_used=1,
+                usage_totals={},
+                latency_ms=guard_latency_ms,
+                reasoning_trace='',
+                execution_trace=[
+                    ExecutionTraceStep(
+                        round=1,
+                        phase='response',
+                        summary=f'Заблоковано провокацію/офтоп ({provocation_kind})',
+                        ok=True,
+                        duration_ms=guard_latency_ms,
+                    )
+                ],
+                tools_invoked=[],
+                verifier_passed=True,
+                verifier_corrections=[],
+                safety_flags=['provocation_blocked'],
+                user_message_id=effective_user_message_id,
+            )
+            yield {'token': reply}
+            return
+
         if latest_user_text and (session is not None or request is not None):
             await sync_to_async(
                 extract_and_persist_customer_preferences,
@@ -567,24 +654,57 @@ class GeminiSupportAgent:
             get_static_ai_prefix, thread_sensitive=True
         )()
 
+        start_err_timer = time.monotonic()
         try:
             async for chunk in self._stream_gemini(
                 static_prefix,
                 chat_history,
                 request,
                 session,
+                user_message_id=effective_user_message_id,
             ):
                 yield chunk
             return
         except Exception:
             logger.exception('Gemini API error')
 
+        err_latency_ms = int(round((time.monotonic() - start_err_timer) * 1000))
+        cb_is_open = GeminiCircuitBreaker.is_open()
+        err_flags = ['circuit_open', 'ai_unavailable'] if cb_is_open else ['ai_unavailable']
+        self.last_audit_log_id = await sync_to_async(
+            self._record_audit_log, thread_sensitive=True
+        )(
+            session=session,
+            model_used=self.fallback_model if cb_is_open else self.model,
+            fallback_used=cb_is_open,
+            reasoning_effort=self.reasoning_effort,
+            rounds_used=1,
+            usage_totals={},
+            latency_ms=err_latency_ms,
+            reasoning_trace='',
+            execution_trace=[
+                ExecutionTraceStep(
+                    round=1,
+                    phase='fallback',
+                    summary='Обидві моделі AI недоступні — запропоновано виклик оператора.',
+                    ok=False,
+                    duration_ms=err_latency_ms,
+                )
+            ],
+            tools_invoked=[],
+            verifier_passed=False,
+            verifier_corrections=[],
+            safety_flags=err_flags,
+            user_message_id=effective_user_message_id,
+        )
         yield {
             'error': (
                 'Вибачте, асистент тимчасово недоступний. '
                 'Будь ласка, спробуйте через хвилину або зверніться '
                 f'за телефоном: {hotline}.'
-            )
+            ),
+            'error_code': 'AI_UNAVAILABLE',
+            'show_operator_fallback': True,
         }
 
     @staticmethod
@@ -819,40 +939,41 @@ class GeminiSupportAgent:
         if callable(close_fn) and inspect.iscoroutinefunction(close_fn):
             await close_fn()
 
-    async def _run_verifier_correction_round(
+    async def _run_single_stream_attempt(
         self,
         client: Any,
         *,
-        active_model: str,
+        model: str,
         messages: list[dict[str, Any]],
-        draft_reply: str,
-        violations: tuple[str, ...],
-        ledger: TurnFactLedger,
-        usage_totals: dict[str, int],
-    ) -> str:
-        correction_messages = [
-            *messages,
-            {'role': 'assistant', 'content': draft_reply},
-            {
-                'role': 'user',
-                'content': ResponseVerifier.build_correction_prompt(violations, ledger),
-            },
-        ]
-        try:
-            stream = await self._call_with_retry(
-                client.chat.stream_async,
-                model=active_model,
-                messages=correction_messages,
-                temperature=0.1,
-                max_tokens=self.max_tokens,
-                timeout_ms=self.timeout_ms,
-                reasoning_effort=self.reasoning_effort,
-            )
-        except _CORRECTION_ROUND_ERRORS as exc:
-            logger.warning('Verifier correction round request failed: %s', exc)
-            return ''
+        tools: list[dict[str, Any]] | None,
+        temperature: float,
+        round_num: int,
+        collect_tool_calls: bool,
+    ) -> tuple[
+        list[str],
+        list[str],
+        dict[int, dict[str, Any]],
+        dict[str, int],
+    ]:
+        req_kwargs: dict[str, Any] = {
+            'model': model,
+            'messages': messages,
+            'temperature': temperature,
+            'max_tokens': self.max_tokens,
+            'timeout_ms': self.timeout_ms,
+            'reasoning_effort': self.reasoning_effort,
+            'include_thoughts': self.include_thoughts,
+        }
+        if tools is not None:
+            req_kwargs['tools'] = tools
 
-        parts: list[str] = []
+        stream = await self._call_with_retry(
+            client.chat.stream_async,
+            **req_kwargs,
+        )
+        round_text_parts: list[str] = []
+        round_reasoning_parts: list[str] = []
+        tool_calls_by_index: dict[int, dict[str, Any]] = {}
         round_usage = {
             'prompt_tokens': 0,
             'cached_tokens': 0,
@@ -871,15 +992,200 @@ class GeminiSupportAgent:
                 delta = getattr(choices[0], 'delta', None)
                 if delta is None:
                     continue
+
+                reasoning_piece = extract_delta_reasoning(delta)
+                if reasoning_piece:
+                    round_reasoning_parts.append(reasoning_piece)
+
                 text = self._extract_delta_text(getattr(delta, 'content', None))
                 if text:
-                    parts.append(text)
-        except _CORRECTION_ROUND_ERRORS as exc:
-            logger.warning('Verifier correction round stream failed: %s', exc)
-            return ''
+                    round_text_parts.append(text)
+
+                if collect_tool_calls:
+                    delta_tool_calls = getattr(delta, 'tool_calls', None)
+                    if isinstance(delta_tool_calls, (list, tuple)):
+                        self._accumulate_tool_calls(
+                            delta_tool_calls,
+                            tool_calls_by_index,
+                            round_num,
+                        )
         finally:
             await self._close_stream(stream)
+        return (
+            round_text_parts,
+            round_reasoning_parts,
+            tool_calls_by_index,
+            round_usage,
+        )
 
+    async def _execute_stream_round(
+        self,
+        client: Any,
+        *,
+        primary_model: str,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None,
+        temperature: float,
+        round_num: int,
+        collect_tool_calls: bool,
+        execution_trace: list[ExecutionTraceStep],
+        safety_flags: list[str],
+    ) -> tuple[
+        list[str],
+        list[str],
+        dict[int, dict[str, Any]],
+        dict[str, int],
+        str,
+        bool,
+    ]:
+        can_fallback = bool(
+            self.fallback_model and self.fallback_model != primary_model
+        )
+        cb_state = GeminiCircuitBreaker.get_state()
+        if cb_state == CB_STATE_OPEN and can_fallback:
+            if 'circuit_open' not in safety_flags:
+                safety_flags.append('circuit_open')
+            execution_trace.append(
+                ExecutionTraceStep(
+                    round=round_num,
+                    phase='fallback',
+                    summary=(
+                        f'Circuit Breaker OPEN: перенаправлено на резервну модель '
+                        f'{self.fallback_model}'
+                    ),
+                    ok=True,
+                )
+            )
+            text_parts, reasoning_parts, tc_map, usage = (
+                await self._run_single_stream_attempt(
+                    client,
+                    model=self.fallback_model,
+                    messages=messages,
+                    tools=tools,
+                    temperature=temperature,
+                    round_num=round_num,
+                    collect_tool_calls=collect_tool_calls,
+                )
+            )
+            return (
+                text_parts,
+                reasoning_parts,
+                tc_map,
+                usage,
+                self.fallback_model,
+                True,
+            )
+
+        try:
+            text_parts, reasoning_parts, tc_map, usage = (
+                await self._run_single_stream_attempt(
+                    client,
+                    model=primary_model,
+                    messages=messages,
+                    tools=tools,
+                    temperature=temperature,
+                    round_num=round_num,
+                    collect_tool_calls=collect_tool_calls,
+                )
+            )
+            GeminiCircuitBreaker.record_success()
+            return (
+                text_parts,
+                reasoning_parts,
+                tc_map,
+                usage,
+                primary_model,
+                False,
+            )
+        except Exception as exc:
+            if not is_circuit_breaker_error(exc):
+                raise
+            new_state = GeminiCircuitBreaker.record_failure()
+            if new_state == CB_STATE_OPEN and can_fallback:
+                if 'circuit_open' not in safety_flags:
+                    safety_flags.append('circuit_open')
+                execution_trace.append(
+                    ExecutionTraceStep(
+                        round=round_num,
+                        phase='fallback',
+                        summary=(
+                            f'Збій основної моделі {primary_model} '
+                            f'({type(exc).__name__}); перемикання на '
+                            f'{self.fallback_model}'
+                        ),
+                        ok=True,
+                    )
+                )
+                text_parts, reasoning_parts, tc_map, usage = (
+                    await self._run_single_stream_attempt(
+                        client,
+                        model=self.fallback_model,
+                        messages=messages,
+                        tools=tools,
+                        temperature=temperature,
+                        round_num=round_num,
+                        collect_tool_calls=collect_tool_calls,
+                    )
+                )
+                return (
+                    text_parts,
+                    reasoning_parts,
+                    tc_map,
+                    usage,
+                    self.fallback_model,
+                    True,
+                )
+            raise
+
+    async def _run_verifier_correction_round(
+        self,
+        client: Any,
+        *,
+        active_model: str,
+        messages: list[dict[str, Any]],
+        draft_reply: str,
+        violations: tuple[str, ...],
+        ledger: TurnFactLedger,
+        usage_totals: dict[str, int],
+        reasoning_parts: list[str],
+        execution_trace: list[ExecutionTraceStep],
+        round_num: int,
+    ) -> str:
+        correction_messages = [
+            *messages,
+            {'role': 'assistant', 'content': draft_reply},
+            {
+                'role': 'user',
+                'content': ResponseVerifier.build_correction_prompt(violations, ledger),
+            },
+        ]
+        try:
+            parts, corr_reasoning, _, round_usage = (
+                await self._run_single_stream_attempt(
+                    client,
+                    model=active_model,
+                    messages=correction_messages,
+                    tools=None,
+                    temperature=0.1,
+                    round_num=round_num,
+                    collect_tool_calls=False,
+                )
+            )
+        except _CORRECTION_ROUND_ERRORS as exc:
+            logger.warning('Verifier correction round request failed: %s', exc)
+            return ''
+
+        corr_thought = ''.join(corr_reasoning).strip()
+        if corr_thought:
+            reasoning_parts.append(corr_thought)
+            execution_trace.append(
+                ExecutionTraceStep(
+                    round=round_num,
+                    phase='thinking',
+                    summary=f'Міркування коригуючого раунду {round_num}',
+                    reasoning_text=corr_thought,
+                )
+            )
         for key in usage_totals:
             usage_totals[key] += round_usage[key]
         return ''.join(parts).strip()
@@ -890,11 +1196,17 @@ class GeminiSupportAgent:
         chat_history: list[dict[str, Any]],
         request: HttpRequest | None,
         session: ChatSession | None,
+        *,
+        user_message_id: int | None = None,
     ) -> AsyncGenerator[dict[str, Any], None]:
         start_time = time.monotonic()
         rounds_used = 0
         tools_called: list[str] = []
         tools_invoked_audit: list[dict[str, Any]] = []
+        reasoning_parts: list[str] = []
+        execution_trace: list[ExecutionTraceStep] = []
+        safety_flags: list[str] = []
+        fallback_used = False
         usage_totals = {
             'prompt_tokens': 0,
             'cached_tokens': 0,
@@ -933,62 +1245,54 @@ class GeminiSupportAgent:
                 effective_history,
                 dynamic_context=dynamic_context,
             )
-            active_model = resolve_gemini_model(
+            primary_model = resolve_gemini_model(
                 self.model,
                 vision_model=self.vision_model,
                 messages=messages,
             )
+            active_model = primary_model
             ledger = await sync_to_async(
                 build_turn_fact_ledger_from_db, thread_sensitive=True
             )(request=request)
 
             for _round_idx in range(self.max_rounds):
                 rounds_used += 1
-                stream = await self._call_with_retry(
-                    client.chat.stream_async,
-                    model=active_model,
+                round_start = time.monotonic()
+                (
+                    round_text_parts,
+                    round_reasoning_parts,
+                    tool_calls_by_index,
+                    round_usage,
+                    used_model,
+                    round_fallback,
+                ) = await self._execute_stream_round(
+                    client,
+                    primary_model=primary_model,
                     messages=messages,
                     tools=SUPPORT_AGENT_TOOLS,
                     temperature=self.temperature,
-                    max_tokens=self.max_tokens,
-                    timeout_ms=self.timeout_ms,
-                    reasoning_effort=self.reasoning_effort,
+                    round_num=rounds_used,
+                    collect_tool_calls=True,
+                    execution_trace=execution_trace,
+                    safety_flags=safety_flags,
                 )
-                round_text_parts: list[str] = []
-                tool_calls_by_index: dict[int, dict[str, Any]] = {}
-                round_usage = {
-                    'prompt_tokens': 0,
-                    'cached_tokens': 0,
-                    'completion_tokens': 0,
-                    'total_tokens': 0,
-                }
+                round_duration_ms = int(round((time.monotonic() - round_start) * 1000))
+                active_model = used_model
+                if round_fallback:
+                    fallback_used = True
 
-                try:
-                    async for chunk in stream:
-                        data = getattr(chunk, 'data', None)
-                        if data is None:
-                            continue
-                        self._update_round_usage(data, round_usage)
-                        choices = getattr(data, 'choices', None)
-                        if not choices:
-                            continue
-                        delta = getattr(choices[0], 'delta', None)
-                        if delta is None:
-                            continue
-
-                        text = self._extract_delta_text(getattr(delta, 'content', None))
-                        if text:
-                            round_text_parts.append(text)
-
-                        delta_tool_calls = getattr(delta, 'tool_calls', None)
-                        if isinstance(delta_tool_calls, (list, tuple)):
-                            self._accumulate_tool_calls(
-                                delta_tool_calls,
-                                tool_calls_by_index,
-                                rounds_used,
-                            )
-                finally:
-                    await self._close_stream(stream)
+                round_reasoning_text = ''.join(round_reasoning_parts).strip()
+                if round_reasoning_text:
+                    reasoning_parts.append(round_reasoning_text)
+                    execution_trace.append(
+                        ExecutionTraceStep(
+                            round=rounds_used,
+                            phase='thinking',
+                            summary=f'Міркування моделі (раунд {rounds_used})',
+                            reasoning_text=round_reasoning_text,
+                            duration_ms=round_duration_ms,
+                        )
+                    )
 
                 for key in usage_totals:
                     usage_totals[key] += round_usage[key]
@@ -1020,8 +1324,28 @@ class GeminiSupportAgent:
                         tool_res: dict[str, Any] = parse_error or {
                             'error': INVALID_TOOL_ARGS_ERROR,
                         }
+                        execution_trace.append(
+                            ExecutionTraceStep(
+                                round=rounds_used,
+                                phase='tool_result',
+                                summary=f'Помилка аргументів {fn_name}',
+                                tool_name=fn_name,
+                                result_summary=self._summarize_tool_result(tool_res),
+                                ok=False,
+                            )
+                        )
                     else:
                         tools_called.append(fn_name)
+                        execution_trace.append(
+                            ExecutionTraceStep(
+                                round=rounds_used,
+                                phase='tool_call',
+                                summary=f'Виклик інструменту {fn_name}',
+                                tool_name=fn_name,
+                                arguments=parsed_args,
+                            )
+                        )
+                        tool_start = time.monotonic()
                         tool_res = await sync_to_async(
                             execute_agent_tool, thread_sensitive=True
                         )(
@@ -1030,18 +1354,38 @@ class GeminiSupportAgent:
                             request=request,
                             session=session,
                         )
+                        tool_duration_ms = int(
+                            round((time.monotonic() - tool_start) * 1000)
+                        )
                         ledger.record_tool_result(fn_name, parsed_args, tool_res)
+                        tool_summary = self._summarize_tool_result(tool_res)
+                        tool_ok = (
+                            'error' not in tool_res
+                            and tool_res.get('success', True) is not False
+                        )
                         tools_invoked_audit.append({
                             'name': fn_name,
                             'arguments': parsed_args,
-                            'result_summary': self._summarize_tool_result(tool_res),
-                            'ok': (
-                                'error' not in tool_res
-                                and tool_res.get('success', True) is not False
-                            ),
+                            'result_summary': tool_summary,
+                            'ok': tool_ok,
                         })
+                        execution_trace.append(
+                            ExecutionTraceStep(
+                                round=rounds_used,
+                                phase='tool_result',
+                                summary=f'Результат {fn_name}: {tool_summary}',
+                                tool_name=fn_name,
+                                result_summary=tool_summary,
+                                ok=tool_ok,
+                                duration_ms=tool_duration_ms,
+                            )
+                        )
 
-                        if fn_name == 'escalate_to_operator' and 'error' not in tool_res:
+                        if (
+                            fn_name
+                            in ('submit_complaint_or_escalate', 'escalate_to_operator')
+                            and 'error' not in tool_res
+                        ):
                             yield {
                                 'escalated': True,
                                 'ticket_id': tool_res.get('ticket_id'),
@@ -1098,52 +1442,74 @@ class GeminiSupportAgent:
 
             if pending_tool_calls:
                 rounds_used += 1
-                final_stream = await self._call_with_retry(
-                    client.chat.stream_async,
-                    model=active_model,
+                final_start = time.monotonic()
+                (
+                    final_text_parts,
+                    final_reasoning_parts,
+                    _,
+                    final_usage,
+                    used_model,
+                    round_fallback,
+                ) = await self._execute_stream_round(
+                    client,
+                    primary_model=primary_model,
                     messages=messages,
+                    tools=None,
                     temperature=self.temperature,
-                    max_tokens=self.max_tokens,
-                    timeout_ms=self.timeout_ms,
-                    reasoning_effort=self.reasoning_effort,
+                    round_num=rounds_used,
+                    collect_tool_calls=False,
+                    execution_trace=execution_trace,
+                    safety_flags=safety_flags,
                 )
-                final_usage = {
-                    'prompt_tokens': 0,
-                    'cached_tokens': 0,
-                    'completion_tokens': 0,
-                    'total_tokens': 0,
-                }
-                final_text_parts = []
-                try:
-                    async for chunk in final_stream:
-                        data = getattr(chunk, 'data', None)
-                        if data is None:
-                            continue
-                        self._update_round_usage(data, final_usage)
-                        choices = getattr(data, 'choices', None)
-                        if not choices:
-                            continue
-                        delta = getattr(choices[0], 'delta', None)
-                        if delta is None:
-                            continue
-                        text = self._extract_delta_text(getattr(delta, 'content', None))
-                        if text:
-                            final_text_parts.append(text)
-                finally:
-                    await self._close_stream(final_stream)
-
+                final_duration_ms = int(round((time.monotonic() - final_start) * 1000))
+                active_model = used_model
+                if round_fallback:
+                    fallback_used = True
+                final_reasoning_text = ''.join(final_reasoning_parts).strip()
+                if final_reasoning_text:
+                    reasoning_parts.append(final_reasoning_text)
+                    execution_trace.append(
+                        ExecutionTraceStep(
+                            round=rounds_used,
+                            phase='thinking',
+                            summary=f'Міркування фінального раунду {rounds_used}',
+                            reasoning_text=final_reasoning_text,
+                            duration_ms=final_duration_ms,
+                        )
+                    )
                 for key in usage_totals:
                     usage_totals[key] += final_usage[key]
 
             raw_reply = ''.join(final_text_parts)
+            emitted_reply = ''
             if raw_reply.strip():
                 verification = ResponseVerifier.verify(raw_reply, ledger)
                 if verification.passed:
+                    execution_trace.append(
+                        ExecutionTraceStep(
+                            round=rounds_used,
+                            phase='verifier',
+                            summary='Перевірка ResponseVerifier пройдена',
+                            ok=True,
+                        )
+                    )
+                    emitted_reply = raw_reply
                     for part in final_text_parts:
                         yield {'token': part}
                 else:
                     verifier_passed = False
                     verifier_corrections = list(verification.violations)
+                    execution_trace.append(
+                        ExecutionTraceStep(
+                            round=rounds_used,
+                            phase='verifier',
+                            summary=(
+                                'Перехоплено порушення ResponseVerifier: '
+                                + ', '.join(verifier_corrections)
+                            ),
+                            ok=False,
+                        )
+                    )
                     corrected_raw = await self._run_verifier_correction_round(
                         client,
                         active_model=active_model,
@@ -1152,6 +1518,9 @@ class GeminiSupportAgent:
                         violations=verification.violations,
                         ledger=ledger,
                         usage_totals=usage_totals,
+                        reasoning_parts=reasoning_parts,
+                        execution_trace=execution_trace,
+                        round_num=rounds_used + 1,
                     )
                     if corrected_raw:
                         rounds_used += 1
@@ -1165,7 +1534,17 @@ class GeminiSupportAgent:
                     else:
                         final_output = verification.sanitized_text
                     if final_output:
+                        emitted_reply = final_output
                         yield {'token': final_output}
+
+            execution_trace.append(
+                ExecutionTraceStep(
+                    round=max(1, rounds_used),
+                    phase='response',
+                    summary=f'Відповідь надіслано клієнту ({len(emitted_reply.strip())} симв.)',
+                    ok=True,
+                )
+            )
 
             for mutation_event in pending_cart_mutations:
                 yield mutation_event
@@ -1173,21 +1552,30 @@ class GeminiSupportAgent:
                 yield payment_card_event
 
         latency_ms = round((time.monotonic() - start_time) * 1000, 1)
-        await sync_to_async(self._record_audit_log, thread_sensitive=True)(
+        reasoning_trace = '\n\n'.join(part for part in reasoning_parts if part)
+        self.last_audit_log_id = await sync_to_async(
+            self._record_audit_log, thread_sensitive=True
+        )(
             session=session,
             model_used=active_model,
+            fallback_used=fallback_used,
             reasoning_effort=self.reasoning_effort,
             rounds_used=rounds_used,
             usage_totals=usage_totals,
             latency_ms=int(round(latency_ms)),
+            reasoning_trace=reasoning_trace,
+            execution_trace=execution_trace,
             tools_invoked=tools_invoked_audit,
             verifier_passed=verifier_passed,
             verifier_corrections=verifier_corrections,
+            safety_flags=safety_flags,
+            user_message_id=user_message_id,
         )
         logger.info(
-            'Gemini chat completed: model=%s rounds=%d latency_ms=%.1f '
+            'Gemini chat completed: model=%s fallback=%s rounds=%d latency_ms=%.1f '
             'tools_called=%s verifier_passed=%s usage=%s',
             active_model,
+            fallback_used,
             rounds_used,
             latency_ms,
             tools_called,
@@ -1195,11 +1583,13 @@ class GeminiSupportAgent:
             json.dumps(usage_totals),
             extra={
                 'model': active_model,
+                'fallback_used': fallback_used,
                 'rounds': rounds_used,
                 'latency_ms': latency_ms,
                 'tools_called': tools_called,
                 'verifier_passed': verifier_passed,
                 'verifier_corrections': verifier_corrections,
+                'safety_flags': safety_flags,
                 'usage': usage_totals,
             },
         )

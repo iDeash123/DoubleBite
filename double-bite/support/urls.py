@@ -18,7 +18,18 @@ urlpatterns = [
     ),
     path('telegram/webhook/', telegram_views.telegram_webhook_view, name='telegram_webhook'),
     path('desk/', desk_views.desk_index_view, name='desk_index'),
+    path('desk/logs/', desk_views.desk_logs_view, name='desk_logs'),
     path('desk/events/', desk_views.desk_events_view, name='desk_events'),
+    path(
+        'desk/partials/logs/',
+        desk_views.desk_logs_partial_view,
+        name='desk_logs_partial',
+    ),
+    path(
+        'desk/partials/audit/<uuid:session_uuid>/',
+        desk_views.desk_audit_partial_view,
+        name='desk_audit_partial',
+    ),
     path(
         'desk/partials/queue/',
         desk_views.desk_queue_partial_view,

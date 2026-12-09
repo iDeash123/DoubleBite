@@ -3,6 +3,8 @@ from django.db.models import Q, Value
 from django.db.models.functions import Replace
 from django.urls import reverse
 from django.utils.html import format_html
+from support.audit import record_staff_audit
+from support.models import StaffAuditDomain
 
 from .codes import normalize_order_code, strip_order_code_separators
 from .exceptions import InvalidStatusTransitionError
@@ -72,6 +74,7 @@ class OrderAdmin(admin.ModelAdmin):
         'receipt_fiscal_code',
         'receipt_sent_at',
         'receipt_pdf_link',
+        'delivered_at',
         'created_at',
         'updated_at',
     )
@@ -131,9 +134,27 @@ class OrderAdmin(admin.ModelAdmin):
         success_count = 0
         error_count = 0
         for order in queryset:
+            before_state = {
+                'status': order.status,
+                'payment_status': order.payment_status,
+                'delivered_at': order.delivered_at,
+            }
             try:
                 order.transition_to(target_status)
                 success_count += 1
+                record_staff_audit(
+                    domain=StaffAuditDomain.ORDER,
+                    action='ORDER_STATUS_CHANGED',
+                    target_model='orders.Order',
+                    target_id=order.order_number or str(order.pk),
+                    before_state=before_state,
+                    after_state={
+                        'status': order.status,
+                        'payment_status': order.payment_status,
+                        'delivered_at': order.delivered_at,
+                    },
+                    request=request,
+                )
             except InvalidStatusTransitionError:
                 error_count += 1
         if request:
@@ -171,9 +192,27 @@ class OrderAdmin(admin.ModelAdmin):
         error_count = 0
         manual_refund_orders = []
         for order in queryset:
+            before_state = {
+                'status': order.status,
+                'payment_status': order.payment_status,
+                'requires_manual_refund': order.requires_manual_refund,
+            }
             try:
                 OrderService.cancel_order(order)
                 success_count += 1
+                record_staff_audit(
+                    domain=StaffAuditDomain.ORDER,
+                    action='ORDER_CANCELLED',
+                    target_model='orders.Order',
+                    target_id=order.order_number or str(order.pk),
+                    before_state=before_state,
+                    after_state={
+                        'status': order.status,
+                        'payment_status': order.payment_status,
+                        'requires_manual_refund': order.requires_manual_refund,
+                    },
+                    request=request,
+                )
                 if order.requires_manual_refund:
                     manual_refund_orders.append(order.order_number or f'#{order.pk}')
             except InvalidStatusTransitionError:
