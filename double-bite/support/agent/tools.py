@@ -16,6 +16,7 @@ from menu.selectors import (
     search_dishes_for_agent,
     serialize_dish_for_agent,
 )
+from orders.codes import normalize_order_code
 from orders.exceptions import (
     CartEmptyError,
     CartForbiddenError,
@@ -37,6 +38,7 @@ from support.memory import (
 from support.models import (
     ChatAttachment,
     ChatSession,
+    MessageRole,
     TicketReason,
 )
 from support.services import (
@@ -1661,14 +1663,44 @@ def _handle_submit_complaint_or_escalate(
                     .filter(id=order_data['order_id'])
                     .first()
                 )
+        elif session is not None:
+            from orders.models import Order
+
+            scoped_qs = Order.objects.prefetch_related('items')
+            if session.user_id is not None:
+                scoped_qs = scoped_qs.filter(user_id=session.user_id)
+            elif session.guest_token:
+                scoped_qs = scoped_qs.filter(
+                    user__isnull=True,
+                    guest_token=session.guest_token.strip(),
+                )
+            else:
+                scoped_qs = scoped_qs.none()
+
+            normalized_ref = normalize_order_code(order_ref)
+            if normalized_ref:
+                order = scoped_qs.filter(order_number__iexact=normalized_ref).first()
+            if order is None:
+                parsed_pk = _parse_strict_int(order_ref.lstrip('#'), min_value=1)
+                if parsed_pk is not None:
+                    order = scoped_qs.filter(id=parsed_pk).first()
     else:
         order = get_latest_order_for_request(request, session)
 
-    has_attached_photos = bool(
-        session is not None
-        and session.pk is not None
-        and ChatAttachment.objects.filter(session=session).exists()
-    )
+    has_attached_photos = False
+    if session is not None and session.pk is not None:
+        complaint_att_qs = (
+            ChatAttachment.objects.filter(
+                session=session,
+                vision_analysis__isnull=True,
+            )
+            .filter(Q(message__role=MessageRole.USER) | Q(message__isnull=True))
+        )
+        if order is not None and order.source_chat_session_id == session.pk:
+            complaint_att_qs = complaint_att_qs.filter(
+                created_at__gte=order.created_at
+            )
+        has_attached_photos = complaint_att_qs.exists()
 
     is_complaint_reason = reason in (TicketReason.COMPLAINT, TicketReason.ORDER_ISSUE)
     missing_for_reply: list[str] = []

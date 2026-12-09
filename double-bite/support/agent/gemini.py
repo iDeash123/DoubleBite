@@ -217,8 +217,12 @@ class GeminiCircuitBreaker:
         cooldown = cls.get_cooldown_sec()
         failures_ttl = max(CIRCUIT_BREAKER_FAILURES_TTL_SEC, cooldown * 2)
         try:
-            failures = cls.get_failure_count() + 1
-            cache.set(CIRCUIT_BREAKER_FAILURES_KEY, failures, timeout=failures_ttl)
+            cache.add(CIRCUIT_BREAKER_FAILURES_KEY, 0, timeout=failures_ttl)
+            try:
+                failures = int(cache.incr(CIRCUIT_BREAKER_FAILURES_KEY))
+            except (ValueError, TypeError):
+                failures = cls.get_failure_count() + 1
+                cache.set(CIRCUIT_BREAKER_FAILURES_KEY, failures, timeout=failures_ttl)
             if failures >= threshold:
                 cache.set(CIRCUIT_BREAKER_STATE_KEY, CB_STATE_OPEN, timeout=cooldown)
                 return CB_STATE_OPEN

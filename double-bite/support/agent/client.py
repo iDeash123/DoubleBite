@@ -686,7 +686,11 @@ class GeminiSupportAgent:
                 ExecutionTraceStep(
                     round=1,
                     phase='fallback',
-                    summary='Обидві моделі AI недоступні — запропоновано виклик оператора.',
+                    summary=(
+                        'Обидві моделі AI недоступні — запропоновано виклик оператора.'
+                        if cb_is_open
+                        else 'Помилка основної моделі AI — запропоновано виклик оператора.'
+                    ),
                     ok=False,
                     duration_ms=err_latency_ms,
                 )

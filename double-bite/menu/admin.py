@@ -151,6 +151,10 @@ class DishAdmin(admin.ModelAdmin):
         with staff_audit_context(request=request):
             super().delete_model(request, obj)
 
+    def delete_queryset(self, request, queryset):
+        with staff_audit_context(request=request):
+            super().delete_queryset(request, queryset)
+
     @admin.action(description='Перебудувати векторні ембедінги обраних страв')
     def rebuild_embeddings_action(self, request, queryset):
         dishes = list(queryset.select_related('category').order_by('id'))
@@ -297,6 +301,10 @@ class PromotionAdmin(admin.ModelAdmin):
     def delete_model(self, request, obj):
         with staff_audit_context(request=request):
             super().delete_model(request, obj)
+
+    def delete_queryset(self, request, queryset):
+        with staff_audit_context(request=request):
+            super().delete_queryset(request, queryset)
 
     @admin.action(description='Активувати обрані акції')
     def activate_promotions_action(self, request, queryset):

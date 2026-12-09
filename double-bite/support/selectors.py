@@ -631,20 +631,30 @@ def get_desk_session_context(
                     divider_msg_id = m.id
                     break
 
+    session_audit_base_qs = AITurnAuditLog.objects.filter(session=session)
+    session_audit_total = session_audit_base_qs.count()
     session_audit_logs = list(
-        AITurnAuditLog.objects.filter(session=session)
-        .select_related('session', 'session__user', 'user_message', 'assistant_message')
-        .order_by('-created_at', '-id')[:50]
+        session_audit_base_qs.select_related(
+            'session',
+            'session__user',
+            'user_message',
+            'assistant_message',
+        ).order_by('-created_at', '-id')[:50]
     )
+    serialized_session_audits = [
+        serialize_ai_audit_log(audit_row) for audit_row in session_audit_logs
+    ]
     audit_by_assistant_id: dict[int, dict[str, Any]] = {}
-    for audit_row in session_audit_logs:
+    for audit_row, serialized_audit in zip(
+        session_audit_logs,
+        serialized_session_audits,
+        strict=True,
+    ):
         if (
             audit_row.assistant_message_id is not None
             and audit_row.assistant_message_id not in audit_by_assistant_id
         ):
-            audit_by_assistant_id[audit_row.assistant_message_id] = serialize_ai_audit_log(
-                audit_row
-            )
+            audit_by_assistant_id[audit_row.assistant_message_id] = serialized_audit
 
     messages = [
         serialize_desk_message(
@@ -659,7 +669,20 @@ def get_desk_session_context(
         )
         for m in raw_messages
     ]
-    audit_panel_data = get_session_ai_audit_logs(session.session_uuid, limit=20)
+    audit_panel_limit = 20
+    audit_panel_rows = serialized_session_audits[:audit_panel_limit]
+    audit_panel_has_more = len(session_audit_logs) > audit_panel_limit
+    audit_panel_data = {
+        'session_uuid': str(session.session_uuid),
+        'logs': audit_panel_rows,
+        'has_more': audit_panel_has_more,
+        'next_before_id': (
+            audit_panel_rows[-1]['id']
+            if audit_panel_has_more and audit_panel_rows
+            else None
+        ),
+        'total_count': session_audit_total,
+    }
     show_escalation_divider_at_end = bool(
         latest_ticket is not None and divider_msg_id is None
     )
@@ -1052,7 +1075,8 @@ def get_logs_page_data(params: Any) -> dict[str, Any]:
     ai_total_count = AITurnAuditLog.objects.count()
     staff_total_count = StaffAuditLog.objects.count()
     available_models = list(
-        AITurnAuditLog.objects.order_by('model_used')
+        AITurnAuditLog.objects.exclude(model_used='')
+        .order_by('model_used')
         .values_list('model_used', flat=True)
         .distinct()
     )

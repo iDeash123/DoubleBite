@@ -500,6 +500,8 @@ class GeminiConciergeFullJourneyE2ETests(TransactionTestCase):
         self.assertTrue(len(ai_logs[0].execution_trace) >= 3)
         self.assertEqual(ai_logs[1].tools_invoked[0]['name'], 'prepare_or_create_chat_order')
         self.assertEqual(ai_logs[2].tools_invoked[0]['name'], 'submit_complaint_or_escalate')
+        session.refresh_from_db()
+        self.assertTrue(session.complaint_details_requested)
 
         self.assertTrue(
             StaffAuditLog.objects.filter(

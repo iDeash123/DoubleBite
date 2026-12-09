@@ -213,11 +213,11 @@ class SupportTicketAdmin(admin.ModelAdmin):
                     .order_by('pk')
                 )
 
-            open_ticket_ids = list(
+            open_ticket_rows = list(
                 SupportTicket.objects.filter(
                     pk__in=ticket_ids,
                     status__in=[TicketStatus.OPEN, TicketStatus.IN_PROGRESS],
-                ).values_list('pk', 'telegram_thread_id')
+                ).values_list('pk', 'telegram_thread_id', 'status')
             )
             SupportTicket.objects.filter(
                 pk__in=ticket_ids,
@@ -226,19 +226,19 @@ class SupportTicketAdmin(admin.ModelAdmin):
                 status=TicketStatus.RESOLVED,
                 resolved_at=now,
             )
-            for closed_ticket_id, _thread_id in open_ticket_ids:
+            for closed_ticket_id, _thread_id, prev_status in open_ticket_rows:
                 record_staff_audit(
                     domain=StaffAuditDomain.SUPPORT,
                     action='TICKET_RESOLVED',
                     target_model='support.SupportTicket',
                     target_id=str(closed_ticket_id),
-                    before_state={'status': TicketStatus.OPEN},
+                    before_state={'status': prev_status},
                     after_state={'status': TicketStatus.RESOLVED},
                     request=request,
                 )
             from support.telegram import sync_ticket_closed_to_telegram
 
-            for closed_ticket_id, thread_id in open_ticket_ids:
+            for closed_ticket_id, thread_id, _prev_status in open_ticket_rows:
                 if thread_id is not None:
                     schedule_on_commit(
                         sync_ticket_closed_to_telegram,
@@ -324,6 +324,10 @@ class FAQKnowledgeAdmin(admin.ModelAdmin):
     def delete_model(self, request, obj):
         with staff_audit_context(request=request):
             super().delete_model(request, obj)
+
+    def delete_queryset(self, request, queryset):
+        with staff_audit_context(request=request):
+            super().delete_queryset(request, queryset)
 
     @admin.action(description='Перебудувати векторні ембедінги обраних записів FAQ')
     def rebuild_embeddings_action(self, request, queryset):

@@ -1,4 +1,37 @@
 <div class="space-y-4">
+  <div class="flex flex-wrap items-center gap-2" role="tablist" aria-label="Вкладки журналу">
+    <a
+      role="tab"
+      aria-selected="{% if logs.tab == 'ai' %}true{% else %}false{% endif %}"
+      href="{% url 'support:desk_logs' %}?tab=ai{% if logs.filters.session %}&session={{ logs.filters.session|urlencode }}{% endif %}"
+      hx-get="{% url 'support:desk_logs_partial' %}?tab=ai{% if logs.filters.session %}&session={{ logs.filters.session|urlencode }}{% endif %}"
+      hx-target="#logs-table-container"
+      hx-swap="innerHTML"
+      hx-push-url="{% url 'support:desk_logs' %}?tab=ai{% if logs.filters.session %}&session={{ logs.filters.session|urlencode }}{% endif %}"
+      class="min-h-[44px] px-4 py-2 rounded-xl border text-sm font-sans font-medium inline-flex items-center gap-2 transition-colors {% if logs.tab == 'ai' %}bg-db-noir text-white border-db-noir{% else %}bg-white text-db-text border-db-linen hover:border-db-noir/30{% endif %}"
+    >
+      <span>Логи AI (міркування та виклики)</span>
+      <span class="px-2 py-0.5 rounded-full text-xs font-mono tabular-nums {% if logs.tab == 'ai' %}bg-white/15 text-white{% else %}bg-db-boucle text-db-muted{% endif %}">
+        {{ logs.ai_total_count }}
+      </span>
+    </a>
+    <a
+      role="tab"
+      aria-selected="{% if logs.tab == 'staff' %}true{% else %}false{% endif %}"
+      href="{% url 'support:desk_logs' %}?tab=staff"
+      hx-get="{% url 'support:desk_logs_partial' %}?tab=staff"
+      hx-target="#logs-table-container"
+      hx-swap="innerHTML"
+      hx-push-url="{% url 'support:desk_logs' %}?tab=staff"
+      class="min-h-[44px] px-4 py-2 rounded-xl border text-sm font-sans font-medium inline-flex items-center gap-2 transition-colors {% if logs.tab == 'staff' %}bg-db-noir text-white border-db-noir{% else %}bg-white text-db-text border-db-linen hover:border-db-noir/30{% endif %}"
+    >
+      <span>Усі дії (сайт та персонал)</span>
+      <span class="px-2 py-0.5 rounded-full text-xs font-mono tabular-nums {% if logs.tab == 'staff' %}bg-white/15 text-white{% else %}bg-db-boucle text-db-muted{% endif %}">
+        {{ logs.staff_total_count }}
+      </span>
+    </a>
+  </div>
+
   <form
     method="get"
     action="{% url 'support:desk_logs' %}"

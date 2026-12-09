@@ -103,6 +103,17 @@ window.__formatMarkdown = function(text) {
     staffAuditLogs: [],
     async loadStaffAuditLogs() {
       if (!this.sessionUuid) {
+        try {
+          const histRes = await fetch('/support/chat/history/', { cache: 'no-store' });
+          if (histRes.ok) {
+            const histData = await histRes.json();
+            if (histData && histData.session_uuid) {
+              this.sessionUuid = histData.session_uuid;
+            }
+          }
+        } catch (e) {}
+      }
+      if (!this.sessionUuid) {
         this.staffAuditLogs = [];
         return;
       }
@@ -126,7 +137,13 @@ window.__formatMarkdown = function(text) {
       }
     },
     getStaffAuditForMessage(msg) {
-      if (!msg || msg.sender !== 'ai' || !Array.isArray(this.staffAuditLogs) || this.staffAuditLogs.length === 0) {
+      if (
+        !msg
+        || msg.sender !== 'ai'
+        || msg._key === 'welcome'
+        || !Array.isArray(this.staffAuditLogs)
+        || this.staffAuditLogs.length === 0
+      ) {
         return null;
       }
       if (msg.id) {
@@ -134,7 +151,11 @@ window.__formatMarkdown = function(text) {
         if (byId) return byId;
       }
       const aiMsgs = this.messages.filter((m) => m && m.sender === 'ai' && m._key !== 'welcome');
-      const posFromEnd = aiMsgs.length - 1 - aiMsgs.indexOf(msg);
+      const idx = aiMsgs.indexOf(msg);
+      if (idx === -1) {
+        return null;
+      }
+      const posFromEnd = aiMsgs.length - 1 - idx;
       if (posFromEnd >= 0 && posFromEnd < this.staffAuditLogs.length) {
         return this.staffAuditLogs[posFromEnd];
       }
@@ -1968,6 +1989,9 @@ window.__formatMarkdown = function(text) {
           this.messages = [
             this.makeWelcomeMsg('Контекст діалогу очищено. Чим я можу вам допомогти сьогодні?')
           ];
+          {% if is_support_operator %}
+          this.staffAuditLogs = [];
+          {% endif %}
           this.input = '';
           this.clearPendingAttachments(true);
           this.closeImagePreview();

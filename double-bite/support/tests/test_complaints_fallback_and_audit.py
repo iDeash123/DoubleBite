@@ -17,7 +17,13 @@ from orders.admin import OrderAdmin
 from orders.models import Order, OrderItem, OrderStatus, PaymentMethod, PaymentStatus
 from PIL import Image
 
-from support.admin import AITurnAuditLogAdmin, ChatSessionAdmin, StaffAuditLogAdmin
+from support.admin import (
+    AITurnAuditLogAdmin,
+    ChatSessionAdmin,
+    FAQKnowledgeAdmin,
+    StaffAuditLogAdmin,
+    SupportTicketAdmin,
+)
 from support.agent.client import GeminiSupportAgent
 from support.agent.gemini import (
     CB_STATE_CLOSED,
@@ -39,6 +45,7 @@ from support.agent.tools import SUPPORT_AGENT_TOOLS, execute_agent_tool
 from support.audit import ExecutionTraceStep, record_ai_turn_audit
 from support.models import (
     AITurnAuditLog,
+    ChatAttachment,
     ChatMessage,
     ChatSession,
     ChatSessionStatus,
@@ -48,6 +55,7 @@ from support.models import (
     StaffAuditLog,
     SupportTicket,
     TicketReason,
+    TicketStatus,
 )
 from support.services import (
     ChatSessionService,
@@ -319,6 +327,110 @@ class ComplaintIntakeAndDeliveredAtTests(TestCase):
         self.assertEqual(res['missing_for_reply'], ['photo'])
         self.assertIsNotNone(res['ticket_id'])
 
+    def test_submit_complaint_ignores_earlier_vision_screenshot_and_requires_complaint_photo(
+        self,
+    ) -> None:
+        self.order.source_chat_session = self.session
+        self.order.save(update_fields=['source_chat_session'])
+        self.order.transition_to(OrderStatus.DELIVERED)
+        vision_msg = ChatMessage.objects.create(
+            session=self.session,
+            role=MessageRole.USER,
+            content='Хочу цю піцу',
+        )
+        ChatAttachment.objects.create(
+            session=self.session,
+            message=vision_msg,
+            uploader_user=self.customer,
+            file='support_attachments/2026/12/vision_dish.webp',
+            width=120,
+            height=90,
+            size_bytes=512,
+            sha256_hash='vision_hash_1',
+            vision_analysis={'matched_dish_id': self.dish.id, 'auto_added': True},
+        )
+        operator_msg = ChatMessage.objects.create(
+            session=self.session,
+            role=MessageRole.OPERATOR,
+            sender_user=self.admin_user,
+            content='Фото від оператора',
+        )
+        ChatAttachment.objects.create(
+            session=self.session,
+            message=operator_msg,
+            uploader_user=self.admin_user,
+            file='support_attachments/2026/12/operator_photo.webp',
+            width=120,
+            height=90,
+            size_bytes=512,
+            sha256_hash='operator_hash_1',
+        )
+
+        req = self._make_request(self.customer)
+        res = execute_agent_tool(
+            'submit_complaint_or_escalate',
+            {'reason': TicketReason.COMPLAINT, 'details': 'Піца приїхала холодною'},
+            request=req,
+            session=self.session,
+        )
+        self.assertFalse(res['has_attached_photos'])
+        self.assertEqual(res['missing_for_reply'], ['photo'])
+
+        complaint_msg = ChatMessage.objects.create(
+            session=self.session,
+            role=MessageRole.USER,
+            content='Ось фото холодної піци',
+        )
+        ChatAttachment.objects.create(
+            session=self.session,
+            message=complaint_msg,
+            uploader_user=self.customer,
+            file='support_attachments/2026/12/complaint_proof.webp',
+            width=120,
+            height=90,
+            size_bytes=512,
+            sha256_hash='complaint_hash_1',
+        )
+        res_with_proof = execute_agent_tool(
+            'submit_complaint_or_escalate',
+            {'reason': TicketReason.COMPLAINT, 'details': 'Ось фото'},
+            request=req,
+            session=self.session,
+        )
+        self.assertTrue(res_with_proof['has_attached_photos'])
+        self.assertEqual(res_with_proof['missing_for_reply'], [])
+
+    def test_submit_complaint_with_order_id_and_no_request_enforces_session_idor(
+        self,
+    ) -> None:
+        self.order.transition_to(OrderStatus.DELIVERED)
+        owned_res = execute_agent_tool(
+            'submit_complaint_or_escalate',
+            {
+                'reason': TicketReason.COMPLAINT,
+                'details': 'Проблема із замовленням',
+                'order_id': self.order.order_number,
+            },
+            request=None,
+            session=self.session,
+        )
+        self.assertTrue(owned_res['order_found'])
+        self.assertEqual(owned_res['order_number'], self.order.order_number)
+
+        other_session = ChatSession.objects.create(user=self.other_customer)
+        foreign_res = execute_agent_tool(
+            'submit_complaint_or_escalate',
+            {
+                'reason': TicketReason.COMPLAINT,
+                'details': 'Чужий номер',
+                'order_id': self.order.order_number,
+            },
+            request=None,
+            session=other_session,
+        )
+        self.assertFalse(foreign_res['order_found'])
+        self.assertEqual(foreign_res['order_number'], '')
+
     def test_direct_human_request_escalates_without_photo_requirement(self) -> None:
         req = self._make_request(self.customer)
         res = execute_agent_tool(
@@ -436,6 +548,12 @@ class ProvocationGuardTests(TestCase):
         )
         self.assertIsNone(
             classify_provocation_or_offtopic('Де моє замовлення?! Привезли холодну піцу, це жах!')
+        )
+        self.assertIsNone(
+            classify_provocation_or_offtopic('Блять, все розтеклось у пакеті!')
+        )
+        self.assertIsNone(
+            classify_provocation_or_offtopic('Чому привезли так пізно, ви дебіли?')
         )
         self.assertIsNone(
             classify_provocation_or_offtopic('Порадьте піцу без горіхів до 300 грн')
@@ -658,6 +776,18 @@ class CircuitBreakerAndThoughtsTests(TestCase):
         self.assertEqual(len(down_events), 1)
         self.assertEqual(down_events[0]['error_code'], 'AI_UNAVAILABLE')
         self.assertTrue(down_events[0]['show_operator_fallback'])
+
+    def test_circuit_breaker_record_failure_uses_atomic_cache_incr(self) -> None:
+        GeminiCircuitBreaker.reset()
+        with patch('support.agent.gemini.cache.incr', wraps=cache.incr) as spy_incr:
+            state_1 = GeminiCircuitBreaker.record_failure()
+            state_2 = GeminiCircuitBreaker.record_failure()
+            state_3 = GeminiCircuitBreaker.record_failure()
+        self.assertEqual(spy_incr.call_count, 3)
+        self.assertEqual(state_1, CB_STATE_CLOSED)
+        self.assertEqual(state_2, CB_STATE_CLOSED)
+        self.assertEqual(state_3, CB_STATE_OPEN)
+        self.assertEqual(GeminiCircuitBreaker.get_failure_count(), 3)
 
     async def test_gemini_client_sends_include_thoughts_and_retries_without_extra_body_on_400(
         self,
@@ -929,6 +1059,63 @@ class StaffAuditAndThreeVisibilityPointsRBACTests(TransactionTestCase):
         self.assertIn('TICKET_RESOLVED', actions)
         self.assertIsNotNone(ticket.pk)
 
+        in_progress_ticket = SupportTicket.objects.create(
+            session=self.session,
+            reason=TicketReason.COMPLAINT,
+            details='Тікет у роботі',
+            status=TicketStatus.IN_PROGRESS,
+        )
+        ticket_admin = SupportTicketAdmin(SupportTicket, AdminSite())
+        ticket_admin.mark_resolved(
+            req,
+            SupportTicket.objects.filter(pk=in_progress_ticket.pk),
+        )
+        resolved_log = StaffAuditLog.objects.filter(
+            domain=StaffAuditDomain.SUPPORT,
+            action='TICKET_RESOLVED',
+            target_id=str(in_progress_ticket.pk),
+        ).order_by('-id').first()
+        self.assertIsNotNone(resolved_log)
+        self.assertEqual(resolved_log.before_state, {'status': TicketStatus.IN_PROGRESS})
+        self.assertEqual(resolved_log.after_state, {'status': TicketStatus.RESOLVED})
+
+        dish_to_delete = Dish.objects.create(
+            category=self.category,
+            title='Тимчасова страва',
+            slug='temp-dish-delete-audit',
+            price=Decimal('150.00'),
+            weight_grams=200,
+            calories=350,
+            is_available=True,
+        )
+        dish_admin.delete_queryset(req, Dish.objects.filter(pk=dish_to_delete.pk))
+        del_dish_log = StaffAuditLog.objects.filter(
+            domain=StaffAuditDomain.MENU,
+            action='DISH_DELETED',
+            target_id=str(dish_to_delete.pk),
+        ).order_by('-id').first()
+        self.assertIsNotNone(del_dish_log)
+        self.assertEqual(del_dish_log.actor, self.operator)
+
+        promo_admin.delete_queryset(req, Promotion.objects.filter(pk=promo.pk))
+        del_promo_log = StaffAuditLog.objects.filter(
+            domain=StaffAuditDomain.PROMO,
+            action='PROMO_DELETED',
+            target_id=str(promo.pk),
+        ).order_by('-id').first()
+        self.assertIsNotNone(del_promo_log)
+        self.assertEqual(del_promo_log.actor, self.operator)
+
+        faq_admin = FAQKnowledgeAdmin(FAQKnowledge, AdminSite())
+        faq_admin.delete_queryset(req, FAQKnowledge.objects.filter(pk=faq.pk))
+        del_faq_log = StaffAuditLog.objects.filter(
+            domain=StaffAuditDomain.FAQ,
+            action='FAQ_DELETED',
+            target_id=str(faq.pk),
+        ).order_by('-id').first()
+        self.assertIsNotNone(del_faq_log)
+        self.assertEqual(del_faq_log.actor, self.operator)
+
     def test_django_admin_audit_models_are_strictly_read_only(self) -> None:
         site = AdminSite()
         ai_admin = AITurnAuditLogAdmin(AITurnAuditLog, site)
@@ -964,6 +1151,14 @@ class StaffAuditAndThreeVisibilityPointsRBACTests(TransactionTestCase):
 
         resp_staff = client.get(reverse('admin:support_staffauditlog_changelist'))
         self.assertEqual(resp_staff.status_code, 200)
+
+        filtered_ai_url = (
+            reverse('admin:support_aiturnauditlog_changelist')
+            + f'?session__session_uuid={self.session.session_uuid}'
+        )
+        resp_filtered = client.get(filtered_ai_url)
+        self.assertEqual(resp_filtered.status_code, 200)
+        self.assertContains(resp_filtered, str(self.session.session_uuid))
 
     def test_rbac_blocks_guest_customer_and_courier_from_logs_and_hides_staff_ui(self) -> None:
         protected_urls = [
@@ -1023,6 +1218,8 @@ class StaffAuditAndThreeVisibilityPointsRBACTests(TransactionTestCase):
             staff_partial = client.get(reverse('support:desk_logs_partial') + '?tab=staff')
             self.assertEqual(staff_partial.status_code, 200)
             self.assertContains(staff_partial, 'DISH_CREATED')
+            self.assertContains(staff_partial, 'role="tablist"')
+            self.assertContains(staff_partial, 'aria-selected="true"')
 
             audit_html_resp = client.get(
                 reverse('support:desk_audit_partial', args=[self.session.session_uuid])
