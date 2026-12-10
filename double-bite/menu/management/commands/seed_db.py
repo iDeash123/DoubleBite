@@ -88,10 +88,13 @@ _RAW_FISH_SLUGS = frozenset({
 _PREGNANCY_UNSAFE_EXTRA_SLUGS = frozenset({
     'pizza-carbonara-romana',
     'pizza-quattro-formaggi',
+    'pizza-gourmet-hawaiian',
+    'pizza-frutti-di-mare',
     'burger-brie-caramelized-pear',
     'burger-gorgonzola-bacon-jam',
     'burger-dor-blu-truffle',
     'burger-camembert-cranberry',
+    'salad-caesar-chicken-sous-vide',
     'salad-warm-duck-berries',
     'tiramisu-classic-mascarpone',
     'set-chef-tasting-experience',
@@ -129,8 +132,8 @@ _ALLERGEN_KEYWORD_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
     (AllergenCode.NUTS, ('горіх', 'фісташ', 'пекан', 'кеш', 'мигдал', 'кедров')),
     (AllergenCode.PEANUTS, ('арахіс',)),
     (AllergenCode.FISH, ('риб',)),
-    (AllergenCode.CRUSTACEANS, ('ракоподібн', 'креветк', 'краб')),
-    (AllergenCode.SOY, ('соя', 'соєв', 'тофу', 'едамаме', 'теріякі', 'унагі', 'понзу')),
+    (AllergenCode.CRUSTACEANS, ('ракоподібн', 'креветк', 'краб', 'молюск')),
+    (AllergenCode.SOY, ('соя', 'сої', 'соєв', 'тофу', 'едамаме', 'теріякі', 'унагі', 'понзу')),
     (AllergenCode.EGGS, ('яйц', 'яєч')),
     (AllergenCode.MUSTARD, ('гірчиц',)),
     (AllergenCode.CELERY, ('селер',)),
@@ -1652,7 +1655,7 @@ CATEGORIES_DATA = [
                 ],
             },
             {
-                'title': 'Боул з Яловичиною Теріякі та Рис Жасмон',
+                'title': 'Боул з Яловичиною Теріякі та Рис Жасмин',
                 'slug': 'bowl-beef-teriyaki-jasmine-rice',
                 'description': (
                     'Тонкі слайси вирізки яловичини у глазурі теріякі, рис жасмин, стручкова квасоля, мариноване яйце '
@@ -2576,6 +2579,23 @@ class Command(BaseCommand):
                         'лінії ресторану.'
                     ),
                     'Повернення та скасування',
+                ),
+                (
+                    'Скільки часу займає доставка?',
+                    (
+                        'Орієнтовний час доставки становить 30–45 хвилин і залежить від адреси '
+                        'та завантаженості кухні.'
+                    ),
+                    'Доставка',
+                ),
+                (
+                    'Чи можете гарантувати 100% відсутність слідів алергенів?',
+                    (
+                        'Усі страви готуються на спільній кухні, тому ми не можемо на 100% гарантувати '
+                        'відсутність перехресних слідів алергенів. За наявності тяжкої алергії або '
+                        'анафілаксії обов\'язково уточніть деталі у нашого оператора за номером +380 44 123 45 67.'
+                    ),
+                    'Алергени та безпека',
                 ),
             ]
             for q, a, c in faq_entries:

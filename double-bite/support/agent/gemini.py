@@ -1,5 +1,6 @@
 import json
 import logging
+import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 from types import SimpleNamespace
@@ -9,7 +10,6 @@ import httpx
 from config.constants import (
     DEFAULT_GEMINI_CIRCUIT_BREAKER_COOLDOWN_SEC,
     DEFAULT_GEMINI_CIRCUIT_BREAKER_THRESHOLD,
-    DEFAULT_GEMINI_INCLUDE_THOUGHTS,
 )
 from django.conf import settings
 from django.core.cache import cache
@@ -27,6 +27,26 @@ CB_STATE_CLOSED = 'CLOSED'
 CB_STATE_OPEN = 'OPEN'
 CB_STATE_HALF_OPEN = 'HALF_OPEN'
 _REASONING_PART_TYPES = frozenset({'thinking', 'reasoning', 'thought'})
+_INLINE_THOUGHT_RE = re.compile(
+    r'<thought>(.*?)(?:</thought>|\Z)',
+    re.DOTALL | re.IGNORECASE,
+)
+
+
+def extract_inline_thought_blocks(text: str) -> tuple[str, str]:
+    raw = str(text or '')
+    if '<thought>' not in raw.lower():
+        return raw, ''
+    thoughts: list[str] = []
+
+    def _collect(match: re.Match[str]) -> str:
+        inner = str(match.group(1) or '').strip()
+        if inner:
+            thoughts.append(inner)
+        return ''
+
+    cleaned = _INLINE_THOUGHT_RE.sub(_collect, raw).lstrip()
+    return cleaned, '\n\n'.join(thoughts)
 
 
 @dataclass(frozen=True)
@@ -398,19 +418,7 @@ class _GeminiChat:
             body['tools'] = tools
             body['tool_choice'] = 'auto'
         cleaned_effort = str(reasoning_effort or '').strip()
-        if cleaned_effort:
-            body['reasoning_effort'] = cleaned_effort
-        should_include_thoughts = (
-            bool(include_thoughts)
-            if include_thoughts is not None
-            else bool(
-                getattr(
-                    settings,
-                    'GEMINI_INCLUDE_THOUGHTS',
-                    DEFAULT_GEMINI_INCLUDE_THOUGHTS,
-                )
-            )
-        )
+        should_include_thoughts = bool(include_thoughts)
         if (
             should_include_thoughts
             and cleaned_effort
@@ -419,10 +427,13 @@ class _GeminiChat:
             body['extra_body'] = {
                 'google': {
                     'thinking_config': {
+                        'thinking_level': cleaned_effort.lower(),
                         'include_thoughts': True,
                     },
                 },
             }
+        elif cleaned_effort:
+            body['reasoning_effort'] = cleaned_effort
         if temperature is not None:
             body['temperature'] = temperature
         if max_tokens is not None:
@@ -440,6 +451,8 @@ class _GeminiChat:
             )
             fallback_body = dict(body)
             fallback_body.pop('extra_body', None)
+            if cleaned_effort:
+                fallback_body['reasoning_effort'] = cleaned_effort
             response = await self._send_stream_request(fallback_body, timeout_ms)
 
         if response.status_code >= 400:

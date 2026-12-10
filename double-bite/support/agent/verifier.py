@@ -59,6 +59,7 @@ _NON_DISH_PRICE_TAIL_RE = re.compile(
     r'у\s+розмірі|на\s+суму|на|до|від|от|понад|близько|є|залишил\w*|бракує|is|of|from|up\s+to|over))*'
     r'|'
     r'(?:замовленн\w*|заказ\w*|orders?)\s+'
+    r'(?:[*«"\']*\s*#?DB-[A-Z0-9-]+\s*[*»"\']*\s+)?'
     r'(?:на\s+суму|від|от|понад|до|from|over|above)'
     r'|'
     r'(?<!зі\s)(?<!із\s)(?<!з\s)(?<!со\s)'
@@ -72,12 +73,21 @@ _NON_DISH_PRICE_TAIL_RE = re.compile(
     r'|'
     r'(?:залишил\w*|бракує|не\s+вистачає|остал\w*|remaining)'
     r'(?:\s+(?:до|на|ще|близько|only))?'
+    r'|'
+    r'(?:подарун\w*|у\s+подарунок|в\s+подарунок|бонус\w*|gift)'
+    r'(?:\s+(?:до\s+вечер\w*|при\s+замовленн\w*|від|от|понад|from|over|above))*'
+    r'|'
+    r'(?:при\s+замовленн\w*\s+(?:на\s+суму\s+)?(?:від|от|понад|from|over|above))'
     r')'
-    r'[\s:—–\-]*$',
+    r'[\s:—–\-*«"\']*$',
+    re.IGNORECASE,
+)
+_GIFT_PREFIX_RE = re.compile(
+    r'(?:подарун\w*|у\s+подарунок|в\s+подарунок|даруємо|бонус\w*|gift)\s*[«"\'*\s]*$',
     re.IGNORECASE,
 )
 _EXPLICIT_TOTAL_BETWEEN_RE = re.compile(
-    r'\b(?:разом|загалом|загальн\w*\s+сума|сума|всього|до\s+сплати|total|subtotal)\b',
+    r'(?:\b(?:разом|загалом|загальн\w*\s+сума|сума|всього|до\s+сплати|складе|вийде|обійдеться|total|subtotal)\b|=)',
     re.IGNORECASE,
 )
 _DISCOUNT_MENTION_IN_BETWEEN_RE = re.compile(
@@ -168,9 +178,15 @@ _LOCAL_DISCOUNT_NEG_PREFIX_RE = re.compile(
 )
 _LOCAL_DISCOUNT_NEG_SUFFIX_RE = re.compile(
     r'\b(?:немає|нема|нет|не\s+діє|не\s+діють|не\s+активн\w*|неактивн\w*|'
-    r'недійсн\w*|не\s+підтриму\w*|не\s+застосову\w*|не\s+передбачен\w*|відсутн\w*|'
+    r'недійсн\w*|не\s+дійсн\w*|не\s+існу\w*|не\s+працю\w*|'
+    r'неможливо\s+застосуват\w*|не\s+можна\s+застосуват\w*|'
+    r'не\s+підтриму\w*|не\s+застосову\w*|не\s+передбачен\w*|відсутн\w*|'
     r'не\s+действу\w*|не\s+применя\w*|not\s+(?:available|active|valid)|'
     r'doesn[\'’ʼ]?t\s+apply|expired)\b',
+    re.IGNORECASE,
+)
+_PROMO_MODIFIER_BRIDGE_RE = re.compile(
+    r'^\s*(?:на\s+\d+(?:[.,]\d+)?\s*%\s*)?(?:знижк\w*|скидк\w*|discount)?\s*$',
     re.IGNORECASE,
 )
 _PROMO_NOUN_RE = re.compile(
@@ -221,16 +237,25 @@ _CART_OTHER_MUTATION_PATTERNS: tuple[re.Pattern[str], ...] = (
 )
 _ORDER_CREATION_CLAIM_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(
-        r'\b(?:оформив|оформила|оформлено|створив|створила|створено|'
-        r'оформил|оформила|оформлен\w*|создал|создала|создан\w*|placed|created)\b'
+        r'\b(?:оформив|оформила|оформлено|оформлений|оформлена|оформлене|'
+        r'створив|створила|створено|створений|створена|створене|'
+        r'оформил|оформила|оформлен(?:о|а|ы)?|создал|создала|создан(?:о|а|ы)?|'
+        r'placed|created)\b'
         r'[^\n]{0,80}\b(?:замовленн\w*|заказ\w*|order)\b',
         re.IGNORECASE,
     ),
     re.compile(
         r'\b(?:замовленн\w*|заказ\w*|order)\b[^\n]{0,80}\b(?:успішно\s+)?'
-        r'(?:оформлено|створено|оформлен\w*|создан\w*|has\s+been\s+placed|was\s+placed|is\s+confirmed)\b',
+        r'(?:оформлено|оформлений|оформлена|оформлене|'
+        r'створено|створений|створена|створене|'
+        r'оформлен(?:о|а|ы)?|создан(?:о|а|ы)?|'
+        r'has\s+been\s+placed|was\s+placed|is\s+confirmed)\b',
         re.IGNORECASE,
     ),
+)
+_TRUNCATED_DANGLING_WORD_RE = re.compile(
+    r'(?:^|\s)(?:з|із|зі|у|в|та|і|й|або|на|для|до|від|без|про|чи|що|який|яка|які)\s*$',
+    re.IGNORECASE,
 )
 _ACTION_NEGATION_RE = re.compile(
     r'\b(?:не\s+(?:додав|додала|додано|поклав|поклала|оновив|видалив|оформив|створив|змінено|оформлено|створено)|'
@@ -1123,12 +1148,27 @@ def _check_and_fix_prices(
         is_last_available_in_sentence = bool(
             sent_available_spans and sent_available_spans[-1] == span
         )
+        span_pos_in_sentence = (
+            sent_available_spans.index(span) if span in sent_available_spans else -1
+        )
         all_dishes_sum: Decimal | None = None
         if len(sent_available_spans) >= 2 and is_last_available_in_sentence:
             all_dishes_sum = sum(
                 (sp.expected_price for sp in sent_available_spans if sp.expected_price is not None),
                 Decimal('0.00'),
             ).quantize(_CENT, rounding=ROUND_HALF_UP)
+
+        contiguous_combo_sums: set[Decimal] = set()
+        if span_pos_in_sentence >= 1:
+            for group_len in (2, 3):
+                start_group = span_pos_in_sentence - group_len + 1
+                if start_group >= 0:
+                    group_slice = sent_available_spans[start_group : span_pos_in_sentence + 1]
+                    group_sum = sum(
+                        (sp.expected_price for sp in group_slice if sp.expected_price is not None),
+                        Decimal('0.00'),
+                    ).quantize(_CENT, rounding=ROUND_HALF_UP)
+                    contiguous_combo_sums.add(group_sum)
 
         for pm in _PRICE_AFTER_RE.finditer(right_window):
             num_group = 'num' if pm.group('num') is not None else 'num_sym'
@@ -1139,6 +1179,12 @@ def _check_and_fix_prices(
 
             between = right_window[: pm.start()]
             if _NON_DISH_PRICE_TAIL_RE.search(between):
+                continue
+            if _GIFT_PREFIX_RE.search(prefix_window) and re.search(
+                r'(?:від|от|понад|from|over|above)\s*$',
+                between,
+                re.IGNORECASE,
+            ):
                 continue
 
             raw_num = pm.group(num_group)
@@ -1168,6 +1214,12 @@ def _check_and_fix_prices(
                 continue
 
             is_explicit_total_between = bool(_EXPLICIT_TOTAL_BETWEEN_RE.search(between))
+            if mentioned_dec in contiguous_combo_sums and (
+                is_explicit_total_between
+                or (sent_start, sentence_end) in sentence_had_individual_price
+            ):
+                claimed_price_ranges.append((abs_start, abs_end))
+                continue
             can_be_sentence_sum = all_dishes_sum is not None and (
                 (sent_start, sentence_end) not in sentence_had_individual_price
                 or is_explicit_total_between
@@ -1244,7 +1296,7 @@ def _is_discount_match_negated(clause: str, start: int, end: int) -> bool:
     if _LOCAL_DISCOUNT_NEG_PREFIX_RE.search(local_before):
         return True
 
-    after_raw = clause[end : end + 50]
+    after_raw = clause[end : end + 70]
     after_trimmed = _LEADING_DASH_RE.sub('', after_raw, count=1)
     cut_match = _LOCAL_BOUNDARY_RE.search(after_trimmed)
     local_after = (
@@ -1253,7 +1305,9 @@ def _is_discount_match_negated(clause: str, start: int, end: int) -> bool:
     neg_match = _LOCAL_DISCOUNT_NEG_SUFFIX_RE.search(local_after)
     if neg_match is not None:
         between_match_and_neg = local_after[: neg_match.start()]
-        if not _PROMO_NOUN_RE.search(between_match_and_neg):
+        if not _PROMO_NOUN_RE.search(between_match_and_neg) or _PROMO_MODIFIER_BRIDGE_RE.match(
+            between_match_and_neg
+        ):
             return True
 
     return False
@@ -1524,6 +1578,9 @@ class ResponseVerifier:
             all_violations.append(
                 f'max_sentences_exceeded:{len(raw_sentences)}>{effective_max}'
             )
+
+        if raw.count('**') % 2 == 1 or _TRUNCATED_DANGLING_WORD_RE.search(raw):
+            all_violations.append('truncated_response')
 
         deduped_violations = tuple(dict.fromkeys(all_violations))
         if not deduped_violations:

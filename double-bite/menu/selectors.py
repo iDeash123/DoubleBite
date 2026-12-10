@@ -1086,42 +1086,67 @@ def search_dishes_for_agent(
         base_qs = base_qs.filter(contains_raw_fish=False)
 
     if not effective_query:
-        dishes = list(base_qs.order_by('id')[:limit])
+        if not category_slug:
+            candidates = list(base_qs.order_by('category__display_order', 'category_id', 'id'))
+            buckets: dict[int, list[Dish]] = {}
+            for dish_obj in candidates:
+                buckets.setdefault(dish_obj.category_id, []).append(dish_obj)
+            dishes = []
+            round_idx = 0
+            while len(dishes) < limit:
+                added_in_round = False
+                for bucket in buckets.values():
+                    if round_idx < len(bucket):
+                        dishes.append(bucket[round_idx])
+                        added_in_round = True
+                        if len(dishes) >= limit:
+                            break
+                if not added_in_round:
+                    break
+                round_idx += 1
+        else:
+            dishes = list(base_qs.order_by('id')[:limit])
     else:
-        try:
-            from support.vector_search import search_dishes_hybrid
+        direct_title_matches = list(
+            base_qs.filter(title__icontains=effective_query).order_by('id')[: max(limit, 4)]
+        )
+        if 1 <= len(direct_title_matches) <= 3:
+            dishes = direct_title_matches
+        else:
+            try:
+                from support.vector_search import search_dishes_hybrid
 
-            dishes = search_dishes_hybrid(
-                query=effective_query,
-                base_qs=base_qs,
-                limit=limit,
-            )
-        except (
-            ImportError,
-            DatabaseError,
-            SynchronousOnlyOperation,
-            ValueError,
-            TypeError,
-            RuntimeError,
-            OSError,
-        ) as exc:
-            logger.warning('Hybrid dish search failed for query %r: %s', query, exc)
-            fallback_qs = filter_dishes(
-                category_slug=category_slug,
-                query=effective_query,
-                max_price=max_price,
-                is_vegetarian=is_vegetarian,
-                is_vegan=is_vegan,
-                is_spicy=is_spicy,
-                safe_for_pregnancy=effective_safe_for_pregnancy,
-                max_calories=max_calories,
-                exclude_allergens=merged_exclude_allergens or None,
-                only_available=True,
-                prefetch_options=True,
-            )
-            if parsed.exclude_raw_fish:
-                fallback_qs = fallback_qs.filter(contains_raw_fish=False)
-            dishes = list(fallback_qs.order_by('id')[:limit])
+                dishes = search_dishes_hybrid(
+                    query=effective_query,
+                    base_qs=base_qs,
+                    limit=limit,
+                )
+            except (
+                ImportError,
+                DatabaseError,
+                SynchronousOnlyOperation,
+                ValueError,
+                TypeError,
+                RuntimeError,
+                OSError,
+            ) as exc:
+                logger.warning('Hybrid dish search failed for query %r: %s', query, exc)
+                fallback_qs = filter_dishes(
+                    category_slug=category_slug,
+                    query=effective_query,
+                    max_price=max_price,
+                    is_vegetarian=is_vegetarian,
+                    is_vegan=is_vegan,
+                    is_spicy=is_spicy,
+                    safe_for_pregnancy=effective_safe_for_pregnancy,
+                    max_calories=max_calories,
+                    exclude_allergens=merged_exclude_allergens or None,
+                    only_available=True,
+                    prefetch_options=True,
+                )
+                if parsed.exclude_raw_fish:
+                    fallback_qs = fallback_qs.filter(contains_raw_fish=False)
+                dishes = list(fallback_qs.order_by('id')[:limit])
 
     return [serialize_dish_for_agent(dish) for dish in dishes[:limit]]
 

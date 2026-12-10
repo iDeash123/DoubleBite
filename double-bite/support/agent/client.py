@@ -48,6 +48,7 @@ from .gemini import (
     GeminiClient,
     build_multimodal_user_content,
     extract_delta_reasoning,
+    extract_inline_thought_blocks,
     is_circuit_breaker_error,
     resolve_gemini_model,
 )
@@ -109,6 +110,7 @@ class GeminiSupportAgent:
     include_thoughts: bool = DEFAULT_GEMINI_INCLUDE_THOUGHTS
     last_audit_log_id: int | None = None
     current_user_message_id: int | None = None
+    _last_stream_finish_reason: str | None = None
 
     def __init__(
         self,
@@ -613,7 +615,7 @@ class GeminiSupportAgent:
         provocation_kind = classify_provocation_or_offtopic(latest_user_text)
         if provocation_kind is not None:
             start_guard = time.monotonic()
-            reply = build_provocation_reply(latest_user_text)
+            reply = build_provocation_reply(latest_user_text, kind=provocation_kind)
             guard_latency_ms = int(round((time.monotonic() - start_guard) * 1000))
             self.last_audit_log_id = await sync_to_async(
                 self._record_audit_log, thread_sensitive=True
@@ -953,20 +955,34 @@ class GeminiSupportAgent:
         temperature: float,
         round_num: int,
         collect_tool_calls: bool,
+        reasoning_effort_override: str | None = None,
+        include_thoughts_override: bool | None = None,
+        max_tokens_override: int | None = None,
     ) -> tuple[
         list[str],
         list[str],
         dict[int, dict[str, Any]],
         dict[str, int],
     ]:
+        self._last_stream_finish_reason = None
         req_kwargs: dict[str, Any] = {
             'model': model,
             'messages': messages,
             'temperature': temperature,
-            'max_tokens': self.max_tokens,
+            'max_tokens': (
+                max_tokens_override if max_tokens_override is not None else self.max_tokens
+            ),
             'timeout_ms': self.timeout_ms,
-            'reasoning_effort': self.reasoning_effort,
-            'include_thoughts': self.include_thoughts,
+            'reasoning_effort': (
+                reasoning_effort_override
+                if reasoning_effort_override is not None
+                else self.reasoning_effort
+            ),
+            'include_thoughts': (
+                include_thoughts_override
+                if include_thoughts_override is not None
+                else self.include_thoughts
+            ),
         }
         if tools is not None:
             req_kwargs['tools'] = tools
@@ -993,6 +1009,9 @@ class GeminiSupportAgent:
                 choices = getattr(data, 'choices', None)
                 if not choices:
                     continue
+                finish_reason = getattr(choices[0], 'finish_reason', None)
+                if isinstance(finish_reason, str) and finish_reason.strip():
+                    self._last_stream_finish_reason = finish_reason.strip().lower()
                 delta = getattr(choices[0], 'delta', None)
                 if delta is None:
                     continue
@@ -1015,6 +1034,12 @@ class GeminiSupportAgent:
                         )
         finally:
             await self._close_stream(stream)
+        if round_text_parts:
+            joined_text = ''.join(round_text_parts)
+            cleaned_text, inline_thoughts = extract_inline_thought_blocks(joined_text)
+            if inline_thoughts:
+                round_reasoning_parts.append(inline_thoughts)
+                round_text_parts = [cleaned_text] if cleaned_text else []
         return (
             round_text_parts,
             round_reasoning_parts,
@@ -1485,7 +1510,54 @@ class GeminiSupportAgent:
                     usage_totals[key] += final_usage[key]
 
             raw_reply = ''.join(final_text_parts)
+            stream_truncated = self._last_stream_finish_reason == 'length'
+            if (not raw_reply.strip() or stream_truncated) and active_model:
+                recovery_reason = 'empty_response' if not raw_reply.strip() else 'truncated_length'
+                if recovery_reason not in safety_flags:
+                    safety_flags.append(recovery_reason)
+                recovery_messages = [
+                    *messages,
+                    {
+                        'role': 'user',
+                        'content': (
+                            'Дай завершену, стислу відповідь клієнту (суворо 1-2 короткі речення) '
+                            'виключно на основі вже отриманих даних інструментів, без обривів.'
+                        ),
+                    },
+                ]
+                try:
+                    rec_parts, _, _, rec_usage = await self._run_single_stream_attempt(
+                        client,
+                        model=active_model,
+                        messages=recovery_messages,
+                        tools=None,
+                        temperature=0.2,
+                        round_num=rounds_used + 1,
+                        collect_tool_calls=False,
+                        reasoning_effort_override='none',
+                        include_thoughts_override=False,
+                        max_tokens_override=max(self.max_tokens, 2048),
+                    )
+                    recovered_text = ''.join(rec_parts).strip()
+                    for key in usage_totals:
+                        usage_totals[key] += rec_usage[key]
+                    if recovered_text:
+                        rounds_used += 1
+                        raw_reply = recovered_text
+                        final_text_parts = [recovered_text]
+                        execution_trace.append(
+                            ExecutionTraceStep(
+                                round=rounds_used,
+                                phase='recovery',
+                                summary=f'Відновлено відповідь після {recovery_reason}',
+                                ok=True,
+                            )
+                        )
+                except _CORRECTION_ROUND_ERRORS as exc:
+                    logger.warning('Recovery round after %s failed: %s', recovery_reason, exc)
+
             emitted_reply = ''
+            response_ok = True
             if raw_reply.strip():
                 verification = ResponseVerifier.verify(raw_reply, ledger)
                 if verification.passed:
@@ -1529,9 +1601,19 @@ class GeminiSupportAgent:
                     if corrected_raw:
                         rounds_used += 1
                         recheck = ResponseVerifier.verify(corrected_raw, ledger)
+                        initial_had_price = any(
+                            v.startswith('price_mismatch:') for v in verification.violations
+                        )
+                        recheck_introduced_price = (
+                            not initial_had_price
+                            and any(v.startswith('price_mismatch:') for v in recheck.violations)
+                        )
                         if recheck.passed:
                             final_output = recheck.sanitized_text
-                        elif len(recheck.violations) < len(verification.violations):
+                        elif (
+                            not recheck_introduced_price
+                            and len(recheck.violations) < len(verification.violations)
+                        ):
                             final_output = recheck.sanitized_text
                         else:
                             final_output = verification.sanitized_text
@@ -1540,13 +1622,24 @@ class GeminiSupportAgent:
                     if final_output:
                         emitted_reply = final_output
                         yield {'token': final_output}
+            else:
+                verifier_passed = False
+                response_ok = False
+                if 'empty_response' not in safety_flags:
+                    safety_flags.append('empty_response')
+                fallback_text = (
+                    'Вибачте, не вдалося сформувати відповідь — уточніть, будь ласка, запит '
+                    f'або зверніться до оператора за номером {self._get_hotline()}.'
+                )
+                emitted_reply = fallback_text
+                yield {'token': fallback_text}
 
             execution_trace.append(
                 ExecutionTraceStep(
                     round=max(1, rounds_used),
                     phase='response',
                     summary=f'Відповідь надіслано клієнту ({len(emitted_reply.strip())} симв.)',
-                    ok=True,
+                    ok=response_ok,
                 )
             )
 
@@ -1607,6 +1700,13 @@ class GeminiSupportAgent:
             return True
         return bool('429' in str(exc) and 'rate' in str(exc).lower())
 
+    @staticmethod
+    def _is_transient_network_error(exc: Exception) -> bool:
+        return isinstance(
+            exc,
+            (TimeoutError, httpx.TimeoutException, httpx.ConnectError),
+        )
+
     async def _call_with_retry(self, func, *args, **kwargs):
         for attempt in range(MAX_RETRIES + 1):
             try:
@@ -1621,6 +1721,14 @@ class GeminiSupportAgent:
                         'Retrying in %.2fs…',
                         attempt + 1,
                         MAX_RETRIES,
+                        delay,
+                    )
+                    await asyncio.sleep(delay)
+                elif self._is_transient_network_error(exc) and attempt < 1:
+                    delay = 0.6 + _SYSTEM_RANDOM.uniform(0.0, 0.4)
+                    logger.warning(
+                        'Transient network error from Gemini API (%s). Retrying in %.2fs…',
+                        type(exc).__name__,
                         delay,
                     )
                     await asyncio.sleep(delay)
