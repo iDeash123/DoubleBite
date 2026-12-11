@@ -2,13 +2,12 @@ import re
 from decimal import Decimal
 from typing import Any
 
-from config.constants import DEFAULT_RESTAURANT_HOTLINE
-from django.conf import settings
 from django.http import HttpRequest
 from menu.models import Dish, DishOption
 
 from support.models import ChatSession
 from support.services import ChatSessionService
+from support.services.working_hours import get_restaurant_hotline
 
 _STRICT_INT_RE = re.compile(r'-?[0-9]+')
 _INT32_MAX = 2**31 - 1
@@ -67,9 +66,7 @@ def _extract_meaningful_keywords(text_cf: str) -> list[str]:
     return [w for w in words if len(w) > 2 and w not in _DISH_STOP_WORDS]
 
 
-def _get_hotline() -> str:
-    hotline = getattr(settings, 'RESTAURANT_HOTLINE', DEFAULT_RESTAURANT_HOTLINE)
-    return str(hotline or DEFAULT_RESTAURANT_HOTLINE)
+_get_hotline = get_restaurant_hotline
 
 
 def _find_dish(dish_id: int | None = None, dish_name: str | None = None) -> Dish | None:

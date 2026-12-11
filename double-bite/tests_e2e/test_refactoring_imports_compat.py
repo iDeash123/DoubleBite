@@ -171,10 +171,30 @@ class RefactoringImportsCompatibilityTests(SimpleTestCase):
         from orders.permissions import user_can_view_order as perm_can_view
         from orders.selectors import find_order_by_code
         from orders.views import user_can_view_order as view_can_view
+        from support.agent.client.context import get_hotline as client_get_hotline
+        from support.agent.tools.common import _get_hotline as tools_get_hotline
+        from support.realtime import (
+            _resolve_sender_kind as realtime_sender_kind,
+        )
+        from support.realtime import (
+            resolve_message_sender as realtime_resolve_sender,
+        )
+        from support.selectors import (
+            _resolve_sender_kind as selectors_sender_kind,
+        )
+        from support.selectors import (
+            resolve_message_sender as selectors_resolve_sender,
+        )
+        from support.services.working_hours import get_restaurant_hotline
         from support.telegram_webhook import TelegramWebhookService
 
         self.assertIs(model_transliterate, slug_transliterate)
         self.assertIs(perm_can_view, view_can_view)
+        self.assertIs(realtime_resolve_sender, realtime_sender_kind)
+        self.assertIs(realtime_resolve_sender, selectors_resolve_sender)
+        self.assertIs(realtime_resolve_sender, selectors_sender_kind)
+        self.assertIs(get_restaurant_hotline, client_get_hotline)
+        self.assertIs(get_restaurant_hotline, tools_get_hotline)
         self.assertTrue(callable(find_order_by_code))
         self.assertTrue(callable(AccountRegistrationService.register_user))
         self.assertTrue(callable(DeliveryAddressService.delete_address))

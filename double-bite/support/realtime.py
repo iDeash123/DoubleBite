@@ -191,7 +191,7 @@ def _release_sync_publish_probe_lease(
             _SYNC_PUBLISH_BACKOFF_UNTIL[redis_url] = previous_until
 
 
-def _resolve_sender_kind(role: str) -> str:
+def resolve_message_sender(role: str) -> str:
     if role == MessageRole.OPERATOR:
         return 'operator'
     if role == MessageRole.ASSISTANT:
@@ -201,6 +201,9 @@ def _resolve_sender_kind(role: str) -> str:
     if role == MessageRole.USER:
         return 'user'
     return 'ai'
+
+
+_resolve_sender_kind = resolve_message_sender
 
 
 def _format_user_display_name(user: Any) -> str:

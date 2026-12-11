@@ -8,6 +8,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from config.constants import (
+    DEFAULT_RESTAURANT_HOTLINE,
     DEFAULT_SUPPORT_WORK_END_HOUR,
     DEFAULT_SUPPORT_WORK_START_HOUR,
 )
@@ -61,6 +62,11 @@ def _get_publish_desk_event() -> Callable[..., Any]:
         if callable(fn):
             return fn
     return publish_desk_event
+
+
+def get_restaurant_hotline() -> str:
+    hotline = getattr(settings, 'RESTAURANT_HOTLINE', DEFAULT_RESTAURANT_HOTLINE)
+    return str(hotline or DEFAULT_RESTAURANT_HOTLINE)
 
 
 def get_support_working_hours() -> tuple[int, int]:

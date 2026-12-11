@@ -29,6 +29,7 @@ _CACHE_ERRORS = (
     OSError,
     TimeoutError,
     ValueError,
+    TypeError,
     RuntimeError,
     EOFError,
     pickle.PickleError,

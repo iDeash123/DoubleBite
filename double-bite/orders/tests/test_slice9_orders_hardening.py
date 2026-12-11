@@ -7,7 +7,7 @@ import stripe
 from accounts.models import Role
 from django.contrib.auth import get_user_model
 from django.contrib.auth.models import AnonymousUser
-from django.db import IntegrityError, connection
+from django.db import DatabaseError, IntegrityError, connection, transaction
 from django.db.models.query import QuerySet
 from django.test import RequestFactory, TestCase
 from django.test.utils import CaptureQueriesContext
@@ -244,6 +244,41 @@ class Slice9OrdersHardeningTest(TestCase):
         chat_session.refresh_from_db()
         self.assertFalse(chat_session.upsell_offered_in_order_cycle)
 
+    def test_p0_2_upsell_reset_db_error_uses_savepoint_and_does_not_poison_transaction(self) -> None:
+        req = self._make_request(user=self.user)
+        chat_session = ChatSession.objects.create(
+            user=self.user,
+            upsell_offered_in_order_cycle=True,
+        )
+        item = CartService.add_dish(req, dish_id=self.dishes[0].id, quantity=1)
+
+        with patch.object(
+            QuerySet,
+            'update',
+            side_effect=DatabaseError('simulated lock timeout'),
+        ):
+            removed = CartService.remove_item(req, item.id)
+
+        self.assertTrue(removed)
+        self.assertFalse(connection.needs_rollback)
+        cart = CartService.get_cart(req)
+        self.assertIsNotNone(cart)
+        self.assertEqual(cart.items.count(), 0)
+        chat_session.refresh_from_db()
+        self.assertTrue(chat_session.upsell_offered_in_order_cycle)
+
+        item2 = CartService.add_dish(req, dish_id=self.dishes[1].id, quantity=1)
+        self.assertIsNotNone(item2)
+        with transaction.atomic():
+            with patch.object(
+                QuerySet,
+                'update',
+                side_effect=DatabaseError('simulated lock timeout'),
+            ):
+                CartService.clear_cart(req)
+            self.assertFalse(connection.needs_rollback)
+            self.assertEqual(Cart.objects.get(pk=cart.pk).items.count(), 0)
+
     def test_p0_3_merge_guest_cart_avoids_n_plus_1_selects(self) -> None:
         def _measure_merge_selects(num_items: int, suffix: str) -> int:
             user = User.objects.create_user(
@@ -411,6 +446,14 @@ class Slice9OrdersHardeningTest(TestCase):
         self.assertEqual(find_order_by_code(f'#{compact_code}'), order)
         self.assertIsNone(find_order_by_code(str(order.pk), allow_numeric_pk=False))
         self.assertEqual(find_order_by_code(str(order.pk), allow_numeric_pk=True), order)
+
+        for non_ascii_digits in ('²', '③', '١٢'):
+            self.assertIsNone(find_order_by_code(non_ascii_digits, allow_numeric_pk=True))
+            req = self._make_request(user=self.user)
+            from support.services import check_order_status_for_request
+
+            res = check_order_status_for_request(req, non_ascii_digits)
+            self.assertIn('error', res)
 
     def test_p1_1_order_items_bulk_created_and_locate_order_prefetches_user(self) -> None:
         req = self._make_request(user=self.user)

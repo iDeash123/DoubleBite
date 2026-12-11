@@ -59,7 +59,7 @@ def find_order_by_code(
         if order is not None:
             return order
 
-    if allow_numeric_pk and stripped.isdigit():
+    if allow_numeric_pk and stripped.isascii() and stripped.isdigit():
         parsed_pk = int(stripped)
         if 1 <= parsed_pk <= _INT32_MAX:
             return qs.filter(pk=parsed_pk).first()

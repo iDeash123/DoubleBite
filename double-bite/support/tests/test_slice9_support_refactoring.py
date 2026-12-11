@@ -1,8 +1,10 @@
+import tempfile
+
 from accounts.models import Role
 from django.contrib.auth import get_user_model
 from django.core.files.base import ContentFile
 from django.db import connection
-from django.test import TestCase
+from django.test import TestCase, override_settings
 from django.test.utils import CaptureQueriesContext
 
 from support.models import (
@@ -187,18 +189,19 @@ class Slice9SupportRefactoringTest(TestCase):
             source=MessageSource.WEB,
             content='',
         )
-        att = ChatAttachment(
-            session=past_session,
-            message=msg,
-            uploader_user=self.customer,
-            original_mime='image/webp',
-            size_bytes=16,
-            width=100,
-            height=100,
-            sha256_hash='a' * 64,
-        )
-        att.file.save('slice9_past.webp', ContentFile(b'RIFF0000WEBPVP8 '), save=True)
+        with tempfile.TemporaryDirectory() as tmp_media, override_settings(MEDIA_ROOT=tmp_media):
+            att = ChatAttachment(
+                session=past_session,
+                message=msg,
+                uploader_user=self.customer,
+                original_mime='image/webp',
+                size_bytes=16,
+                width=100,
+                height=100,
+                sha256_hash='a' * 64,
+            )
+            att.file.save('slice9_past.webp', ContentFile(b'RIFF0000WEBPVP8 '), save=True)
 
-        summaries = _get_past_sessions_for_session(current_session)
-        self.assertEqual(len(summaries), 1)
-        self.assertEqual(summaries[0].preview, 'Фото')
+            summaries = _get_past_sessions_for_session(current_session)
+            self.assertEqual(len(summaries), 1)
+            self.assertEqual(summaries[0].preview, 'Фото')

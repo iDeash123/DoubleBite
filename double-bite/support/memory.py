@@ -1178,10 +1178,11 @@ def reset_upsell_cycle_for_session(session: ChatSession | None) -> bool:
     if session is None or session.pk is None:
         return False
     try:
-        updated = ChatSession.objects.filter(
-            pk=session.pk,
-            upsell_offered_in_order_cycle=True,
-        ).update(upsell_offered_in_order_cycle=False)
+        with transaction.atomic():
+            updated = ChatSession.objects.filter(
+                pk=session.pk,
+                upsell_offered_in_order_cycle=True,
+            ).update(upsell_offered_in_order_cycle=False)
         session.upsell_offered_in_order_cycle = False
         return updated > 0
     except (DatabaseError, SynchronousOnlyOperation) as exc:
@@ -1196,21 +1197,23 @@ def reset_upsell_cycle_for_owner(
 ) -> bool:
     try:
         if user_id is not None:
-            updated = ChatSession.objects.filter(
-                user_id=user_id,
-                status__in=_ACTIVE_SESSION_STATUSES,
-                upsell_offered_in_order_cycle=True,
-            ).update(upsell_offered_in_order_cycle=False)
+            with transaction.atomic():
+                updated = ChatSession.objects.filter(
+                    user_id=user_id,
+                    status__in=_ACTIVE_SESSION_STATUSES,
+                    upsell_offered_in_order_cycle=True,
+                ).update(upsell_offered_in_order_cycle=False)
             return updated > 0
         cleaned_token = str(guest_token or '').strip()
         if not cleaned_token:
             return False
-        updated = ChatSession.objects.filter(
-            user__isnull=True,
-            guest_token=cleaned_token,
-            status__in=_ACTIVE_SESSION_STATUSES,
-            upsell_offered_in_order_cycle=True,
-        ).update(upsell_offered_in_order_cycle=False)
+        with transaction.atomic():
+            updated = ChatSession.objects.filter(
+                user__isnull=True,
+                guest_token=cleaned_token,
+                status__in=_ACTIVE_SESSION_STATUSES,
+                upsell_offered_in_order_cycle=True,
+            ).update(upsell_offered_in_order_cycle=False)
         return updated > 0
     except (DatabaseError, SynchronousOnlyOperation) as exc:
         logger.warning('Failed to reset upsell cycle for owner: %s', exc)

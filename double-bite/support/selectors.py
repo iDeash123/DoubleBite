@@ -37,7 +37,7 @@ from support.models import (
     SupportTicket,
     TicketStatus,
 )
-from support.realtime import sanitize_structured_payload
+from support.realtime import resolve_message_sender, sanitize_structured_payload
 from support.services.working_hours import (
     _get_authenticated_user,
     _get_candidate_guest_tokens,
@@ -481,14 +481,7 @@ def get_desk_queue(
     }
 
 
-def _resolve_sender_kind(role: str) -> str:
-    if role == MessageRole.USER:
-        return 'user'
-    if role == MessageRole.OPERATOR:
-        return 'operator'
-    if role == MessageRole.SYSTEM:
-        return 'system'
-    return 'ai'
+_resolve_sender_kind = resolve_message_sender
 
 
 def serialize_desk_message(
@@ -1556,18 +1549,6 @@ def get_faq_answers(query: str, *, limit: int = 5) -> list[dict[str, Any]]:
         }
         for faq in ranked_faqs[:limit]
     ]
-
-
-def resolve_message_sender(role: str) -> str:
-    if role == MessageRole.OPERATOR:
-        return 'operator'
-    if role == MessageRole.ASSISTANT:
-        return 'ai'
-    if role == MessageRole.SYSTEM:
-        return 'system'
-    if role == MessageRole.USER:
-        return 'user'
-    return 'ai'
 
 
 def serialize_client_message(msg: ChatMessage) -> dict[str, Any]:

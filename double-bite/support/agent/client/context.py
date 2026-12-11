@@ -2,8 +2,6 @@ import logging
 from decimal import Decimal
 from typing import Any
 
-from config.constants import DEFAULT_RESTAURANT_HOTLINE
-from django.conf import settings
 from django.core.exceptions import ObjectDoesNotExist, SynchronousOnlyOperation
 from django.db import DatabaseError
 from django.http import HttpRequest
@@ -15,15 +13,13 @@ from support.memory import (
     get_customer_memory,
 )
 from support.models import ChatAttachment, ChatSession
+from support.services.working_hours import get_restaurant_hotline
 
 from ..gemini import DEFAULT_IMAGE_ONLY_PROMPT, build_multimodal_user_content
 
 logger = logging.getLogger('support')
 
-
-def get_hotline() -> str:
-    hotline = getattr(settings, 'RESTAURANT_HOTLINE', DEFAULT_RESTAURANT_HOTLINE)
-    return str(hotline or DEFAULT_RESTAURANT_HOTLINE)
+get_hotline = get_restaurant_hotline
 
 
 def get_cart_context(request: HttpRequest | None) -> str:

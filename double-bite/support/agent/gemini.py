@@ -163,7 +163,7 @@ def _normalize_outgoing_messages(
 
 
 class GeminiAPIError(Exception):
-    def __init__(self, status_code: int, body: str):
+    def __init__(self, status_code: int, body: str) -> None:
         super().__init__(f'Gemini API error {status_code}: {body[:500]}')
         self.status_code = status_code
         self.body = body
