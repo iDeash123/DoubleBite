@@ -1,6 +1,7 @@
 import hashlib
 import logging
 import os
+import pickle
 import re
 import threading
 from collections.abc import Sequence
@@ -21,6 +22,7 @@ from config.constants import (
 from config.transactions import schedule_on_commit
 from config.validators import normalize_email, normalize_phone, phone_validator
 from django.conf import settings
+from django.core.cache import cache
 from django.core.exceptions import ValidationError
 from django.core.validators import validate_email
 from django.db import IntegrityError, transaction
@@ -29,6 +31,7 @@ from django.http import HttpRequest
 from django.urls import reverse
 from django.utils import timezone
 from menu.models import Dish, DishOption, Promotion, PromoType
+from redis.exceptions import RedisError
 
 from .exceptions import (
     CartEmptyError,
@@ -63,6 +66,32 @@ _MANUAL_REFUND_NOTE = '[Потребує ручного повернення к�
 _SQLITE_CART_LOCK = threading.RLock()
 _CENT = Decimal('0.01')
 _CHAT_IDEMPOTENCY_WINDOW_SEC = 600
+_CACHE_ERRORS = (
+    RedisError,
+    OSError,
+    TimeoutError,
+    ValueError,
+    RuntimeError,
+    EOFError,
+    pickle.PickleError,
+)
+
+
+def _safe_cache_get(key: str) -> Any:
+    try:
+        return cache.get(key)
+    except _CACHE_ERRORS as exc:
+        logger.warning('Cache get failed for key %s: %s', key, exc)
+        return None
+
+
+def _safe_cache_set(key: str, value: Any, *, timeout: int) -> bool:
+    try:
+        cache.set(key, value, timeout=timeout)
+        return True
+    except _CACHE_ERRORS as exc:
+        logger.warning('Cache set failed for key %s: %s', key, exc)
+        return False
 
 
 def quantize_money(value: Decimal | int | str) -> Decimal:
@@ -494,6 +523,8 @@ class CartService:
         option_id: int | None = None,
         option_ids: list[int] | None = None,
         selected_options: list[dict[str, Any]] | None = None,
+        *,
+        preloaded_options: dict[int, DishOption] | None = None,
     ) -> list[dict[str, Any]]:
         collected_ids: list[int] = []
 
@@ -535,9 +566,16 @@ class CartService:
         if not unique_ids:
             return []
 
-        matched = list(
-            DishOption.objects.filter(dish=dish, id__in=unique_ids).order_by('id')
-        )
+        if preloaded_options is not None:
+            matched = [
+                preloaded_options[opt_id]
+                for opt_id in unique_ids
+                if opt_id in preloaded_options
+            ]
+        else:
+            matched = list(
+                DishOption.objects.filter(dish=dish, id__in=unique_ids).order_by('id')
+            )
         if len(matched) != len(unique_ids):
             raise InvalidOptionError('Обрана опція недоступна для цієї страви.')
 
@@ -674,23 +712,29 @@ class CartService:
         if not cart:
             return None
 
-        item = cart.items.filter(id=item_id).first()
-        if not item:
-            return None
+        with _sqlite_cart_guard(), transaction.atomic():
+            locked_cart = Cart.objects.select_for_update().filter(id=cart.id).first()
+            if locked_cart is None:
+                cls._invalidate_cart_cache(request)
+                return None
 
-        cls._invalidate_cart_cache(request)
-        if quantity <= 0:
-            item.delete()
-            if not cart.items.exists():
-                from support.memory import reset_upsell_cycle_for_request
+            item = locked_cart.items.select_for_update().filter(id=item_id).first()
+            if not item:
+                return None
 
-                reset_upsell_cycle_for_request(request)
-            return None
+            cls._invalidate_cart_cache(request)
+            if quantity <= 0:
+                item.delete()
+                if not locked_cart.items.exists():
+                    from support.memory import reset_upsell_cycle_for_request
 
-        quantity = min(quantity, 99)
-        item.quantity = quantity
-        item.save(update_fields=['quantity', 'updated_at'])
-        return item
+                    reset_upsell_cycle_for_request(request)
+                return None
+
+            quantity = min(quantity, 99)
+            item.quantity = quantity
+            item.save(update_fields=['quantity', 'updated_at'])
+            return item
 
     @classmethod
     def remove_item(cls, request: HttpRequest, item_id: int) -> bool:
@@ -698,26 +742,36 @@ class CartService:
         if not cart:
             return False
 
-        item = cart.items.filter(id=item_id).first()
-        if item:
+        with _sqlite_cart_guard(), transaction.atomic():
+            locked_cart = Cart.objects.select_for_update().filter(id=cart.id).first()
+            if locked_cart is None:
+                cls._invalidate_cart_cache(request)
+                return False
+
+            item = locked_cart.items.select_for_update().filter(id=item_id).first()
+            if not item:
+                return False
+
             cls._invalidate_cart_cache(request)
             item.delete()
-            if not cart.items.exists():
+            if not locked_cart.items.exists():
                 from support.memory import reset_upsell_cycle_for_request
 
                 reset_upsell_cycle_for_request(request)
             return True
-        return False
 
     @classmethod
     def clear_cart(cls, request: HttpRequest) -> None:
-        cart = cls.get_cart(request)
-        if cart:
-            cls._invalidate_cart_cache(request)
-            cart.items.all().delete()
         from support.memory import reset_upsell_cycle_for_request
 
-        reset_upsell_cycle_for_request(request)
+        cart = cls.get_cart(request)
+        with _sqlite_cart_guard(), transaction.atomic():
+            if cart is not None:
+                locked_cart = Cart.objects.select_for_update().filter(id=cart.id).first()
+                if locked_cart is not None:
+                    locked_cart.items.all().delete()
+                cls._invalidate_cart_cache(request)
+            reset_upsell_cycle_for_request(request)
 
     @classmethod
     def merge_guest_cart(cls, request: HttpRequest, user: Any) -> None:
@@ -778,33 +832,59 @@ class CartService:
                 except IntegrityError:
                     user_cart = Cart.objects.select_for_update().get(user=user)
 
-            for guest_item in list(guest_cart.items.select_related('dish').all()):
-                guest_options = guest_item.selected_options or []
-                if guest_options:
-                    try:
-                        guest_options = cls._canonicalize_options_for_dish(
-                            guest_item.dish,
-                            selected_options=guest_options,
-                        )
-                    except InvalidOptionError:
-                        guest_options = list(guest_options) if isinstance(guest_options, list) else []
+            guest_items = list(guest_cart.items.select_related('dish').all())
+            if guest_items:
+                dish_ids = {
+                    item.dish_id
+                    for item in guest_items
+                    if item.dish_id is not None and item.selected_options
+                }
+                options_by_dish: dict[int, dict[int, DishOption]] = {}
+                if dish_ids:
+                    for opt in DishOption.objects.filter(dish_id__in=dish_ids).order_by('id'):
+                        options_by_dish.setdefault(opt.dish_id, {})[opt.id] = opt
 
-                guest_sig = cls._extract_option_ids(guest_options)
-                matched = False
-                for user_item in user_cart.items.filter(dish=guest_item.dish):
-                    if cls._items_options_match(user_item.selected_options, guest_options, guest_sig):
-                        user_item.quantity = min(99, user_item.quantity + guest_item.quantity)
-                        user_item.save(update_fields=['quantity', 'updated_at'])
-                        matched = True
-                        break
-
-                if not matched:
-                    guest_item.cart = user_cart
-                    guest_item.quantity = min(99, guest_item.quantity)
-                    guest_item.selected_options = guest_options
-                    guest_item.save(
-                        update_fields=['cart', 'quantity', 'selected_options', 'updated_at']
+                user_items_by_dish: dict[int, list[CartItem]] = {}
+                for existing_user_item in user_cart.items.select_for_update().all():
+                    user_items_by_dish.setdefault(existing_user_item.dish_id, []).append(
+                        existing_user_item
                     )
+
+                for guest_item in guest_items:
+                    guest_options = guest_item.selected_options or []
+                    if guest_options:
+                        try:
+                            guest_options = cls._canonicalize_options_for_dish(
+                                guest_item.dish,
+                                selected_options=guest_options,
+                                preloaded_options=options_by_dish.get(guest_item.dish_id, {}),
+                            )
+                        except InvalidOptionError:
+                            guest_options = (
+                                list(guest_options) if isinstance(guest_options, list) else []
+                            )
+
+                    guest_sig = cls._extract_option_ids(guest_options)
+                    matched = False
+                    for user_item in user_items_by_dish.get(guest_item.dish_id, ()):
+                        if cls._items_options_match(
+                            user_item.selected_options,
+                            guest_options,
+                            guest_sig,
+                        ):
+                            user_item.quantity = min(99, user_item.quantity + guest_item.quantity)
+                            user_item.save(update_fields=['quantity', 'updated_at'])
+                            matched = True
+                            break
+
+                    if not matched:
+                        guest_item.cart = user_cart
+                        guest_item.quantity = min(99, guest_item.quantity)
+                        guest_item.selected_options = guest_options
+                        guest_item.save(
+                            update_fields=['cart', 'quantity', 'selected_options', 'updated_at']
+                        )
+                        user_items_by_dish.setdefault(guest_item.dish_id, []).append(guest_item)
 
             guest_cart.delete()
             if session is not None and hasattr(session, 'pop'):
@@ -1690,28 +1770,27 @@ class OrderService:
         order: Order,
         request: HttpRequest | None,
     ) -> str:
-        from django.core.cache import cache
-
         if not order.is_online_payment:
             return ''
         if order.payment_status == PaymentStatus.PAID or order.status != OrderStatus.PENDING:
             return ''
 
         cache_key = f'orders:stripe_checkout_url:{order.pk}'
-        cached_url = cache.get(cache_key)
+        cached_url = _safe_cache_get(cache_key)
         if isinstance(cached_url, str) and cached_url.strip():
             return cached_url.strip()
 
         try:
             stripe_session = StripeService.create_checkout_session(order, request=request)
             payment_url = str(_get_val(stripe_session, 'url') or '').strip()
-            if payment_url:
-                cache.set(cache_key, payment_url, timeout=1800)
-            return payment_url
         except (Order.DoesNotExist, stripe.StripeError, ValueError, OSError, TimeoutError) as exc:
             raise StripeCheckoutError(
                 'Не вдалося створити платіжну сесію Stripe. Спробуйте ще раз або оберіть оплату курʼєру.'
             ) from exc
+
+        if payment_url:
+            _safe_cache_set(cache_key, payment_url, timeout=1800)
+        return payment_url
 
     @classmethod
     def create_order_from_chat(
@@ -1727,7 +1806,6 @@ class OrderService:
         notes: str = '',
         chat_idempotency_key: str = '',
     ) -> ChatOrderResult:
-        from django.core.cache import cache
         from menu.selectors import get_active_promotions
         from support.memory import (
             reset_upsell_cycle_for_owner,
@@ -1797,7 +1875,7 @@ class OrderService:
         with _sqlite_support_guard(), _sqlite_cart_guard(), transaction.atomic():
             if explicit_key:
                 candidate = (
-                    Order.objects.select_for_update()
+                    Order.objects.select_for_update(of=('self',))
                     .select_related('applied_promotion')
                     .filter(chat_idempotency_key=explicit_key)
                     .first()
@@ -1831,7 +1909,7 @@ class OrderService:
                 if not all_items:
                     if session is not None and getattr(session, 'pk', None) is not None:
                         recent_same = (
-                            Order.objects.select_for_update()
+                            Order.objects.select_for_update(of=('self',))
                             .select_related('applied_promotion')
                             .filter(
                                 source_chat_session=session,
@@ -1889,7 +1967,7 @@ class OrderService:
                             now=now,
                         )
                         dup_candidate = (
-                            Order.objects.select_for_update()
+                            Order.objects.select_for_update(of=('self',))
                             .select_related('applied_promotion')
                             .filter(chat_idempotency_key=computed_key)
                             .first()
@@ -1954,7 +2032,7 @@ class OrderService:
                                     )
                             except IntegrityError:
                                 raced = (
-                                    Order.objects.select_for_update()
+                                    Order.objects.select_for_update(of=('self',))
                                     .select_related('applied_promotion')
                                     .filter(chat_idempotency_key=computed_key)
                                     .first()
@@ -2059,7 +2137,7 @@ class OrderService:
                     'Кошик збережено — спробуйте ще раз або оберіть оплату курʼєру.'
                 ) from exc
 
-            cache.set(
+            _safe_cache_set(
                 f'orders:stripe_checkout_url:{created_order.pk}',
                 payment_url,
                 timeout=1800,
