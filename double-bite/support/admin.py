@@ -1,9 +1,12 @@
 import json
 import logging
+from typing import Any
 
 from config.transactions import schedule_on_commit
 from django.contrib import admin
 from django.db import transaction
+from django.db.models import QuerySet
+from django.http import HttpRequest
 from django.urls import reverse
 from django.utils import timezone
 from django.utils.html import format_html
@@ -137,7 +140,13 @@ class SupportTicketAdmin(admin.ModelAdmin):
         url = reverse('support:desk_session', args=[obj.session_id])
         return format_html('<a href="{}">Відкрити чат у пульті</a>', url)
 
-    def save_model(self, request, obj, form, change):
+    def save_model(
+        self,
+        request: HttpRequest,
+        obj: SupportTicket,
+        form: Any,
+        change: bool,
+    ) -> None:
         before_state = None
         if change and obj.pk:
             prev = SupportTicket.objects.filter(pk=obj.pk).first()
@@ -170,7 +179,11 @@ class SupportTicketAdmin(admin.ModelAdmin):
             )
 
     @admin.action(description='Перевести обрані тікети в статус "В обробці"')
-    def mark_in_progress(self, request, queryset):
+    def mark_in_progress(
+        self,
+        request: HttpRequest | None,
+        queryset: QuerySet[SupportTicket],
+    ) -> None:
         targets = list(queryset.values('id', 'status'))
         queryset.update(status=TicketStatus.IN_PROGRESS)
         for row in targets:
@@ -186,7 +199,11 @@ class SupportTicketAdmin(admin.ModelAdmin):
                 )
 
     @admin.action(description='Позначити обрані тікети як "Вирішено"')
-    def mark_resolved(self, request, queryset):
+    def mark_resolved(
+        self,
+        request: HttpRequest | None,
+        queryset: QuerySet[SupportTicket],
+    ) -> None:
         now = timezone.now()
         with _sqlite_support_guard(), transaction.atomic():
             ticket_rows = list(queryset.values_list('pk', 'session_id'))
@@ -307,7 +324,13 @@ class FAQKnowledgeAdmin(admin.ModelAdmin):
     def has_embedding(self, obj: FAQKnowledge) -> bool:
         return obj.embedding is not None
 
-    def save_model(self, request, obj, form, change):
+    def save_model(
+        self,
+        request: HttpRequest,
+        obj: FAQKnowledge,
+        form: Any,
+        change: bool,
+    ) -> None:
         if not change:
             should_refresh = True
         else:
@@ -321,16 +344,24 @@ class FAQKnowledgeAdmin(admin.ModelAdmin):
         if should_refresh and obj.pk:
             schedule_on_commit(refresh_faq_embedding, obj.pk)
 
-    def delete_model(self, request, obj):
+    def delete_model(self, request: HttpRequest, obj: FAQKnowledge) -> None:
         with staff_audit_context(request=request):
             super().delete_model(request, obj)
 
-    def delete_queryset(self, request, queryset):
+    def delete_queryset(
+        self,
+        request: HttpRequest,
+        queryset: QuerySet[FAQKnowledge],
+    ) -> None:
         with staff_audit_context(request=request):
             super().delete_queryset(request, queryset)
 
     @admin.action(description='Перебудувати векторні ембедінги обраних записів FAQ')
-    def rebuild_embeddings_action(self, request, queryset):
+    def rebuild_embeddings_action(
+        self,
+        request: HttpRequest | None,
+        queryset: QuerySet[FAQKnowledge],
+    ) -> None:
         faqs = list(queryset.order_by('id'))
         if not faqs:
             return
@@ -494,13 +525,21 @@ class AITurnAuditLogAdmin(admin.ModelAdmin):
     def formatted_safety_flags(self, obj: AITurnAuditLog) -> str:
         return _format_pre_json(obj.safety_flags)
 
-    def has_add_permission(self, request) -> bool:
+    def has_add_permission(self, request: HttpRequest) -> bool:
         return False
 
-    def has_change_permission(self, request, obj=None) -> bool:
+    def has_change_permission(
+        self,
+        request: HttpRequest,
+        obj: Any = None,
+    ) -> bool:
         return False
 
-    def has_delete_permission(self, request, obj=None) -> bool:
+    def has_delete_permission(
+        self,
+        request: HttpRequest,
+        obj: Any = None,
+    ) -> bool:
         return False
 
 
@@ -550,11 +589,19 @@ class StaffAuditLogAdmin(admin.ModelAdmin):
     def formatted_after_state(self, obj: StaffAuditLog) -> str:
         return _format_pre_json(obj.after_state)
 
-    def has_add_permission(self, request) -> bool:
+    def has_add_permission(self, request: HttpRequest) -> bool:
         return False
 
-    def has_change_permission(self, request, obj=None) -> bool:
+    def has_change_permission(
+        self,
+        request: HttpRequest,
+        obj: Any = None,
+    ) -> bool:
         return False
 
-    def has_delete_permission(self, request, obj=None) -> bool:
+    def has_delete_permission(
+        self,
+        request: HttpRequest,
+        obj: Any = None,
+    ) -> bool:
         return False

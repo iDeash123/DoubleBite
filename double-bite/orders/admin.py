@@ -1,6 +1,9 @@
+from typing import Any
+
 from django.contrib import admin
-from django.db.models import Q, Value
+from django.db.models import Q, QuerySet, Value
 from django.db.models.functions import Replace
+from django.http import HttpRequest
 from django.urls import reverse
 from django.utils.html import format_html
 from support.audit import record_staff_audit
@@ -26,7 +29,7 @@ class OrderItemInline(admin.TabularInline):
     readonly_fields = ('dish_title', 'price', 'quantity', 'total_price', 'selected_options')
     can_delete = False
 
-    def has_add_permission(self, request, obj=None) -> bool:
+    def has_add_permission(self, request: HttpRequest, obj: Any = None) -> bool:
         return False
 
 
@@ -97,7 +100,12 @@ class OrderAdmin(admin.ModelAdmin):
             url,
         )
 
-    def get_search_results(self, request, queryset, search_term):
+    def get_search_results(
+        self,
+        request: HttpRequest,
+        queryset: QuerySet[Order],
+        search_term: str,
+    ) -> tuple[QuerySet[Order], bool]:
         base_qs, may_have_duplicates = super().get_search_results(
             request,
             queryset,
@@ -130,7 +138,12 @@ class OrderAdmin(admin.ModelAdmin):
         )
         return combined, may_have_duplicates
 
-    def _apply_transition(self, request, queryset, target_status):
+    def _apply_transition(
+        self,
+        request: HttpRequest | None,
+        queryset: QuerySet[Order],
+        target_status: str,
+    ) -> None:
         success_count = 0
         error_count = 0
         for order in queryset:
@@ -171,23 +184,43 @@ class OrderAdmin(admin.ModelAdmin):
                 )
 
     @admin.action(description='Перевести у статус: Оплачено')
-    def action_mark_paid(self, request, queryset):
+    def action_mark_paid(
+        self,
+        request: HttpRequest | None,
+        queryset: QuerySet[Order],
+    ) -> None:
         self._apply_transition(request, queryset, OrderStatus.PAID)
 
     @admin.action(description='Перевести у статус: Готується')
-    def action_mark_preparing(self, request, queryset):
+    def action_mark_preparing(
+        self,
+        request: HttpRequest | None,
+        queryset: QuerySet[Order],
+    ) -> None:
         self._apply_transition(request, queryset, OrderStatus.PREPARING)
 
     @admin.action(description='Перевести у статус: В дорозі')
-    def action_mark_on_way(self, request, queryset):
+    def action_mark_on_way(
+        self,
+        request: HttpRequest | None,
+        queryset: QuerySet[Order],
+    ) -> None:
         self._apply_transition(request, queryset, OrderStatus.ON_WAY)
 
     @admin.action(description='Перевести у статус: Доставлено')
-    def action_mark_delivered(self, request, queryset):
+    def action_mark_delivered(
+        self,
+        request: HttpRequest | None,
+        queryset: QuerySet[Order],
+    ) -> None:
         self._apply_transition(request, queryset, OrderStatus.DELIVERED)
 
     @admin.action(description='Перевести у статус: Скасовано')
-    def action_mark_cancelled(self, request, queryset):
+    def action_mark_cancelled(
+        self,
+        request: HttpRequest | None,
+        queryset: QuerySet[Order],
+    ) -> None:
         success_count = 0
         error_count = 0
         manual_refund_orders = []
@@ -259,7 +292,7 @@ class CartAdmin(admin.ModelAdmin):
     readonly_fields = ('created_at', 'updated_at')
     inlines = (CartItemInline,)
 
-    def get_queryset(self, request):
+    def get_queryset(self, request: HttpRequest) -> QuerySet[Cart]:
         return (
             super()
             .get_queryset(request)

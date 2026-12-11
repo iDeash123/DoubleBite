@@ -1,8 +1,11 @@
 import logging
 from datetime import UTC, datetime
+from typing import Any
 
 from config.transactions import schedule_on_commit
 from django.contrib import admin
+from django.db.models import QuerySet
+from django.http import HttpRequest
 from django.utils import timezone
 from support.audit import record_staff_audit, staff_audit_context
 from support.cache import invalidate_static_ai_prefix
@@ -133,7 +136,13 @@ class DishAdmin(admin.ModelAdmin):
     )
     inlines = [DishOptionInline]
 
-    def save_model(self, request, obj, form, change):
+    def save_model(
+        self,
+        request: HttpRequest,
+        obj: Dish,
+        form: Any,
+        change: bool,
+    ) -> None:
         if not change:
             should_refresh = True
         else:
@@ -147,16 +156,24 @@ class DishAdmin(admin.ModelAdmin):
         if should_refresh and obj.pk:
             schedule_on_commit(refresh_dish_embedding, obj.pk)
 
-    def delete_model(self, request, obj):
+    def delete_model(self, request: HttpRequest, obj: Dish) -> None:
         with staff_audit_context(request=request):
             super().delete_model(request, obj)
 
-    def delete_queryset(self, request, queryset):
+    def delete_queryset(
+        self,
+        request: HttpRequest,
+        queryset: QuerySet[Dish],
+    ) -> None:
         with staff_audit_context(request=request):
             super().delete_queryset(request, queryset)
 
     @admin.action(description='Перебудувати векторні ембедінги обраних страв')
-    def rebuild_embeddings_action(self, request, queryset):
+    def rebuild_embeddings_action(
+        self,
+        request: HttpRequest | None,
+        queryset: QuerySet[Dish],
+    ) -> None:
         dishes = list(queryset.select_related('category').order_by('id'))
         if not dishes:
             return
@@ -211,7 +228,11 @@ class DishAdmin(admin.ModelAdmin):
                 )
 
     @admin.action(description='Повернути обрані страви в наявність')
-    def mark_available_action(self, request, queryset):
+    def mark_available_action(
+        self,
+        request: HttpRequest | None,
+        queryset: QuerySet[Dish],
+    ) -> None:
         targets = list(queryset.values('id', 'title', 'is_available'))
         updated = queryset.update(is_available=True)
         if updated:
@@ -231,7 +252,11 @@ class DishAdmin(admin.ModelAdmin):
             self.message_user(request, f'Повернуто в наявність {updated} страв.')
 
     @admin.action(description='Додати обрані страви до стоп-листа')
-    def mark_unavailable_action(self, request, queryset):
+    def mark_unavailable_action(
+        self,
+        request: HttpRequest | None,
+        queryset: QuerySet[Dish],
+    ) -> None:
         targets = list(queryset.values('id', 'title', 'is_available'))
         updated = queryset.update(is_available=False)
         if updated:
@@ -294,20 +319,34 @@ class PromotionAdmin(admin.ModelAdmin):
             return False
         return True
 
-    def save_model(self, request, obj, form, change):
+    def save_model(
+        self,
+        request: HttpRequest,
+        obj: Promotion,
+        form: Any,
+        change: bool,
+    ) -> None:
         with staff_audit_context(request=request):
             super().save_model(request, obj, form, change)
 
-    def delete_model(self, request, obj):
+    def delete_model(self, request: HttpRequest, obj: Promotion) -> None:
         with staff_audit_context(request=request):
             super().delete_model(request, obj)
 
-    def delete_queryset(self, request, queryset):
+    def delete_queryset(
+        self,
+        request: HttpRequest,
+        queryset: QuerySet[Promotion],
+    ) -> None:
         with staff_audit_context(request=request):
             super().delete_queryset(request, queryset)
 
     @admin.action(description='Активувати обрані акції')
-    def activate_promotions_action(self, request, queryset):
+    def activate_promotions_action(
+        self,
+        request: HttpRequest | None,
+        queryset: QuerySet[Promotion],
+    ) -> None:
         targets = list(queryset.values('id', 'title', 'is_active'))
         updated = queryset.update(is_active=True)
         if updated:
@@ -327,7 +366,11 @@ class PromotionAdmin(admin.ModelAdmin):
             self.message_user(request, f'Активовано {updated} акцій.')
 
     @admin.action(description='Деактивувати обрані акції')
-    def deactivate_promotions_action(self, request, queryset):
+    def deactivate_promotions_action(
+        self,
+        request: HttpRequest | None,
+        queryset: QuerySet[Promotion],
+    ) -> None:
         targets = list(queryset.values('id', 'title', 'is_active'))
         updated = queryset.update(is_active=False)
         if updated:
