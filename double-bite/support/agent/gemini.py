@@ -1,7 +1,8 @@
 import json
 import logging
+import pickle
 import re
-from collections.abc import Sequence
+from collections.abc import AsyncIterator, Sequence
 from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import Any
@@ -13,8 +14,20 @@ from config.constants import (
 )
 from django.conf import settings
 from django.core.cache import cache
+from redis.exceptions import RedisError
 
 logger = logging.getLogger('support')
+
+_CIRCUIT_BREAKER_CACHE_ERRORS = (
+    RedisError,
+    OSError,
+    TimeoutError,
+    ValueError,
+    TypeError,
+    RuntimeError,
+    EOFError,
+    pickle.PickleError,
+)
 
 GEMINI_OPENAI_BASE_URL = 'https://generativelanguage.googleapis.com/v1beta/openai'
 DEFAULT_IMAGE_ONLY_PROMPT = (
@@ -199,7 +212,7 @@ class GeminiCircuitBreaker:
             if raw is None or isinstance(raw, bool):
                 return 0
             return max(0, int(raw))
-        except Exception as exc:  # noqa: BLE001
+        except _CIRCUIT_BREAKER_CACHE_ERRORS as exc:
             logger.warning('Circuit breaker cache read failed: %s', exc)
             return 0
 
@@ -215,7 +228,7 @@ class GeminiCircuitBreaker:
             if failures >= cls.get_threshold():
                 return CB_STATE_HALF_OPEN
             return CB_STATE_CLOSED
-        except Exception as exc:  # noqa: BLE001
+        except _CIRCUIT_BREAKER_CACHE_ERRORS as exc:
             logger.warning('Circuit breaker state read failed: %s', exc)
             return CB_STATE_CLOSED
 
@@ -228,7 +241,7 @@ class GeminiCircuitBreaker:
         try:
             cache.delete(CIRCUIT_BREAKER_FAILURES_KEY)
             cache.delete(CIRCUIT_BREAKER_STATE_KEY)
-        except Exception as exc:  # noqa: BLE001
+        except _CIRCUIT_BREAKER_CACHE_ERRORS as exc:
             logger.warning('Circuit breaker reset on success failed: %s', exc)
 
     @classmethod
@@ -247,7 +260,7 @@ class GeminiCircuitBreaker:
                 cache.set(CIRCUIT_BREAKER_STATE_KEY, CB_STATE_OPEN, timeout=cooldown)
                 return CB_STATE_OPEN
             return CB_STATE_CLOSED
-        except Exception as exc:  # noqa: BLE001
+        except _CIRCUIT_BREAKER_CACHE_ERRORS as exc:
             logger.warning('Circuit breaker record_failure failed: %s', exc)
             return CB_STATE_CLOSED
 
@@ -340,13 +353,13 @@ def _to_ns(value: Any) -> Any:
 
 
 class _GeminiStream:
-    def __init__(self, response: httpx.Response):
+    def __init__(self, response: httpx.Response) -> None:
         self._response = response
 
-    def __aiter__(self):
+    def __aiter__(self) -> AsyncIterator[SimpleNamespace]:
         return self._iterate()
 
-    async def _iterate(self):
+    async def _iterate(self) -> AsyncIterator[SimpleNamespace]:
         async for line in self._response.aiter_lines():
             line = line.strip()
             if not line.startswith('data:'):
@@ -367,7 +380,7 @@ class _GeminiStream:
 
 
 class _GeminiChat:
-    def __init__(self, client: httpx.AsyncClient, api_key: str):
+    def __init__(self, client: httpx.AsyncClient, api_key: str) -> None:
         self._client = client
         self._api_key = api_key
 
@@ -465,7 +478,7 @@ class _GeminiChat:
 
 
 class GeminiClient:
-    def __init__(self, api_key: str, timeout_ms: int = 30000):
+    def __init__(self, api_key: str, timeout_ms: int = 30000) -> None:
         self._api_key = api_key
         self._http = httpx.AsyncClient(timeout=timeout_ms / 1000)
         self.chat = _GeminiChat(self._http, api_key)
@@ -473,5 +486,5 @@ class GeminiClient:
     async def __aenter__(self) -> 'GeminiClient':
         return self
 
-    async def __aexit__(self, *exc_info) -> None:
+    async def __aexit__(self, *exc_info: Any) -> None:
         await self._http.aclose()
