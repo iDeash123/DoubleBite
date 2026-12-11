@@ -190,9 +190,9 @@
               Керувати →
             </a>
           </div>
-          {% if user.socialaccount_set.all %}
+          {% if social_accounts %}
             <ul class="space-y-2">
-              {% for social_account in user.socialaccount_set.all %}
+              {% for social_account in social_accounts %}
                 <li class="px-3.5 py-2.5 rounded-lg bg-db-paper border border-db-linen flex items-center justify-between gap-2 font-sans text-sm">
                   <span class="font-medium text-db-text capitalize">{{ social_account.provider }}</span>
                   <span class="text-db-muted break-all text-xs">
