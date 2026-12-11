@@ -284,13 +284,6 @@ def format_telegram_topic_name(ticket: SupportTicket) -> str:
     return raw_name[: TELEGRAM_TOPIC_NAME_LIMIT - 1].rstrip() + '…'
 
 
-def _truncate_text(text: str, limit: int) -> str:
-    cleaned = str(text or '').strip()
-    if len(cleaned) <= limit:
-        return cleaned
-    return cleaned[: limit - 1].rstrip() + '…'
-
-
 def _escape_truncated(raw_text: str, max_escaped_len: int) -> str:
     if max_escaped_len <= 0:
         return ''
