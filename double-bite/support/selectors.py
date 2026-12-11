@@ -1,14 +1,25 @@
 import json
+import logging
+import re
+import secrets
 import uuid
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
+from zoneinfo import ZoneInfo
 
+from django.conf import settings
+from django.core.exceptions import SynchronousOnlyOperation
+from django.db import DatabaseError
 from django.db.models import Count, F, Max, OuterRef, Q, Subquery, Value
 from django.db.models.functions import Coalesce, Concat, Replace
+from django.http import HttpRequest
+from django.urls import reverse
 from django.utils import timezone
 from orders.codes import normalize_order_code, strip_order_code_separators
-from orders.models import Cart, Order
+from orders.middleware import get_guest_token, get_pre_login_guest_token
+from orders.models import Cart, Order, OrderStatus
+from orders.selectors import find_order_by_code
 from orders.services import CartService, CartSummary
 
 from support.media import serialize_message_attachments
@@ -17,6 +28,7 @@ from support.models import (
     ChatMessage,
     ChatSession,
     ChatSessionStatus,
+    FAQKnowledge,
     MessageRole,
     MessageSource,
     StaffAuditDomain,
@@ -24,7 +36,37 @@ from support.models import (
     SupportTicket,
     TicketStatus,
 )
-from support.services import get_operator_display_name
+from support.services.working_hours import (
+    _get_authenticated_user,
+    _get_candidate_guest_tokens,
+    get_operator_display_name,
+)
+
+logger = logging.getLogger('support')
+
+_APOSTROPHES_RE = re.compile(r'[’ʼ`]')
+_WORD_RE = re.compile(r"[0-9a-zа-яіїєґёъыэ']+")
+_FAQ_STOPWORDS = frozenset({
+    'яка', 'які', 'який', 'яке', 'що', 'як', 'чи', 'де', 'коли', 'скільки',
+    'хто', 'чому', 'куди', 'звідки', 'ви', 'вас', 'вам', 'ваші', 'ваша', 'ваше',
+    'ваш', 'на', 'у', 'в', 'з', 'із', 'зі', 'до', 'від', 'за', 'по', 'про',
+    'для', 'при', 'під', 'над', 'без', 'та', 'і', 'й', 'або', 'але', 'не',
+    'це', 'є', 'буде', 'можна', 'треба', 'потрібно', 'скажіть', 'підкажіть',
+    'сколько', 'можно', 'ли', 'как', 'где', 'когда', 'какие', 'какая', 'какой',
+    'что', 'есть', 'или', 'вы', 'ваши', 'can', 'how', 'the', 'and',
+    'for', 'with',
+})
+_UKRAINIAN_SUFFIXES = (
+    'енням', 'енню', 'ення', 'анням', 'анню', 'ання',
+    'ості', 'істю', 'ість',
+    'ами', 'ями', 'ою', 'ею', 'єю',
+    'ої', 'ій', 'ий', 'их', 'им', 'ый', 'ая', 'ое', 'ые', 'ых', 'ым',
+    'ом', 'ем', 'єм', 'ов',
+    'ів', 'їв', 'ей', 'ень', 'ань',
+    'ах', 'ях', 'ам', 'ям',
+    'єте', 'ємо', 'ють', 'уть', 'ати', 'яти', 'ити', 'іти', 'ать', 'ить',
+    'а', 'я', 'у', 'ю', 'и', 'і', 'ї', 'о', 'е', 'є', 'ы',
+)
 
 DESK_TABS = ('waiting', 'in_progress', 'ai', 'resolved')
 _OPEN_TICKET_STATUSES = (TicketStatus.OPEN, TicketStatus.IN_PROGRESS)
@@ -1193,3 +1235,301 @@ def get_logs_page_data(params: Any) -> dict[str, Any]:
         'available_models': available_models,
         'available_domains': available_domains,
     }
+
+
+def _normalize_text(text: str) -> str:
+    return _APOSTROPHES_RE.sub("'", text.casefold())
+
+
+def _ukrainian_stem(word: str) -> str:
+    try:
+        from support.vector_search import stem_faq_token
+
+        return stem_faq_token(word)
+    except ImportError:
+        if len(word) < 4:
+            return word
+        for suffix in _UKRAINIAN_SUFFIXES:
+            if word.endswith(suffix):
+                stem = word[: -len(suffix)]
+                min_stem_len = 4 if len(suffix) == 1 and len(word) >= 5 else 3
+                if len(stem) >= min_stem_len:
+                    return stem
+        return word
+
+
+def _tokenize_with_stems(text: str) -> tuple[set[str], set[str]]:
+    tokens = set(_WORD_RE.findall(_normalize_text(text)))
+    stems = {_ukrainian_stem(tok) for tok in tokens}
+    return tokens, stems
+
+
+def _extract_query_keywords(normalized_query: str) -> list[tuple[str, str]]:
+    raw_tokens = _WORD_RE.findall(normalized_query)
+    if not raw_tokens:
+        return []
+    seen: set[str] = set()
+    filtered: list[str] = []
+    for tok in raw_tokens:
+        if tok in seen:
+            continue
+        if len(tok) > 2 and tok not in _FAQ_STOPWORDS:
+            seen.add(tok)
+            filtered.append(tok)
+    if not filtered:
+        for tok in raw_tokens:
+            if tok not in seen and tok not in _FAQ_STOPWORDS:
+                seen.add(tok)
+                filtered.append(tok)
+    if not filtered:
+        for tok in raw_tokens:
+            if tok not in seen:
+                seen.add(tok)
+                filtered.append(tok)
+    return [(tok, _ukrainian_stem(tok)) for tok in filtered]
+
+
+def _score_faq(
+    faq: FAQKnowledge,
+    query_cf: str,
+    keywords: list[tuple[str, str]],
+) -> int:
+    q_cf = _normalize_text(faq.question)
+    a_cf = _normalize_text(faq.answer)
+    c_cf = _normalize_text(faq.category)
+
+    q_tokens, q_stems = _tokenize_with_stems(faq.question)
+    a_tokens, a_stems = _tokenize_with_stems(faq.answer)
+    c_tokens, c_stems = _tokenize_with_stems(faq.category)
+
+    score = 0
+    if len(query_cf) >= 3:
+        if query_cf in q_cf:
+            score += 20
+        if query_cf in a_cf:
+            score += 10
+        if query_cf in c_cf:
+            score += 8
+
+    matched_keywords = 0
+    for kw, kw_stem in keywords:
+        kw_matched = False
+
+        if kw in q_tokens or (len(kw) >= 4 and kw in q_cf):
+            score += 6
+            kw_matched = True
+        elif kw_stem in q_stems or (
+            len(kw_stem) >= 4 and any(t.startswith(kw_stem) for t in q_tokens)
+        ):
+            score += 4
+            kw_matched = True
+
+        if kw in c_tokens or (len(kw) >= 4 and kw in c_cf):
+            score += 4
+            kw_matched = True
+        elif kw_stem in c_stems or (
+            len(kw_stem) >= 4 and any(t.startswith(kw_stem) for t in c_tokens)
+        ):
+            score += 2
+            kw_matched = True
+
+        if kw in a_tokens or (len(kw) >= 4 and kw in a_cf):
+            score += 3
+            kw_matched = True
+        elif kw_stem in a_stems or (
+            len(kw_stem) >= 4 and any(t.startswith(kw_stem) for t in a_tokens)
+        ):
+            score += 2
+            kw_matched = True
+
+        if kw_matched:
+            matched_keywords += 1
+
+    if matched_keywords > 0:
+        score += matched_keywords * 4
+        if len(keywords) > 1 and matched_keywords == len(keywords):
+            score += 5
+
+    return score
+
+
+def format_order_delivery_info(order: Order) -> tuple[str | None, str]:
+    tz_name = getattr(settings, 'TIME_ZONE', 'Europe/Kyiv') or 'Europe/Kyiv'
+    tz = ZoneInfo(tz_name)
+
+    def _to_kyiv_str(dt: datetime | None) -> str:
+        if dt is None:
+            return ''
+        local_dt = dt.replace(tzinfo=tz) if timezone.is_naive(dt) else dt.astimezone(tz)
+        return local_dt.strftime('%d.%m.%Y о %H:%M (Київ)')
+
+    if order.status == OrderStatus.DELIVERED:
+        effective_dt = order.delivered_at or order.updated_at or order.created_at
+        delivered_str = _to_kyiv_str(effective_dt)
+        return delivered_str, f'Доставлено: {delivered_str}'
+
+    created_str = _to_kyiv_str(order.created_at)
+    status_display = order.get_status_display()
+    eta = int(order.eta_minutes or 30)
+    if created_str:
+        info = f'{status_display} (оформлено {created_str}, орієнтовний час доставки {eta} хв)'
+    else:
+        info = f'{status_display} (орієнтовний час доставки {eta} хв)'
+    return None, info
+
+
+def validate_order_access(order: Order, request: HttpRequest) -> bool:
+    user = _get_authenticated_user(request)
+    if user is not None and order.user_id == user.id:
+        return True
+
+    if order.user_id is None and order.guest_token:
+        guest_token = get_guest_token(request, create=False)
+        if guest_token and secrets.compare_digest(str(order.guest_token), str(guest_token)):
+            return True
+        pre_token = get_pre_login_guest_token(request)
+        if pre_token and secrets.compare_digest(str(order.guest_token), str(pre_token)):
+            return True
+
+    return False
+
+
+def get_latest_order_for_request(
+    request: HttpRequest | None,
+    session: ChatSession | None = None,
+) -> Order | None:
+    user = _get_authenticated_user(request)
+    if user is None and session is not None and session.user_id is not None:
+        user = session.user
+
+    qs = Order.objects.prefetch_related('items').order_by('-created_at', '-id')
+    if user is not None:
+        order = qs.filter(user_id=user.pk).first()
+        if order is not None and (request is None or validate_order_access(order, request)):
+            return order
+
+    candidate_tokens = _get_candidate_guest_tokens(request)
+    if session is not None and session.guest_token:
+        sess_token = session.guest_token.strip()
+        if sess_token and sess_token not in candidate_tokens:
+            candidate_tokens.append(sess_token)
+
+    if candidate_tokens:
+        order = qs.filter(
+            user__isnull=True,
+            guest_token__in=candidate_tokens,
+        ).first()
+        if order is not None and (request is None or validate_order_access(order, request)):
+            return order
+    return None
+
+
+def check_order_status_for_request(
+    request: HttpRequest,
+    order_id: int | str,
+) -> dict[str, Any]:
+    if order_id is None or isinstance(order_id, bool):
+        return {'error': 'Замовлення не знайдено або доступ заборонено'}
+
+    cleaned_id = str(order_id).strip()
+    if not cleaned_id or len(cleaned_id) > 64:
+        return {'error': 'Замовлення не знайдено або доступ заборонено'}
+
+    order = find_order_by_code(
+        cleaned_id,
+        prefetch_items=True,
+        allow_numeric_pk=True,
+    )
+
+    if not order or not validate_order_access(order, request):
+        return {'error': 'Замовлення не знайдено або доступ заборонено'}
+
+    items_summary = [
+        f'{item.dish_title} x {item.quantity}'
+        for item in order.items.all()
+    ]
+
+    from orders.receipts import ReceiptService
+
+    tracking_url = reverse(
+        'orders:tracking',
+        kwargs={'order_number': order.order_number},
+    )
+    receipt_url = ''
+    if ReceiptService.is_receipt_available(order):
+        receipt_url = reverse(
+            'orders:order_receipt_pdf',
+            kwargs={'order_number': order.order_number},
+        )
+        if order.access_token:
+            receipt_url = f'{receipt_url}?t={order.access_token}'
+
+    delivered_at_kyiv, delivery_info = format_order_delivery_info(order)
+    payload: dict[str, Any] = {
+        'order_id': order.id,
+        'order_number': order.order_number,
+        'status': order.status,
+        'status_display': order.get_status_display(),
+        'eta_minutes': order.eta_minutes,
+        'delivery_info': delivery_info,
+        'address': order.delivery_address,
+        'customer_name': order.customer_name,
+        'total_amount': float(order.total_amount),
+        'payment_status': order.get_payment_status_display(),
+        'tracking_url': tracking_url,
+        'created_at': order.created_at.strftime('%d.%m.%Y %H:%M'),
+        'items': items_summary,
+    }
+    if delivered_at_kyiv:
+        payload['delivered_at_kyiv'] = delivered_at_kyiv
+    if receipt_url:
+        payload['receipt_url'] = receipt_url
+    return payload
+
+
+def get_faq_answers(query: str, *, limit: int = 5) -> list[dict[str, Any]]:
+    cleaned_query = str(query or '').strip()
+    if not cleaned_query or limit <= 0:
+        return []
+
+    query_cf = _normalize_text(cleaned_query)
+    keywords = _extract_query_keywords(query_cf)
+    scored: list[tuple[int, FAQKnowledge]] = []
+
+    for faq in FAQKnowledge.objects.filter(is_active=True):
+        score = _score_faq(faq, query_cf, keywords)
+        if score > 0:
+            scored.append((score, faq))
+
+    scored.sort(key=lambda item: (-item[0], item[1].id))
+    lexical_faqs = [faq for _, faq in scored]
+
+    try:
+        from support.vector_search import search_faq_hybrid
+
+        ranked_faqs = search_faq_hybrid(
+            cleaned_query,
+            lexical_ranked=lexical_faqs,
+            limit=limit,
+        )
+    except (
+        ImportError,
+        DatabaseError,
+        SynchronousOnlyOperation,
+        ValueError,
+        TypeError,
+        RuntimeError,
+        OSError,
+    ) as exc:
+        logger.warning('Hybrid FAQ search failed for query %r: %s', cleaned_query, exc)
+        ranked_faqs = lexical_faqs[:limit]
+
+    return [
+        {
+            'id': faq.id,
+            'question': faq.question,
+            'answer': faq.answer,
+            'category': faq.category,
+        }
+        for faq in ranked_faqs[:limit]
+    ]
