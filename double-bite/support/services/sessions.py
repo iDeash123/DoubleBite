@@ -1,5 +1,7 @@
 import uuid
+from collections.abc import Sequence
 from datetime import datetime
+from typing import Any
 
 from config.transactions import schedule_on_commit
 from django.db import IntegrityError, transaction
@@ -8,7 +10,9 @@ from django.utils import timezone
 from orders.middleware import get_guest_token
 from orders.models import Order
 
+from support.media import ValidatedImage, create_chat_attachment
 from support.models import (
+    ChatAttachment,
     ChatMessage,
     ChatSession,
     ChatSessionStatus,
@@ -18,7 +22,12 @@ from support.models import (
     TicketReason,
     TicketStatus,
 )
-from support.realtime import build_message_event_data, build_status_event_data
+from support.realtime import (
+    build_message_event_data,
+    build_status_event_data,
+    sanitize_structured_payload,
+)
+from support.streaming import close_non_atomic_connections
 
 from .exceptions import InvalidSessionStateError
 from .working_hours import (
@@ -744,3 +753,94 @@ class ChatSessionService:
                 session_uuid=locked_session.session_uuid,
             )
             return ticket
+
+    @staticmethod
+    def save_chat_message(
+        session_uuid: Any,
+        role: str,
+        content: str,
+        source: str | None = None,
+        attachments: Sequence[ValidatedImage] | None = None,
+        structured_payload: dict[str, Any] | None = None,
+        *,
+        skip_if_operator_taken: bool = False,
+    ) -> ChatMessage | None:
+        close_non_atomic_connections()
+        validated_images = list(attachments or ())
+        clean_payload = sanitize_structured_payload(structured_payload)
+        with _sqlite_support_guard(), transaction.atomic():
+            session = (
+                ChatSession.objects.select_for_update(of=('self',))
+                .select_related('user')
+                .get(session_uuid=session_uuid)
+            )
+            if skip_if_operator_taken and role == MessageRole.ASSISTANT:
+                if (
+                    session.status == ChatSessionStatus.RESOLVED
+                    or session.assigned_operator_id is not None
+                    or session.tickets.filter(status=TicketStatus.IN_PROGRESS).exists()
+                ):
+                    return None
+            resolved_source = source
+            if resolved_source is None:
+                if role == MessageRole.ASSISTANT:
+                    resolved_source = MessageSource.AI
+                elif role in (MessageRole.SYSTEM, MessageRole.TOOL):
+                    resolved_source = MessageSource.SYSTEM
+                else:
+                    resolved_source = MessageSource.WEB
+            msg = ChatMessage.objects.create(
+                session=session,
+                role=role,
+                source=resolved_source,
+                content=content,
+                structured_payload=clean_payload,
+            )
+            created_attachments: list[ChatAttachment] = [
+                create_chat_attachment(
+                    session,
+                    validated_img,
+                    message=msg,
+                    uploader_user=session.user if role == MessageRole.USER else None,
+                    guest_token=session.guest_token if role == MessageRole.USER else '',
+                )
+                for validated_img in validated_images
+            ]
+            ChatSession.objects.filter(pk=session.pk).update(
+                last_message_at=msg.created_at,
+                updated_at=msg.created_at,
+            )
+            if role != MessageRole.TOOL:
+                schedule_on_commit(
+                    _get_publish_session_event(),
+                    session.session_uuid,
+                    'message',
+                    build_message_event_data(
+                        msg,
+                        session=session,
+                        attachments=created_attachments,
+                    ),
+                    event_id=msg.id,
+                )
+                schedule_on_commit(
+                    _get_publish_desk_event(),
+                    'queue_update',
+                    {
+                        'reason': 'ai_chat_message',
+                        'session_uuid': str(session.session_uuid),
+                        'message_id': msg.id,
+                        'status': session.status,
+                    },
+                    session_uuid=session.session_uuid,
+                )
+            return msg
+
+    @staticmethod
+    def get_session_conflict_state(session_pk: Any) -> tuple[bool, str]:
+        current = ChatSession.objects.filter(pk=session_pk).only('is_escalated', 'status').first()
+        if current is None:
+            return False, ChatSessionStatus.RESOLVED
+        return bool(current.is_escalated), current.status
+
+
+save_chat_message = ChatSessionService.save_chat_message

@@ -17,7 +17,6 @@ from config.constants import (
     DEFAULT_SUPPORT_WORK_START_HOUR,
 )
 from django.conf import settings
-from django.db import close_old_connections, connections
 from django.db.models import Count, Max, Q, Sum
 from django.utils import timezone
 from redis.exceptions import RedisError
@@ -33,6 +32,7 @@ from support.models import (
     SupportTicket,
     TicketStatus,
 )
+from support.streaming import close_non_atomic_connections as _close_non_atomic_connections
 
 logger = logging.getLogger('support')
 
@@ -74,11 +74,6 @@ _SYNC_CLIENT_GENERATION = 0
 
 def session_channel(session_uuid: uuid.UUID | str) -> str:
     return f'support:session:{session_uuid}'
-
-
-def _close_non_atomic_connections() -> None:
-    if not any(conn.in_atomic_block for conn in connections.all(initialized_only=True)):
-        close_old_connections()
 
 
 def get_realtime_redis_url() -> str:

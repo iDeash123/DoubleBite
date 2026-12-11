@@ -24,7 +24,7 @@ from .exceptions import (
     SessionOwnershipConflictError,
     SupportDeskError,
 )
-from .sessions import ChatSessionService, _resolve_sessions_and_tickets
+from .sessions import ChatSessionService, _resolve_sessions_and_tickets, save_chat_message
 from .working_hours import (
     _ACTIVE_SESSION_STATUSES,
     _OPEN_TICKET_STATUSES,
@@ -92,6 +92,7 @@ __all__ = [
     'is_within_working_hours',
     'publish_desk_event',
     'publish_session_event',
+    'save_chat_message',
     'timezone',
     'validate_message_content',
     'validate_order_access',

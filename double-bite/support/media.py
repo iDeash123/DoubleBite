@@ -466,3 +466,13 @@ def user_can_access_attachment(
     if not guest_token:
         return False
     return secrets.compare_digest(str(session.guest_token), str(guest_token))
+
+
+def read_attachment_bytes(attachment: ChatAttachment) -> bytes | None:
+    if not attachment.file or not attachment.file.name:
+        return None
+    try:
+        with attachment.file.open('rb') as fp:
+            return fp.read()
+    except (OSError, ValueError):
+        return None

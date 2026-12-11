@@ -22,9 +22,10 @@ from orders.models import Cart, Order, OrderStatus
 from orders.selectors import find_order_by_code
 from orders.services import CartService, CartSummary
 
-from support.media import serialize_message_attachments
+from support.media import attachment_to_data_url, serialize_message_attachments
 from support.models import (
     AITurnAuditLog,
+    ChatAttachment,
     ChatMessage,
     ChatSession,
     ChatSessionStatus,
@@ -36,6 +37,7 @@ from support.models import (
     SupportTicket,
     TicketStatus,
 )
+from support.realtime import sanitize_structured_payload
 from support.services.working_hours import (
     _get_authenticated_user,
     _get_candidate_guest_tokens,
@@ -43,6 +45,7 @@ from support.services.working_hours import (
 )
 
 logger = logging.getLogger('support')
+OPERATOR_HISTORY_PREFIX = '[Відповідь адміністратора ресторану]: '
 
 _APOSTROPHES_RE = re.compile(r'[’ʼ`]')
 _WORD_RE = re.compile(r"[0-9a-zа-яіїєґёъыэ']+")
@@ -371,7 +374,7 @@ def get_desk_queue(
     if session_pks:
         tickets = (
             SupportTicket.objects.filter(session_id__in=session_pks)
-            .select_related('order', 'assigned_operator')
+            .select_related('assigned_operator')
             .order_by('-created_at', '-id')
         )
         for t in tickets:
@@ -597,7 +600,9 @@ def _get_past_sessions_for_session(session: ChatSession) -> list[PastSessionSumm
 
     last_msg_map: dict[uuid.UUID, ChatMessage] = {}
     if last_id_map:
-        for msg in ChatMessage.objects.filter(id__in=list(last_id_map.values())):
+        for msg in ChatMessage.objects.filter(
+            id__in=list(last_id_map.values())
+        ).prefetch_related('attachments'):
             last_msg_map[msg.session_id] = msg
 
     summaries: list[PastSessionSummary] = []
@@ -606,6 +611,14 @@ def _get_past_sessions_for_session(session: ChatSession) -> list[PastSessionSumm
         last_msg = last_msg_map.get(past.session_uuid)
         dt = _to_localtime(past.last_message_at or past.updated_at or past.created_at)
         date_label = dt.strftime('%d.%m.%Y %H:%M') if dt else ''
+        if last_msg is None:
+            preview = 'Немає повідомлень'
+        elif (last_msg.content or '').strip():
+            preview = _truncate_preview(last_msg.content, limit=80)
+        elif list(last_msg.attachments.all()):
+            preview = 'Фото'
+        else:
+            preview = 'Немає повідомлень'
         summaries.append(
             PastSessionSummary(
                 session=past,
@@ -621,11 +634,7 @@ def _get_past_sessions_for_session(session: ChatSession) -> list[PastSessionSumm
                     else past.get_status_display()
                 ),
                 message_count=count_map.get(past.session_uuid, 0),
-                preview=(
-                    _truncate_preview(last_msg.content, limit=80)
-                    if last_msg is not None
-                    else 'Немає повідомлень'
-                ),
+                preview=preview,
             )
         )
     return summaries
@@ -674,17 +683,20 @@ def get_desk_session_context(
                     break
 
     session_audit_base_qs = AITurnAuditLog.objects.filter(session=session)
-    session_audit_total = session_audit_base_qs.count()
     session_audit_logs = list(
         session_audit_base_qs.select_related(
-            'session',
-            'session__user',
             'user_message',
             'assistant_message',
         ).order_by('-created_at', '-id')[:50]
     )
+    session_audit_total = (
+        session_audit_base_qs.count()
+        if len(session_audit_logs) == 50
+        else len(session_audit_logs)
+    )
     serialized_session_audits = [
-        serialize_ai_audit_log(audit_row) for audit_row in session_audit_logs
+        serialize_ai_audit_log(audit_row, customer_name=customer_name)
+        for audit_row in session_audit_logs
     ]
     audit_by_assistant_id: dict[int, dict[str, Any]] = {}
     for audit_row, serialized_audit in zip(
@@ -892,7 +904,11 @@ def parse_positive_int_param(
     return parsed
 
 
-def serialize_ai_audit_log(log: AITurnAuditLog) -> dict[str, Any]:
+def serialize_ai_audit_log(
+    log: AITurnAuditLog,
+    *,
+    customer_name: str | None = None,
+) -> dict[str, Any]:
     created_local = _to_localtime(log.created_at)
     raw_tools = log.tools_invoked if isinstance(log.tools_invoked, list) else []
     tools: list[dict[str, Any]] = []
@@ -937,17 +953,20 @@ def serialize_ai_audit_log(log: AITurnAuditLog) -> dict[str, Any]:
 
     user_msg = getattr(log, 'user_message', None)
     assistant_msg = getattr(log, 'assistant_message', None)
-    session_obj = getattr(log, 'session', None)
-    customer_name = (
-        format_session_customer_name(session_obj)
-        if session_obj is not None
-        else ''
-    )
+    if customer_name is None:
+        session_obj = getattr(log, 'session', None)
+        resolved_customer_name = (
+            format_session_customer_name(session_obj)
+            if session_obj is not None
+            else ''
+        )
+    else:
+        resolved_customer_name = customer_name
 
     return {
         'id': log.id,
         'session_uuid': str(log.session_id),
-        'customer_name': customer_name,
+        'customer_name': resolved_customer_name,
         'user_message_id': log.user_message_id,
         'assistant_message_id': log.assistant_message_id,
         'user_message_preview': (
@@ -1116,11 +1135,15 @@ def get_logs_page_data(params: Any) -> dict[str, Any]:
 
     ai_total_count = AITurnAuditLog.objects.count()
     staff_total_count = StaffAuditLog.objects.count()
-    available_models = list(
-        AITurnAuditLog.objects.exclude(model_used='')
-        .order_by('model_used')
-        .values_list('model_used', flat=True)
-        .distinct()
+    available_models = (
+        list(
+            AITurnAuditLog.objects.exclude(model_used='')
+            .order_by('model_used')
+            .values_list('model_used', flat=True)
+            .distinct()
+        )
+        if tab == 'ai'
+        else []
     )
     available_domains = [
         {'value': code, 'label': label} for code, label in StaffAuditDomain.choices
@@ -1533,3 +1556,226 @@ def get_faq_answers(query: str, *, limit: int = 5) -> list[dict[str, Any]]:
         }
         for faq in ranked_faqs[:limit]
     ]
+
+
+def resolve_message_sender(role: str) -> str:
+    if role == MessageRole.OPERATOR:
+        return 'operator'
+    if role == MessageRole.ASSISTANT:
+        return 'ai'
+    if role == MessageRole.SYSTEM:
+        return 'system'
+    if role == MessageRole.USER:
+        return 'user'
+    return 'ai'
+
+
+def serialize_client_message(msg: ChatMessage) -> dict[str, Any]:
+    created_at = (
+        timezone.localtime(msg.created_at)
+        if timezone.is_aware(msg.created_at)
+        else msg.created_at
+    )
+    payload: dict[str, Any] = {
+        'id': msg.id,
+        'role': msg.role,
+        'sender': resolve_message_sender(msg.role),
+        'content': msg.content,
+        'attachments': serialize_message_attachments(msg),
+        'created_at': created_at.strftime('%H:%M'),
+    }
+    structured = sanitize_structured_payload(getattr(msg, 'structured_payload', None))
+    if structured is not None:
+        payload['structured_payload'] = structured
+    return payload
+
+
+def is_operator_connected(
+    session: ChatSession,
+    *,
+    ticket: SupportTicket | None = None,
+) -> bool:
+    if session.status != ChatSessionStatus.ESCALATED:
+        return False
+    if session.assigned_operator_id is not None:
+        return True
+    if ticket is not None:
+        return ticket.status == TicketStatus.IN_PROGRESS
+    return session.tickets.filter(status=TicketStatus.IN_PROGRESS).exists()
+
+
+def get_session_llm_history(session_uuid: Any) -> list[dict[str, Any]]:
+    session = ChatSession.objects.get(session_uuid=session_uuid)
+    qs = session.messages.filter(
+        role__in=[
+            MessageRole.USER,
+            MessageRole.ASSISTANT,
+            MessageRole.OPERATOR,
+        ],
+    )
+    if session.summarized_up_to_msg_id:
+        qs = qs.filter(id__gt=session.summarized_up_to_msg_id)
+    msgs = list(
+        qs.prefetch_related('attachments').order_by('-created_at', '-id')[:20]
+    )
+    msgs.reverse()
+
+    trailing_user_indices: set[int] = set()
+    for idx in range(len(msgs) - 1, -1, -1):
+        if msgs[idx].role == MessageRole.USER:
+            trailing_user_indices.add(idx)
+        else:
+            break
+
+    history: list[dict[str, Any]] = []
+    for idx, m in enumerate(msgs):
+        content = m.content
+        if m.role == MessageRole.OPERATOR:
+            content = f'{OPERATOR_HISTORY_PREFIX}{content}'
+        entry: dict[str, Any] = {'id': m.id, 'role': m.role, 'content': content}
+        att_list = list(m.attachments.all())
+        if att_list:
+            include_bytes = idx in trailing_user_indices
+            serialized_atts: list[dict[str, Any]] = []
+            for att in att_list:
+                att_info: dict[str, Any] = {
+                    'id': att.id,
+                    'width': att.width,
+                    'height': att.height,
+                }
+                if include_bytes:
+                    data_url = attachment_to_data_url(att)
+                    if data_url:
+                        att_info['data_url'] = data_url
+                serialized_atts.append(att_info)
+            entry['attachments'] = serialized_atts
+        history.append(entry)
+    return history
+
+
+def get_client_session_snapshot(
+    session: ChatSession,
+    *,
+    after_id: int | None = None,
+    ticket: SupportTicket | None = None,
+) -> dict[str, Any]:
+    visible_qs = session.messages.exclude(role=MessageRole.TOOL).prefetch_related(
+        'attachments'
+    )
+    if after_id is not None:
+        msg_objs = list(visible_qs.filter(id__gt=after_id).order_by('created_at', 'id'))
+        if msg_objs:
+            last_message_id = max(m.id for m in msg_objs)
+        else:
+            last_message_id = (
+                visible_qs.order_by('-id').values_list('id', flat=True).first() or 0
+            )
+    else:
+        msg_objs = list(visible_qs.order_by('created_at', 'id'))
+        last_message_id = max((m.id for m in msg_objs), default=0)
+
+    return {
+        'messages': [serialize_client_message(m) for m in msg_objs],
+        'last_message_id': last_message_id,
+        'operator_connected': is_operator_connected(session, ticket=ticket),
+    }
+
+
+def get_chat_attachment_by_id(attachment_id: int) -> ChatAttachment | None:
+    return (
+        ChatAttachment.objects.select_related('session', 'session__user')
+        .filter(pk=attachment_id)
+        .first()
+    )
+
+
+def get_session_for_desk(session_uuid: uuid.UUID) -> ChatSession | None:
+    return (
+        ChatSession.objects.select_related('user', 'assigned_operator')
+        .filter(session_uuid=session_uuid)
+        .first()
+    )
+
+
+def session_exists(session_uuid: uuid.UUID) -> bool:
+    return ChatSession.objects.filter(session_uuid=session_uuid).exists()
+
+
+def serialize_desk_message_dict(msg_view: DeskMessageView) -> dict[str, Any]:
+    return {
+        'id': msg_view.id,
+        'role': msg_view.role,
+        'sender': msg_view.sender,
+        'sender_label': msg_view.sender_label,
+        'operator_name': msg_view.operator_name,
+        'source': msg_view.source,
+        'source_badge': msg_view.source_badge,
+        'content': msg_view.content,
+        'attachments': list(msg_view.attachments),
+        'created_at': msg_view.created_at_str,
+    }
+
+
+def get_desk_session_messages_payload(
+    session: ChatSession,
+    *,
+    current_operator: Any,
+    after_id: int | None = None,
+) -> dict[str, Any]:
+    visible_qs = (
+        session.messages.exclude(role=MessageRole.TOOL)
+        .select_related('sender_user')
+        .prefetch_related('attachments')
+    )
+    if after_id is not None:
+        msg_objs = list(visible_qs.filter(id__gt=after_id).order_by('created_at', 'id'))
+        if msg_objs:
+            last_message_id = max(m.id for m in msg_objs)
+        else:
+            last_message_id = (
+                visible_qs.order_by('-id').values_list('id', flat=True).first() or 0
+            )
+    else:
+        msg_objs = list(visible_qs.order_by('created_at', 'id'))
+        last_message_id = max((m.id for m in msg_objs), default=0)
+
+    customer_name = format_session_customer_name(session)
+    serialized = [
+        serialize_desk_message_dict(
+            serialize_desk_message(m, customer_name=customer_name)
+        )
+        for m in msg_objs
+    ]
+
+    tickets = list(session.tickets.order_by('-created_at', '-id')[:10])
+    ticket = next(
+        (t for t in tickets if t.status in _OPEN_TICKET_STATUSES),
+        tickets[0] if tickets else None,
+    )
+    ticket_payload = (
+        {
+            'id': ticket.id,
+            'status': ticket.status,
+            'status_display': ticket.get_status_display(),
+            'reason': ticket.reason,
+            'reason_display': ticket.get_reason_display(),
+        }
+        if ticket is not None
+        else None
+    )
+
+    return {
+        'session_uuid': str(session.session_uuid),
+        'status': session.status,
+        'is_escalated': session.is_escalated,
+        'assigned_operator_id': session.assigned_operator_id,
+        'assigned_operator_name': (
+            get_operator_display_name(session.assigned_operator)
+            if session.assigned_operator is not None
+            else None
+        ),
+        'is_owned_by_me': session.assigned_operator_id == getattr(current_operator, 'id', None),
+        'ticket': ticket_payload,
+        'last_message_id': last_message_id,
+        'messages': serialized,
+    }
