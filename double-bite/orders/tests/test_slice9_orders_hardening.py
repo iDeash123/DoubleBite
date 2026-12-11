@@ -1,7 +1,9 @@
+import smtplib
 from decimal import Decimal
 from typing import Any
 from unittest.mock import patch
 
+import stripe
 from accounts.models import Role
 from django.contrib.auth import get_user_model
 from django.contrib.auth.models import AnonymousUser
@@ -13,6 +15,7 @@ from menu.models import Category, Dish, DishOption
 from redis.exceptions import RedisError
 from support.models import ChatSession
 
+from orders.emails import send_stripe_receipt_email
 from orders.models import (
     Cart,
     Order,
@@ -20,7 +23,9 @@ from orders.models import (
     PaymentMethod,
     PaymentStatus,
 )
-from orders.services import CartService, OrderService
+from orders.selectors import find_order_by_code
+from orders.services import CartService, OrderService, StripeService
+from orders.services import stripe as services_stripe
 
 User = get_user_model()
 
@@ -390,3 +395,78 @@ class Slice9OrdersHardeningTest(TestCase):
             self.assertFalse(res_repeat.created)
             self.assertEqual(res_repeat.order.pk, res.order.pk)
             self.assertEqual(res_repeat.payment_url, 'https://checkout.stripe.test/p06')
+
+    def test_p0_5_unified_find_order_by_code_and_numeric_pk_flag(self) -> None:
+        order = Order.objects.create(
+            user=self.user,
+            customer_name='Тест',
+            customer_phone='+380501234567',
+            delivery_address='вул. Хрещатик, 5',
+            payment_method=PaymentMethod.CASH,
+            subtotal_amount=Decimal('300.00'),
+            total_amount=Decimal('300.00'),
+        )
+        compact_code = order.order_number.replace('-', '').lower()
+        self.assertEqual(find_order_by_code(order.order_number), order)
+        self.assertEqual(find_order_by_code(f'#{compact_code}'), order)
+        self.assertIsNone(find_order_by_code(str(order.pk), allow_numeric_pk=False))
+        self.assertEqual(find_order_by_code(str(order.pk), allow_numeric_pk=True), order)
+
+    def test_p1_1_order_items_bulk_created_and_locate_order_prefetches_user(self) -> None:
+        req = self._make_request(user=self.user)
+        for idx in range(4):
+            CartService.add_dish(req, dish_id=self.dishes[idx].id, quantity=1)
+
+        with CaptureQueriesContext(connection) as ctx:
+            order = OrderService.create_order_from_cart(
+                req,
+                customer_name='Олег',
+                customer_phone='+380501234567',
+                delivery_address='вул. Хрещатик, 2',
+                payment_method=PaymentMethod.CASH,
+                customer_email='oleg@example.com',
+            )
+        item_inserts = [
+            q['sql']
+            for q in ctx.captured_queries
+            if 'insert into "orders_orderitem"' in q['sql'].lower()
+        ]
+        self.assertEqual(len(item_inserts), 1)
+        self.assertEqual(order.items.count(), 4)
+
+        order.stripe_session_id = 'cs_locate_user_s9'
+        order.save(update_fields=['stripe_session_id'])
+        with CaptureQueriesContext(connection) as ctx_locate:
+            located = StripeService._locate_order_for_update(session_id='cs_locate_user_s9')
+            self.assertIsNotNone(located)
+            self.assertEqual(located.user.email, self.user.email)
+        self.assertEqual(len(ctx_locate.captured_queries), 1)
+
+    def test_transition_delegate_webhook_idempotency_and_email_slot_release(self) -> None:
+        self.assertIs(services_stripe, stripe)
+        order = Order.objects.create(
+            user=self.user,
+            customer_name='Олег',
+            customer_phone='+380501234567',
+            customer_email='oleg@example.com',
+            delivery_address='вул. Хрещатик, 3',
+            payment_method=PaymentMethod.CASH,
+            status=OrderStatus.PENDING,
+            subtotal_amount=Decimal('250.00'),
+            total_amount=Decimal('250.00'),
+        )
+        order.transition_to(OrderStatus.PREPARING)
+        self.assertEqual(order.status, OrderStatus.PREPARING)
+
+        event = {'id': 'evt_s9_dup_check', 'type': 'unknown.event', 'data': {'object': {}}}
+        self.assertTrue(StripeService.process_webhook_event(event))
+        self.assertFalse(StripeService.process_webhook_event(event))
+
+        with patch(
+            'orders.emails.send_templated_email',
+            side_effect=smtplib.SMTPException('smtp down'),
+        ):
+            sent = send_stripe_receipt_email(order)
+        self.assertEqual(sent, 0)
+        order.refresh_from_db()
+        self.assertIsNone(order.receipt_sent_at)

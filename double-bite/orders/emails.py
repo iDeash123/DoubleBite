@@ -1,4 +1,5 @@
 import logging
+import smtplib
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
 from typing import Any
@@ -7,7 +8,8 @@ from config.emails import resolve_site_domain, resolve_site_protocol, send_templ
 from config.validators import normalize_email
 from django.core.exceptions import ValidationError
 from django.core.validators import validate_email
-from django.db import transaction
+from django.db import DatabaseError, transaction
+from django.template import TemplateDoesNotExist, TemplateSyntaxError
 from django.urls import reverse
 from django.utils import timezone
 
@@ -15,6 +17,18 @@ from .models import Order, PaymentStatus
 from .receipts import ReceiptData, ReceiptService
 
 logger = logging.getLogger('orders')
+
+_RECEIPT_SEND_ERRORS = (
+    smtplib.SMTPException,
+    OSError,
+    TimeoutError,
+    ValueError,
+    TypeError,
+    RuntimeError,
+    TemplateDoesNotExist,
+    TemplateSyntaxError,
+    DatabaseError,
+)
 
 
 def _extract_field(obj: Any, key: str) -> Any:
@@ -160,30 +174,24 @@ def _release_receipt_send_slot(order: Any, claim_ts: datetime | None) -> None:
     order.receipt_sent_at = None
 
 
-def send_order_confirmation_email(
+def _send_order_receipt_email(
     order: Any,
-    recipient_email: str | None = None,
+    *,
+    to_email: str,
+    subject_prefix: str,
+    template_prefix: str,
+    log_label: str,
     domain: str | None = None,
     protocol: str | None = None,
 ) -> int:
-    to_email = _resolve_order_email(order, recipient_email)
-    if not to_email:
-        return 0
-
-    attach_receipt = not getattr(order, 'is_online_payment', False)
-    if not attach_receipt:
-        context = _build_order_email_context(order, domain=domain, protocol=protocol)
-        return send_templated_email(
-            subject=f'Double Bite: Замовлення #{order.order_number} підтверджено!',
-            template_prefix='emails/order_confirmation',
-            context=context,
-            recipient_list=[to_email],
-        )
-
-    locked_order, claim_ts, claimed = _claim_receipt_send_slot(order, fallback_email=to_email)
+    locked_order, claim_ts, claimed = _claim_receipt_send_slot(
+        order,
+        fallback_email=to_email,
+    )
     if not claimed:
         return 0
 
+    sent = 0
     try:
         receipt_data = ReceiptService.build_receipt_data(
             locked_order,
@@ -204,25 +212,56 @@ def send_order_confirmation_email(
             receipt_data=receipt_data,
         )
         sent = send_templated_email(
-            subject=f'Double Bite: Замовлення #{locked_order.order_number} підтверджено!',
-            template_prefix='emails/order_confirmation',
+            subject=subject_prefix.format(order_number=locked_order.order_number),
+            template_prefix=template_prefix,
             context=context,
             recipient_list=[to_email],
             fail_silently=False,
             attachments=[(filename, pdf_bytes, 'application/pdf')],
         )
-    except Exception as exc:  # noqa: BLE001
+    except _RECEIPT_SEND_ERRORS as exc:
         logger.error(
-            'Failed to send confirmation receipt email for order %s: %s',
+            'Failed to send %s for order %s: %s',
+            log_label,
             getattr(locked_order, 'order_number', ''),
             exc,
         )
-        _release_receipt_send_slot(order, claim_ts)
+        return 0
+    finally:
+        if sent <= 0:
+            _release_receipt_send_slot(order, claim_ts)
+    return sent
+
+
+def send_order_confirmation_email(
+    order: Any,
+    recipient_email: str | None = None,
+    domain: str | None = None,
+    protocol: str | None = None,
+) -> int:
+    to_email = _resolve_order_email(order, recipient_email)
+    if not to_email:
         return 0
 
-    if sent <= 0:
-        _release_receipt_send_slot(order, claim_ts)
-    return sent
+    attach_receipt = not getattr(order, 'is_online_payment', False)
+    if not attach_receipt:
+        context = _build_order_email_context(order, domain=domain, protocol=protocol)
+        return send_templated_email(
+            subject=f'Double Bite: Замовлення #{order.order_number} підтверджено!',
+            template_prefix='emails/order_confirmation',
+            context=context,
+            recipient_list=[to_email],
+        )
+
+    return _send_order_receipt_email(
+        order,
+        to_email=to_email,
+        subject_prefix='Double Bite: Замовлення #{order_number} підтверджено!',
+        template_prefix='emails/order_confirmation',
+        log_label='confirmation receipt email',
+        domain=domain,
+        protocol=protocol,
+    )
 
 
 def send_order_status_update_email(
@@ -262,52 +301,15 @@ def send_stripe_receipt_email(
     if not to_email:
         return 0
 
-    locked_order, claim_ts, claimed = _claim_receipt_send_slot(
+    return _send_order_receipt_email(
         order,
-        fallback_email=to_email,
+        to_email=to_email,
+        subject_prefix='Double Bite: Квитанція про успішну оплату замовлення #{order_number}',
+        template_prefix='emails/stripe_receipt',
+        log_label='Stripe fiscal receipt email',
+        domain=domain,
+        protocol=protocol,
     )
-    if not claimed:
-        return 0
-
-    try:
-        receipt_data = ReceiptService.build_receipt_data(
-            locked_order,
-            domain=domain,
-            protocol=protocol,
-        )
-        pdf_bytes = ReceiptService.build_receipt_pdf(
-            locked_order,
-            domain=domain,
-            protocol=protocol,
-            receipt_data=receipt_data,
-        )
-        filename = ReceiptService.get_receipt_filename(locked_order.order_number)
-        context = _build_order_email_context(
-            locked_order,
-            domain=domain,
-            protocol=protocol,
-            receipt_data=receipt_data,
-        )
-        sent = send_templated_email(
-            subject=f'Double Bite: Квитанція про успішну оплату замовлення #{locked_order.order_number}',
-            template_prefix='emails/stripe_receipt',
-            context=context,
-            recipient_list=[to_email],
-            fail_silently=False,
-            attachments=[(filename, pdf_bytes, 'application/pdf')],
-        )
-    except Exception as exc:  # noqa: BLE001
-        logger.error(
-            'Failed to send Stripe fiscal receipt email for order %s: %s',
-            getattr(locked_order, 'order_number', ''),
-            exc,
-        )
-        _release_receipt_send_slot(order, claim_ts)
-        return 0
-
-    if sent <= 0:
-        _release_receipt_send_slot(order, claim_ts)
-    return sent
 
 
 def _parse_refund_amount(order: Any, charge: Any) -> Any:

@@ -3,17 +3,14 @@ import secrets
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
-from config.transactions import schedule_on_commit
 from django.conf import settings
 from django.core.exceptions import ObjectDoesNotExist
 from django.core.validators import MaxValueValidator, MinValueValidator
 from django.db import IntegrityError, models, transaction
 from django.db.models import Q
-from django.utils import timezone
 from menu.models import Dish
 
 from .codes import generate_alphanumeric_order_number
-from .exceptions import InvalidStatusTransitionError
 
 logger = logging.getLogger('orders')
 
@@ -410,40 +407,9 @@ class Order(models.Model):
         return target_status in ALLOWED_TRANSITIONS.get(self.status, set())
 
     def transition_to(self, target_status: str) -> None:
-        with transaction.atomic():
-            locked_order = Order.objects.select_for_update().get(pk=self.pk)
-            if not locked_order.can_transition_to(target_status):
-                raise InvalidStatusTransitionError(
-                    f"Неприпустимий перехід статусу з {locked_order.status} до {target_status}."
-                )
-            locked_order.status = target_status
-            update_fields = ['status', 'payment_status', 'updated_at']
-            if target_status == OrderStatus.PAID:
-                locked_order.payment_status = PaymentStatus.PAID
-            elif target_status == OrderStatus.DELIVERED:
-                if (
-                    not locked_order.is_online_payment
-                    and locked_order.payment_status == PaymentStatus.PENDING
-                ):
-                    locked_order.payment_status = PaymentStatus.PAID
-                if locked_order.delivered_at is None:
-                    locked_order.delivered_at = timezone.now()
-                    update_fields.append('delivered_at')
-            locked_order.save(update_fields=update_fields)
-            self.status = locked_order.status
-            self.payment_status = locked_order.payment_status
-            self.delivered_at = locked_order.delivered_at
-            self.updated_at = locked_order.updated_at
+        from orders.services import OrderService
 
-            if target_status in (
-                OrderStatus.PREPARING,
-                OrderStatus.ON_WAY,
-                OrderStatus.DELIVERED,
-                OrderStatus.CANCELLED,
-            ):
-                from orders.emails import send_order_status_update_email
-
-                schedule_on_commit(send_order_status_update_email, locked_order)
+        OrderService.transition_order_status(self, target_status)
 
     def save(self, *args: Any, **kwargs: Any) -> None:
         if self._state.adding and not (self.order_number or '').strip():
