@@ -9,12 +9,13 @@ from django.shortcuts import render
 from django.templatetags.static import static
 from django.views.generic import TemplateView
 
-from .models import Category, Dish
+from .models import Dish
 from .selectors import (
     PROMOTIONS_CATEGORY_SLUG,
     SORT_OPTIONS,
     filter_dishes,
     get_active_categories,
+    get_active_category_by_slug,
     get_active_promotions,
     get_available_dish_by_slug,
     get_home_page_context,
@@ -29,15 +30,7 @@ class HomeView(TemplateView):
 
     def get_context_data(self, **kwargs: Any) -> dict[str, Any]:
         context = super().get_context_data(**kwargs)
-        home_ctx = get_home_page_context()
-        for key in (
-            'meets_free_delivery',
-            'free_delivery_remaining',
-            'free_delivery_percent',
-            'free_delivery_threshold',
-        ):
-            home_ctx.pop(key, None)
-        context.update(home_ctx)
+        context.update(get_home_page_context(include_delivery_progress=False))
         return context
 
 
@@ -136,7 +129,7 @@ def menu_slug_dispatch_view(request: HttpRequest, dish_slug: str) -> HttpRespons
     if dish_slug == PROMOTIONS_CATEGORY_SLUG:
         return catalog_view(request, category_slug=PROMOTIONS_CATEGORY_SLUG)
 
-    category = Category.objects.filter(slug=dish_slug, is_active=True).first()
+    category = get_active_category_by_slug(dish_slug)
     if category:
         return catalog_view(request, category_slug=dish_slug)
 

@@ -87,3 +87,37 @@ def normalize_admin_url(raw_url: str | None) -> str:
     if not cleaned:
         cleaned = 'admin'
     return f'{cleaned}/'
+
+
+def calculate_free_delivery_progress(
+    current_total: Decimal | int | float | None,
+    threshold: Decimal | int | float | None = None,
+) -> tuple[bool, Decimal, int]:
+    resolved_threshold = (
+        DEFAULT_FREE_DELIVERY_THRESHOLD if threshold is None else threshold
+    )
+    threshold_dec = (
+        resolved_threshold
+        if isinstance(resolved_threshold, Decimal)
+        else Decimal(str(resolved_threshold))
+    )
+    total_dec = (
+        Decimal('0.00')
+        if current_total is None
+        else (
+            current_total
+            if isinstance(current_total, Decimal)
+            else Decimal(str(current_total))
+        )
+    )
+    if threshold_dec <= Decimal('0.00'):
+        return True, Decimal('0.00'), 100
+    meets = total_dec >= threshold_dec
+    remaining = max(Decimal('0.00'), threshold_dec - total_dec)
+    if meets:
+        percent = 100
+    elif total_dec <= Decimal('0.00'):
+        percent = 0
+    else:
+        percent = min(100, max(0, int((total_dec * 100) // threshold_dec)))
+    return meets, remaining, percent
