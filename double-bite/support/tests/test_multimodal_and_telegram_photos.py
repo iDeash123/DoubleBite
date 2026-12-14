@@ -1649,12 +1649,16 @@ class TelegramBidirectionalPhotoSyncTest(TransactionTestCase):
                 })
             return _fake_tg_response(True)
 
-        def fake_get(url, timeout=None):
+        def fake_stream(method, url, timeout=None):
             download_urls.append(url)
             resp = MagicMock()
             resp.status_code = 200
-            resp.content = incoming_jpeg
-            return resp
+            resp.headers = {'content-length': str(len(incoming_jpeg))}
+            resp.iter_bytes.return_value = iter([incoming_jpeg])
+            cm = MagicMock()
+            cm.__enter__.return_value = resp
+            cm.__exit__.return_value = False
+            return cm
 
         def capture_publish(session_uuid, event_type, data, **kwargs):
             published_events.append((session_uuid, event_type, data))
@@ -1703,7 +1707,7 @@ class TelegramBidirectionalPhotoSyncTest(TransactionTestCase):
         headers = {'HTTP_X_TELEGRAM_BOT_API_SECRET_TOKEN': 'super-secret-webhook-token'}
         with (
             patch('support.telegram.httpx.post', side_effect=fake_post),
-            patch('support.telegram.httpx.get', side_effect=fake_get),
+            patch('support.telegram.httpx.stream', side_effect=fake_stream),
             patch('support.services.publish_session_event', side_effect=capture_publish),
         ):
             res = client.post(
@@ -1952,11 +1956,16 @@ class TelegramBidirectionalPhotoSyncTest(TransactionTestCase):
                 'file_size': len(album_img_2),
             })
 
-        def fake_get(url, timeout=None):
+        def fake_stream(method, url, timeout=None):
+            payload_bytes = album_img_1 if url.endswith('a1.jpg') else album_img_2
             resp = MagicMock()
             resp.status_code = 200
-            resp.content = album_img_1 if url.endswith('a1.jpg') else album_img_2
-            return resp
+            resp.headers = {'content-length': str(len(payload_bytes))}
+            resp.iter_bytes.return_value = iter([payload_bytes])
+            cm = MagicMock()
+            cm.__enter__.return_value = resp
+            cm.__exit__.return_value = False
+            return cm
 
         published: list[dict[str, Any]] = []
 
@@ -2006,7 +2015,7 @@ class TelegramBidirectionalPhotoSyncTest(TransactionTestCase):
         client = Client()
         with (
             patch('support.telegram.httpx.post', side_effect=fake_post),
-            patch('support.telegram.httpx.get', side_effect=fake_get),
+            patch('support.telegram.httpx.stream', side_effect=fake_stream),
             patch('support.services.publish_session_event', side_effect=capture_event),
         ):
             r1 = client.post(

@@ -5,6 +5,8 @@ from django.db import models
 from django.db.models import Q
 from pgvector.django import HnswIndex, VectorField
 
+from support.storage import get_private_attachment_storage
+
 
 class ChatSessionStatus(models.TextChoices):
     ACTIVE = 'ACTIVE', 'Активна'
@@ -371,6 +373,7 @@ class ChatAttachment(models.Model):
     file = models.ImageField(
         'Файл зображення',
         upload_to='support_attachments/%Y/%m/',
+        storage=get_private_attachment_storage,
         max_length=500,
     )
     original_mime = models.CharField(

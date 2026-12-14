@@ -33,6 +33,7 @@ secrets/
 
 staticfiles/
 media/
+private_media/
 snapshots/*
 
 transfer_package/

@@ -2,6 +2,7 @@ import ipaddress
 import mimetypes
 import os
 import sys
+import tempfile
 from decimal import Decimal
 from pathlib import Path
 
@@ -421,6 +422,9 @@ STORAGES = {
     'default': {
         'BACKEND': 'django.core.files.storage.FileSystemStorage',
     },
+    'private_attachments': {
+        'BACKEND': 'support.storage.PrivateAttachmentStorage',
+    },
     'staticfiles': {
         'BACKEND': (
             'whitenoise.storage.CompressedManifestStaticFilesStorage'
@@ -432,6 +436,11 @@ STORAGES = {
 
 MEDIA_URL = '/media/'
 MEDIA_ROOT = BASE_DIR / 'media'
+PRIVATE_MEDIA_ROOT = (
+    Path(tempfile.gettempdir()) / 'double_bite_test_private_media'
+    if is_testing
+    else BASE_DIR / 'private_media'
+)
 
 DEFAULT_AUTO_FIELD = 'django.db.models.BigAutoField'
 

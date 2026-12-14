@@ -247,7 +247,40 @@ def download_telegram_file(
 
     download_url = f'{TELEGRAM_API_BASE_URL}/file/bot{token}/{file_path}'
     try:
-        response = httpx.get(download_url, timeout=resolved_timeout)
+        with httpx.stream('GET', download_url, timeout=resolved_timeout) as response:
+            if response.status_code >= 400:
+                logger.warning(
+                    'Telegram file download HTTP error (status=%s) for %s',
+                    response.status_code,
+                    cleaned_id,
+                )
+                return None, ''
+            raw_content_length = response.headers.get('content-length')
+            if raw_content_length:
+                try:
+                    if int(raw_content_length) > max_bytes:
+                        logger.warning(
+                            'Telegram file %s exceeds Content-Length limit (%s > %s)',
+                            cleaned_id,
+                            raw_content_length,
+                            max_bytes,
+                        )
+                        return None, ''
+                except ValueError:
+                    pass
+            chunks = bytearray()
+            for chunk in response.iter_bytes(chunk_size=65536):
+                if not chunk:
+                    continue
+                chunks.extend(chunk)
+                if len(chunks) > max_bytes:
+                    logger.warning(
+                        'Telegram downloaded file %s exceeded stream limit (>%s bytes)',
+                        cleaned_id,
+                        max_bytes,
+                    )
+                    return None, ''
+            payload = bytes(chunks)
     except (httpx.HTTPError, OSError, ValueError) as exc:
         logger.warning(
             'Telegram file download failed for %s: %s',
@@ -256,20 +289,10 @@ def download_telegram_file(
         )
         return None, ''
 
-    if response.status_code >= 400:
+    if not payload:
         logger.warning(
-            'Telegram file download HTTP error (status=%s) for %s',
-            response.status_code,
+            'Telegram downloaded file %s invalid size (0 bytes, limit=%s)',
             cleaned_id,
-        )
-        return None, ''
-
-    payload = response.content
-    if not payload or len(payload) > max_bytes:
-        logger.warning(
-            'Telegram downloaded file %s invalid size (%s bytes, limit=%s)',
-            cleaned_id,
-            len(payload),
             max_bytes,
         )
         return None, ''

@@ -16,6 +16,7 @@ from config.constants import (
 from django.conf import settings
 from django.core.exceptions import SynchronousOnlyOperation
 from django.core.files.base import ContentFile
+from django.core.files.storage import default_storage
 from django.http import HttpRequest
 from django.urls import reverse
 from orders.middleware import get_guest_token, get_pre_login_guest_token
@@ -389,14 +390,7 @@ def serialize_message_attachments(
 
 
 def attachment_to_data_url(attachment: ChatAttachment) -> str | None:
-    if not attachment.file or not attachment.file.name:
-        return None
-    try:
-        with attachment.file.open('rb') as fp:
-            raw = fp.read()
-    except (OSError, ValueError) as exc:
-        logger.warning('Failed to read attachment #%s for vision: %s', attachment.id, exc)
-        return None
+    raw = read_attachment_bytes(attachment)
     if not raw:
         return None
     encoded = base64.b64encode(raw).decode('ascii')
@@ -404,14 +398,7 @@ def attachment_to_data_url(attachment: ChatAttachment) -> str | None:
 
 
 def attachment_to_telegram_jpeg_bytes(attachment: ChatAttachment) -> bytes | None:
-    if not attachment.file or not attachment.file.name:
-        return None
-    try:
-        with attachment.file.open('rb') as fp:
-            raw = fp.read()
-    except (OSError, ValueError) as exc:
-        logger.warning('Failed to read attachment #%s for Telegram: %s', attachment.id, exc)
-        return None
+    raw = read_attachment_bytes(attachment)
     if not raw:
         return None
     try:
@@ -475,4 +462,11 @@ def read_attachment_bytes(attachment: ChatAttachment) -> bytes | None:
         with attachment.file.open('rb') as fp:
             return fp.read()
     except (OSError, ValueError):
-        return None
+        pass
+    try:
+        if default_storage.exists(attachment.file.name):
+            with default_storage.open(attachment.file.name, 'rb') as fp:
+                return fp.read()
+    except (OSError, ValueError) as exc:
+        logger.warning('Failed to read attachment #%s: %s', attachment.id, exc)
+    return None

@@ -1,8 +1,11 @@
+import posixpath
+
 from accounts.views import CustomPasswordResetView, RegisterView
 from django.conf import settings
 from django.contrib import admin
 from django.contrib.sitemaps.views import sitemap
 from django.contrib.staticfiles.urls import staticfiles_urlpatterns
+from django.http import Http404
 from django.urls import include, path
 from django.views.generic import TemplateView
 from django.views.static import serve
@@ -32,10 +35,21 @@ urlpatterns = [
     path('support/', include('support.urls')),
 ]
 
+def _is_private_media_path(raw_path: str) -> bool:
+    normalized = posixpath.normpath(str(raw_path or '').replace('\\', '/')).lstrip('/')
+    lowered = normalized.lower()
+    return (
+        lowered == 'support_attachments'
+        or lowered.startswith('support_attachments/')
+    )
+
+
 if settings.DEBUG:
     urlpatterns += staticfiles_urlpatterns()
 
     def cached_media_serve(request, path, document_root=None, show_indexes=False):
+        if _is_private_media_path(path):
+            raise Http404('Файл не знайдено.')
         response = serve(request, path, document_root=document_root, show_indexes=show_indexes)
         if getattr(response, 'status_code', None) == 200:
             response['Cache-Control'] = 'no-cache, must-revalidate'
