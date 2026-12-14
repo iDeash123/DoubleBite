@@ -698,7 +698,8 @@ class StaticPrefixRealCommitInvalidationTest(TransactionTestCase):
         self.assertIn(('orders', '0006_order_alphanumeric_receipt_and_chat_promo'), executor.loader.graph.nodes)
         self.assertIn(('support', '0005_gemini_concierge_pro'), executor.loader.graph.nodes)
         self.assertIn(('orders', '0007_order_delivered_at'), leaf_targets)
-        self.assertIn(('support', '0006_ai_reasoning_trace'), leaf_targets)
+        self.assertIn(('support', '0006_ai_reasoning_trace'), executor.loader.graph.nodes)
+        self.assertIn(('support', '0007_chatattachment_private_storage'), leaf_targets)
 
 
 class GeminiMessageNormalizationPropertyTest(SimpleTestCase):
