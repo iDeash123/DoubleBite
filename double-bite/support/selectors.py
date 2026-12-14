@@ -1477,8 +1477,6 @@ def check_order_status_for_request(
             'orders:order_receipt_pdf',
             kwargs={'order_number': order.order_number},
         )
-        if order.access_token:
-            receipt_url = f'{receipt_url}?t={order.access_token}'
 
     delivered_at_kyiv, delivery_info = format_order_delivery_info(order)
     payload: dict[str, Any] = {

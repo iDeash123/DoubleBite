@@ -19,6 +19,7 @@ from django.utils.http import url_has_allowed_host_and_scheme
 from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_GET, require_POST
 
+from .codes import normalize_order_code
 from .exceptions import (
     CartEmptyError,
     CartForbiddenError,
@@ -57,6 +58,7 @@ _STRICT_INT_RE = re.compile(r'-?[0-9]+')
 _INT32_MIN = -(2**31)
 _INT32_MAX = 2**31 - 1
 _ORDER_LOOKUP_RATE_LIMIT = 15
+_ORDER_LOOKUP_CODE_RATE_LIMIT = 10
 _ORDER_LOOKUP_RATE_PERIOD = 60
 _ORDER_LOOKUP_NEUTRAL_ERROR = (
     'Замовлення не знайдено або немає доступу. '
@@ -359,13 +361,24 @@ def order_lookup_view(request: HttpRequest) -> HttpResponse:
     is_staff_lookup = is_order_staff(user)
     can_view_list = can_view_order_list(user)
 
-    limited, retry_after = consume_rate_limit(
+    ip_limited, ip_retry_after = consume_rate_limit(
         'order_lookup_ip',
         get_client_ip(request) or 'unknown',
         limit=_ORDER_LOOKUP_RATE_LIMIT,
         period=_ORDER_LOOKUP_RATE_PERIOD,
     )
-    if limited:
+    code_limited = False
+    code_retry_after = 0
+    if raw_query and not ip_limited:
+        normalized_code = normalize_order_code(raw_query) or raw_query.upper()[:64]
+        code_limited, code_retry_after = consume_rate_limit(
+            'order_lookup_code',
+            normalized_code,
+            limit=_ORDER_LOOKUP_CODE_RATE_LIMIT,
+            period=_ORDER_LOOKUP_RATE_PERIOD,
+        )
+    if ip_limited or code_limited:
+        retry_after = max(ip_retry_after, code_retry_after)
         response = rate_limit_429_response(
             request,
             retry_after,

@@ -224,11 +224,13 @@ MIDDLEWARE = [
     'django.middleware.security.SecurityMiddleware',
     'whitenoise.middleware.WhiteNoiseMiddleware',
     'django.middleware.csp.ContentSecurityPolicyMiddleware',
+    'config.middleware.SecurityHeadersMiddleware',
     'django.contrib.sessions.middleware.SessionMiddleware',
     'orders.middleware.PreserveSessionKeyMiddleware',
     'django.middleware.common.CommonMiddleware',
     'django.middleware.csrf.CsrfViewMiddleware',
     'django.contrib.auth.middleware.AuthenticationMiddleware',
+    'config.middleware.AdminLoginRateLimitMiddleware',
     'allauth.account.middleware.AccountMiddleware',
     'django.contrib.messages.middleware.MessageMiddleware',
     'django.middleware.clickjacking.XFrameOptionsMiddleware',
@@ -243,9 +245,12 @@ SECURE_CSP = {
     'connect-src': [CSP.SELF, 'https://api.stripe.com'],
     'frame-src': [CSP.SELF, 'https://checkout.stripe.com', 'https://js.stripe.com'],
     'frame-ancestors': [CSP.SELF],
+    'form-action': [CSP.SELF],
     'object-src': [CSP.NONE],
     'base-uri': [CSP.SELF],
 }
+if not DEBUG:
+    SECURE_CSP['upgrade-insecure-requests'] = True
 
 TRUST_PROXY_HEADERS = env_bool('TRUST_PROXY_HEADERS', False)
 TRUSTED_PROXY_IPS = [

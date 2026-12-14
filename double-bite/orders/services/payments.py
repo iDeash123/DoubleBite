@@ -478,7 +478,7 @@ class StripeService:
         receipt_path = reverse(
             'orders:order_receipt_pdf', kwargs={'order_number': order.order_number}
         )
-        if order.access_token:
+        if order.user_id is None and not order.guest_token and order.access_token:
             tracking_path = _append_access_token_param(tracking_path, order.access_token)
             receipt_path = _append_access_token_param(receipt_path, order.access_token)
 

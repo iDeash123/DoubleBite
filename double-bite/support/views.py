@@ -292,7 +292,7 @@ async def chat_stream_view(request: HttpRequest) -> HttpResponse:
         stream_content,
         content_type='text/event-stream',
     )
-    response['Cache-Control'] = 'no-cache'
+    response['Cache-Control'] = 'no-cache, no-store'
     response['X-Accel-Buffering'] = 'no'
     response['X-Chat-Session-UUID'] = str(session_uuid)
     return response
@@ -542,7 +542,7 @@ async def chat_events_view(request: HttpRequest) -> HttpResponse:
         ),
         content_type='text/event-stream',
     )
-    response['Cache-Control'] = 'no-cache'
+    response['Cache-Control'] = 'no-cache, no-store'
     response['X-Accel-Buffering'] = 'no'
     return response
 
