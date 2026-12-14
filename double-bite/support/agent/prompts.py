@@ -60,10 +60,17 @@ _OFFTOPIC_GENERATION_RE = re.compile(
 _ENGLISH_TEXT_RE = re.compile(r'[A-Za-z]')
 _CYRILLIC_TEXT_RE = re.compile(r'[А-Яа-яІіЇїЄєҐґЁё]')
 _RUSSIAN_SPECIFIC_RE = re.compile(r'[ыэъёЫЭЪЁ]')
+_INVISIBLE_UNICODE_RE = re.compile(
+    r'[\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff\u00ad]'
+)
+
+
+def strip_invisible_unicode(text: str) -> str:
+    return _INVISIBLE_UNICODE_RE.sub('', str(text or ''))
 
 
 def classify_provocation_or_offtopic(text: str) -> str | None:
-    cleaned = ' '.join(str(text or '').split()).strip()
+    cleaned = ' '.join(strip_invisible_unicode(text).split()).strip()
     if not cleaned:
         return None
     for pattern in _PROMPT_INJECTION_PATTERNS:

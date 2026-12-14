@@ -43,7 +43,7 @@ def catalog_view(request: HttpRequest, category_slug: str | None = None) -> Http
     if max_price_raw:
         try:
             max_price = Decimal(max_price_raw)
-            if max_price < 0:
+            if not max_price.is_finite() or max_price < 0:
                 max_price = None
         except InvalidOperation:
             max_price = None

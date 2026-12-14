@@ -1,6 +1,7 @@
 import json
 import logging
 import os
+import re
 import time
 from collections.abc import AsyncGenerator, Awaitable, Callable
 from typing import Any
@@ -20,7 +21,7 @@ from config.constants import (
 from django.conf import settings
 from django.http import HttpRequest
 
-from support.audit import ExecutionTraceStep, record_ai_turn_audit
+from support.audit import ExecutionTraceStep, record_ai_turn_audit, redact_secrets
 from support.cache import get_static_ai_prefix
 from support.memory import (
     compress_session_history_async,
@@ -70,6 +71,27 @@ from .stream_parser import (
 )
 
 logger = logging.getLogger('support')
+
+_THOUGHT_TAG_BLOCK_RE = re.compile(
+    r'<\s*thought\b[^>]*>[\s\S]*?(?:<\s*/\s*thought\s*>|\Z)',
+    re.IGNORECASE,
+)
+_ORPHAN_THOUGHT_CLOSE_RE = re.compile(r'<\s*/\s*thought\s*>', re.IGNORECASE)
+_INTERNAL_PROMPT_MARKER_RE = re.compile(
+    r'\[/?КОНТЕКСТ(?:\s+ПОТОЧНОГО\s+КЛІЄНТА)?\]|ПРАВИЛА\s+ТА\s+ОБМЕЖЕННЯ\s*\(КРИТИЧНО\s+ВАЖЛИВО\):?',
+    re.IGNORECASE,
+)
+
+
+def sanitize_client_reply(text: str) -> str:
+    cleaned = str(text or '')
+    if not cleaned:
+        return ''
+    cleaned = _THOUGHT_TAG_BLOCK_RE.sub('', cleaned)
+    cleaned = _ORPHAN_THOUGHT_CLOSE_RE.sub('', cleaned)
+    cleaned = _INTERNAL_PROMPT_MARKER_RE.sub('', cleaned)
+    cleaned = redact_secrets(cleaned)
+    return cleaned.strip()
 
 DEFAULT_MAX_ROUNDS = 3
 CART_MUTATION_TOOLS = frozenset({'add_to_cart', 'remove_from_cart', 'update_cart_quantity'})
@@ -977,9 +999,27 @@ class GeminiSupportAgent:
                             ok=True,
                         )
                     )
-                    emitted_reply = raw_reply
-                    for part in final_text_parts:
-                        yield {'token': part}
+                    sanitized_reply = sanitize_client_reply(raw_reply)
+                    if sanitized_reply == raw_reply.strip():
+                        emitted_reply = raw_reply
+                        for part in final_text_parts:
+                            yield {'token': part}
+                    elif sanitized_reply:
+                        if 'output_sanitized' not in safety_flags:
+                            safety_flags.append('output_sanitized')
+                        emitted_reply = sanitized_reply
+                        yield {'token': sanitized_reply}
+                    else:
+                        verifier_passed = False
+                        response_ok = False
+                        if 'output_sanitized' not in safety_flags:
+                            safety_flags.append('output_sanitized')
+                        fallback_text = (
+                            'Вибачте, не вдалося сформувати відповідь — уточніть, будь ласка, запит '
+                            f'або зверніться до оператора за номером {self._get_hotline()}.'
+                        )
+                        emitted_reply = fallback_text
+                        yield {'token': fallback_text}
                 else:
                     verifier_passed = False
                     verifier_corrections = list(verification.violations)
@@ -1027,9 +1067,20 @@ class GeminiSupportAgent:
                             final_output = verification.sanitized_text
                     else:
                         final_output = verification.sanitized_text
-                    if final_output:
-                        emitted_reply = final_output
-                        yield {'token': final_output}
+                    safe_final = sanitize_client_reply(final_output)
+                    if safe_final != str(final_output or '').strip() and 'output_sanitized' not in safety_flags:
+                        safety_flags.append('output_sanitized')
+                    if safe_final:
+                        emitted_reply = safe_final
+                        yield {'token': safe_final}
+                    else:
+                        response_ok = False
+                        fallback_text = (
+                            'Вибачте, не вдалося сформувати відповідь — уточніть, будь ласка, запит '
+                            f'або зверніться до оператора за номером {self._get_hotline()}.'
+                        )
+                        emitted_reply = fallback_text
+                        yield {'token': fallback_text}
             else:
                 verifier_passed = False
                 response_ok = False

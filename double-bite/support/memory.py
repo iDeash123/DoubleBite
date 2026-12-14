@@ -1230,32 +1230,60 @@ def reset_upsell_cycle_for_request(request: HttpRequest | None) -> bool:
     return reset_upsell_cycle_for_owner(guest_token=token)
 
 
+_INVISIBLE_UNICODE_RE = re.compile(
+    r'[\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff\u00ad]'
+)
+_PROMPT_DELIMITER_RE = re.compile(
+    r'(?:\[\s*/?\s*(?:КОНТЕКСТ(?:\s+ПОТОЧНОГО\s+КЛІЄНТА)?|SYSTEM|INST|ASSISTANT|USER)\s*\]'
+    r'|<\s*/?\s*(?:thought|system|instruction)\s*>|<<<|>>>)',
+    re.IGNORECASE,
+)
+
+
+def sanitize_prompt_context_value(value: Any) -> str:
+    cleaned = _INVISIBLE_UNICODE_RE.sub('', str(value or ''))
+    cleaned = _PROMPT_DELIMITER_RE.sub(' ', cleaned)
+    return ' '.join(cleaned.split()).strip()
+
+
 def format_customer_memory_context(memory: CustomerMemory | None) -> str:
     if memory is None:
         return ''
     lines: list[str] = []
     if memory.dietary_restrictions:
         restrictions_str = ', '.join(
-            str(item) for item in memory.dietary_restrictions if str(item).strip()
+            cleaned
+            for item in memory.dietary_restrictions
+            if (cleaned := sanitize_prompt_context_value(item))
         )
         if restrictions_str:
             lines.append(f'Дієтичні обмеження та алергени: {restrictions_str}')
     if memory.disliked_ingredients:
         disliked_str = ', '.join(
-            str(item) for item in memory.disliked_ingredients if str(item).strip()
+            cleaned
+            for item in memory.disliked_ingredients
+            if (cleaned := sanitize_prompt_context_value(item))
         )
         if disliked_str:
             lines.append(f'Небажані інгредієнти: {disliked_str}')
 
     contacts: list[str] = []
     if memory.preferred_name:
-        contacts.append(f"ім'я: {memory.preferred_name}")
+        safe_name = sanitize_prompt_context_value(memory.preferred_name)
+        if safe_name:
+            contacts.append(f"ім'я: {safe_name}")
     if memory.preferred_phone:
-        contacts.append(f'тел.: {memory.preferred_phone}')
+        safe_phone = sanitize_prompt_context_value(memory.preferred_phone)
+        if safe_phone:
+            contacts.append(f'тел.: {safe_phone}')
     if memory.preferred_email:
-        contacts.append(f'email: {memory.preferred_email}')
+        safe_email = sanitize_prompt_context_value(memory.preferred_email)
+        if safe_email:
+            contacts.append(f'email: {safe_email}')
     if memory.preferred_address:
-        contacts.append(f'адреса: {memory.preferred_address}')
+        safe_address = sanitize_prompt_context_value(memory.preferred_address)
+        if safe_address:
+            contacts.append(f'адреса: {safe_address}')
     if contacts:
         lines.append('Збережені контакти: ' + '; '.join(contacts))
 
@@ -1273,20 +1301,26 @@ def format_customer_memory_context(memory: CustomerMemory | None) -> str:
                     category__is_active=True,
                 ).values_list('id', 'title')
             )
-            fav_titles = [titles_by_id[d_id] for d_id in fav_ids if d_id in titles_by_id]
+            fav_titles = [
+                sanitize_prompt_context_value(titles_by_id[d_id])
+                for d_id in fav_ids
+                if d_id in titles_by_id and sanitize_prompt_context_value(titles_by_id[d_id])
+            ]
             if fav_titles:
                 lines.append('Улюблені страви: ' + ', '.join(fav_titles))
 
     if isinstance(memory.last_order_snapshot, dict) and memory.last_order_snapshot:
-        order_num = str(memory.last_order_snapshot.get('order_number') or '').strip()
-        total_amt = str(memory.last_order_snapshot.get('total_amount') or '').strip()
+        order_num = sanitize_prompt_context_value(memory.last_order_snapshot.get('order_number'))
+        total_amt = sanitize_prompt_context_value(memory.last_order_snapshot.get('total_amount'))
         items = memory.last_order_snapshot.get('items')
         item_parts: list[str] = []
         if isinstance(items, list):
             for it in items[:4]:
                 if isinstance(it, dict) and it.get('title'):
+                    safe_title = sanitize_prompt_context_value(it['title'])
                     qty = it.get('quantity') or 1
-                    item_parts.append(f"{it['title']} x{qty}")
+                    if safe_title:
+                        item_parts.append(f'{safe_title} x{qty}')
         if order_num:
             items_txt = f" ({', '.join(item_parts)})" if item_parts else ''
             total_txt = f' — {total_amt} грн' if total_amt else ''
@@ -1294,10 +1328,11 @@ def format_customer_memory_context(memory: CustomerMemory | None) -> str:
 
     if memory.rolling_profile_summary and memory.rolling_profile_summary.strip():
         clamped_profile = truncate_summary_text(
-            memory.rolling_profile_summary,
+            sanitize_prompt_context_value(memory.rolling_profile_summary),
             MAX_ROLLING_PROFILE_SUMMARY_CHARS,
         )
-        lines.append(f'Історія звернень: {clamped_profile}')
+        if clamped_profile:
+            lines.append(f'Історія звернень: {clamped_profile}')
 
     if not lines:
         return ''
@@ -1307,7 +1342,7 @@ def format_customer_memory_context(memory: CustomerMemory | None) -> str:
 def format_session_summary_context(session: ChatSession | None) -> str:
     if session is None:
         return ''
-    summary = str(session.compressed_summary or '').strip()
+    summary = sanitize_prompt_context_value(session.compressed_summary)
     if not summary:
         return ''
     clamped = truncate_summary_text(summary, MAX_COMPRESSED_SUMMARY_CHARS)
