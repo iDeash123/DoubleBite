@@ -454,6 +454,11 @@ REQUEST_LOG_HANDLERS = (
 LOGGING = {
     'version': 1,
     'disable_existing_loggers': False,
+    'filters': {
+        'secret_redaction': {
+            '()': 'config.logging_filters.SecretRedactionFilter',
+        },
+    },
     'formatters': {
         'verbose': {
             'format': '{levelname} {asctime} {module} {message}',
@@ -464,6 +469,7 @@ LOGGING = {
         'console': {
             'class': 'logging.StreamHandler',
             'formatter': 'verbose',
+            'filters': ['secret_redaction'],
         },
         'file': {
             'class': 'logging.handlers.RotatingFileHandler',
@@ -473,10 +479,12 @@ LOGGING = {
             'encoding': 'utf-8',
             'delay': True,
             'formatter': 'verbose',
+            'filters': ['secret_redaction'],
         },
         'mail_admins': {
             'level': 'ERROR',
             'class': 'django.utils.log.AdminEmailHandler',
+            'filters': ['secret_redaction'],
         },
     },
     'loggers': {
@@ -504,6 +512,16 @@ LOGGING = {
             'handlers': ACTIVE_LOG_HANDLERS,
             'level': 'INFO',
             'propagate': True,
+        },
+        'httpx': {
+            'handlers': ACTIVE_LOG_HANDLERS,
+            'level': 'WARNING',
+            'propagate': False,
+        },
+        'httpcore': {
+            'handlers': ACTIVE_LOG_HANDLERS,
+            'level': 'WARNING',
+            'propagate': False,
         },
         'django.request': {
             'handlers': REQUEST_LOG_HANDLERS,

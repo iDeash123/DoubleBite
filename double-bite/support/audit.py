@@ -1,7 +1,6 @@
 import contextlib
 import contextvars
 import logging
-import re
 import uuid
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
@@ -9,30 +8,14 @@ from datetime import date, datetime
 from decimal import Decimal
 from typing import Any
 
+from config.logging_filters import redact_secrets as _redact_secrets
 from config.security import get_client_ip
-from django.conf import settings
 from django.core.exceptions import ObjectDoesNotExist, SynchronousOnlyOperation
 from django.db import DatabaseError
 
 from support.models import AITurnAuditLog, ChatSession, StaffAuditLog
 
 logger = logging.getLogger('support')
-
-_SECRET_SETTINGS_KEYS = (
-    'GEMINI_API_KEY',
-    'STRIPE_SECRET_KEY',
-    'STRIPE_WEBHOOK_SECRET',
-    'TELEGRAM_BOT_TOKEN',
-    'TELEGRAM_WEBHOOK_SECRET',
-    'SECRET_KEY',
-)
-
-_SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
-    re.compile(r'Bearer\s+[A-Za-z0-9._\-]{12,}'),
-    re.compile(r'AIza[0-9A-Za-z_\-]{20,}'),
-    re.compile(r'sk_(?:live|test)_[0-9A-Za-z]{12,}'),
-    re.compile(r'whsec_[0-9A-Za-z]{12,}'),
-)
 
 _MAX_REASONING_TRACE_CHARS = 32000
 
@@ -80,16 +63,7 @@ class ExecutionTraceStep:
 
 
 def redact_secrets(text: str) -> str:
-    cleaned = str(text or '')
-    if not cleaned:
-        return ''
-    for key in _SECRET_SETTINGS_KEYS:
-        secret_val = str(getattr(settings, key, '') or '').strip()
-        if len(secret_val) >= 8 and secret_val in cleaned:
-            cleaned = cleaned.replace(secret_val, '[REDACTED]')
-    for pattern in _SECRET_PATTERNS:
-        cleaned = pattern.sub('[REDACTED]', cleaned)
-    return cleaned
+    return _redact_secrets(text)
 
 
 def sanitize_audit_payload(value: Any) -> Any:

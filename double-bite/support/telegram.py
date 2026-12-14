@@ -9,6 +9,7 @@ from urllib.parse import urlsplit
 
 import httpx
 from config.constants import DEFAULT_TELEGRAM_MEDIA_TIMEOUT_SEC
+from config.logging_filters import redact_secrets
 from django.conf import settings
 from django.db import DatabaseError, IntegrityError
 from django.utils import timezone
@@ -93,7 +94,7 @@ def call_telegram_api(
         logger.warning(
             'Telegram API %s request failed: %s',
             method,
-            exc or type(exc).__name__,
+            redact_secrets(str(exc) or type(exc).__name__),
         )
         return None
 
@@ -163,7 +164,7 @@ def call_telegram_multipart_api(
         logger.warning(
             'Telegram multipart API %s request failed: %s',
             method,
-            exc or type(exc).__name__,
+            redact_secrets(str(exc) or type(exc).__name__),
         )
         return None
 
@@ -251,7 +252,7 @@ def download_telegram_file(
         logger.warning(
             'Telegram file download failed for %s: %s',
             cleaned_id,
-            exc or type(exc).__name__,
+            redact_secrets(str(exc) or type(exc).__name__),
         )
         return None, ''
 
