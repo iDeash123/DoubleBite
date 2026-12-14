@@ -20,7 +20,7 @@ _SECRET_SUB_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r'sk_(?:live|test)_[0-9A-Za-z]{12,}'), '[REDACTED]'),
     (re.compile(r'whsec_[0-9A-Za-z]{12,}'), '[REDACTED]'),
     (re.compile(r'(/file)?/bot[^/\s\'"]+/'), r'\1/bot[REDACTED]/'),
-    (re.compile(r'\b\d{7,12}:[A-Za-z0-9_\-]{30,}\b'), '[REDACTED]'),
+    (re.compile(r'(?:bot|\b)\d{7,12}:[A-Za-z0-9_\-]{30,}\b'), '[REDACTED]'),
     (
         re.compile(
             r'((?:rediss?|postgres(?:ql)?|amqps?|https?)://[^:@\s/]*:)[^@\s/]+(@)'

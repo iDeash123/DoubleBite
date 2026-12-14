@@ -464,33 +464,31 @@ class CustomPasswordResetConfirmView(PasswordResetConfirmView):
     success_url = reverse_lazy('accounts:password_reset_complete')
     form_class = CustomSetPasswordForm
 
-    def dispatch(self, *args: Any, **kwargs: Any) -> HttpResponse:
-        response = super().dispatch(*args, **kwargs)
+    def dispatch(self, request: HttpRequest, *args: Any, **kwargs: Any) -> HttpResponse:
+        if request.method == 'POST':
+            ip = get_client_ip(request)
+            limited, retry_after = consume_rate_limit(
+                'pw_reset_confirm_ip',
+                ip,
+                limit=10,
+                period=60,
+            )
+            if limited:
+                logger.warning('Auth password reset confirm rate limited: ip=%s', ip)
+                msg = 'Забагато спроб підтвердження скидання пароля. Будь ласка, зачекайте хвилину.'
+                messages.error(request, msg)
+                response = rate_limit_429_response(
+                    request,
+                    retry_after,
+                    msg,
+                    template_name=self.template_name,
+                    context={'validlink': False},
+                )
+                response['Referrer-Policy'] = 'no-referrer'
+                return response
+        response = super().dispatch(request, *args, **kwargs)
         response['Referrer-Policy'] = 'no-referrer'
         return response
-
-    def post(self, request: HttpRequest, *args: Any, **kwargs: Any) -> HttpResponse:
-        ip = get_client_ip(request)
-        limited, retry_after = consume_rate_limit(
-            'pw_reset_confirm_ip',
-            ip,
-            limit=10,
-            period=60,
-        )
-        if limited:
-            logger.warning('Auth password reset confirm rate limited: ip=%s', ip)
-            msg = 'Забагато спроб підтвердження скидання пароля. Будь ласка, зачекайте хвилину.'
-            messages.error(request, msg)
-            response = rate_limit_429_response(
-                request,
-                retry_after,
-                msg,
-                template_name=self.template_name,
-                context=self.get_context_data(form=self.get_form()),
-            )
-            response['Referrer-Policy'] = 'no-referrer'
-            return response
-        return super().post(request, *args, **kwargs)
 
     def form_valid(self, form: Any) -> HttpResponse:
         target_user = self.user
