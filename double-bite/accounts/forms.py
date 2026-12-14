@@ -243,10 +243,14 @@ class CustomPasswordResetForm(PasswordResetForm):
     ) -> None:
         subject = render_to_string(subject_template_name, context)
         subject = ''.join(subject.splitlines())
+        enriched_context = dict(context)
+        if 'reset_timeout_minutes' not in enriched_context:
+            timeout_sec = int(getattr(settings, 'PASSWORD_RESET_TIMEOUT', 1800) or 1800)
+            enriched_context['reset_timeout_minutes'] = max(1, timeout_sec // 60)
         config_emails.send_templated_email(
             subject=subject,
             template_prefix=email_template_name,
-            context=context,
+            context=enriched_context,
             recipient_list=[to_email],
             from_email=from_email,
             fail_silently=False,

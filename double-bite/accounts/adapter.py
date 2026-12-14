@@ -6,6 +6,7 @@ from allauth.account.models import EmailAddress
 from allauth.socialaccount.adapter import DefaultSocialAccountAdapter
 from allauth.socialaccount.models import SocialLogin
 from config.constants import DEFAULT_RESTAURANT_ADDRESS, DEFAULT_RESTAURANT_HOTLINE
+from config.security import get_client_ip
 from config.validators import normalize_email
 from django.conf import settings
 from django.contrib.auth import get_user_model
@@ -15,6 +16,12 @@ from django.utils.encoding import force_str
 
 class DoubleBiteAccountAdapter(DefaultAccountAdapter):
     """Account adapter providing Double Bite email branding and subject formatting."""
+
+    def get_client_ip(self, request: HttpRequest) -> str:
+        ip = get_client_ip(request)
+        if not ip:
+            return super().get_client_ip(request)
+        return ip
 
     def format_email_subject(self, subject: str) -> str:
         prefix = account_app_settings.EMAIL_SUBJECT_PREFIX

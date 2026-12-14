@@ -29,6 +29,7 @@ from config.constants import (
     DEFAULT_GEMINI_TIMEOUT_MS,
     DEFAULT_GEMINI_VISION_MODEL,
     DEFAULT_MIN_ORDER_AMOUNT,
+    DEFAULT_PASSWORD_RESET_TIMEOUT,
     DEFAULT_RECEIPT_FISCAL_POS_ID,
     DEFAULT_RECEIPT_MERCHANT_NAME,
     DEFAULT_RECEIPT_MERCHANT_TAX_ID,
@@ -38,6 +39,8 @@ from config.constants import (
     DEFAULT_SUPPORT_WORK_START_HOUR,
     DEFAULT_TELEGRAM_MEDIA_TIMEOUT_SEC,
     DISALLOWED_ALLOWED_HOSTS,
+    MAX_PASSWORD_RESET_TIMEOUT,
+    MIN_PASSWORD_RESET_TIMEOUT,
     env_bool,
     env_decimal,
     env_int,
@@ -368,6 +371,23 @@ else:
         }
     }
 
+PASSWORD_HASHERS = [
+    'django.contrib.auth.hashers.Argon2PasswordHasher',
+    'django.contrib.auth.hashers.PBKDF2PasswordHasher',
+    'django.contrib.auth.hashers.PBKDF2SHA1PasswordHasher',
+    'django.contrib.auth.hashers.BCryptSHA256PasswordHasher',
+    'django.contrib.auth.hashers.ScryptPasswordHasher',
+]
+
+PASSWORD_RESET_TIMEOUT = env_int(
+    'PASSWORD_RESET_TIMEOUT', DEFAULT_PASSWORD_RESET_TIMEOUT
+)
+if not (MIN_PASSWORD_RESET_TIMEOUT <= PASSWORD_RESET_TIMEOUT <= MAX_PASSWORD_RESET_TIMEOUT):
+    raise ImproperlyConfigured(
+        f'PASSWORD_RESET_TIMEOUT must be between {MIN_PASSWORD_RESET_TIMEOUT} '
+        f'and {MAX_PASSWORD_RESET_TIMEOUT} seconds'
+    )
+
 AUTH_PASSWORD_VALIDATORS = [
     {
         'NAME': 'django.contrib.auth.password_validation.UserAttributeSimilarityValidator',
@@ -555,10 +575,15 @@ AUTHENTICATION_BACKENDS = [
     'allauth.account.auth_backends.AuthenticationBackend',
 ]
 
+ACCOUNT_ADAPTER = 'accounts.adapter.DoubleBiteAccountAdapter'
+ACCOUNT_EMAIL_SUBJECT_PREFIX = ''
 ACCOUNT_USER_MODEL_USERNAME_FIELD = None
 ACCOUNT_LOGIN_METHODS = {'email'}
 ACCOUNT_SIGNUP_FIELDS = ['email*']
 ACCOUNT_EMAIL_VERIFICATION = 'mandatory'
+ACCOUNT_EMAIL_CONFIRMATION_EXPIRE_DAYS = 1
+ACCOUNT_MAX_EMAIL_ADDRESSES = 3
+ACCOUNT_LOGOUT_ON_PASSWORD_CHANGE = False
 SOCIALACCOUNT_EMAIL_VERIFICATION = 'mandatory'
 SOCIALACCOUNT_AUTO_SIGNUP = True
 SOCIALACCOUNT_EMAIL_AUTHENTICATION = False
