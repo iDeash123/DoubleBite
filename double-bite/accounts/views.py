@@ -2,6 +2,7 @@ import logging
 import smtplib
 from typing import Any
 
+from config.logging_filters import mask_email
 from config.security import (
     consume_rate_limit,
     get_client_ip,
@@ -42,6 +43,7 @@ from .selectors import (
 from .services import (
     AccountRegistrationService,
     DeliveryAddressService,
+    send_password_changed_email,
     send_verification_email_with_context,
 )
 
@@ -115,13 +117,15 @@ class RegisterView(View):
             return redirect('accounts:profile')
         raw_next = request.POST.get('next') or request.GET.get('next')
         safe_next = get_safe_next_url(request, raw_next, fallback='')
+        ip = get_client_ip(request)
         limited, retry_after = consume_rate_limit(
             'register_ip',
-            get_client_ip(request),
+            ip,
             limit=10,
             period=60,
         )
         if limited:
+            logger.warning('Auth register rate limited: ip=%s', ip)
             msg = 'Забагато спроб реєстрації. Будь ласка, зачекайте хвилину.'
             messages.error(request, msg)
             initial_data = {
@@ -150,7 +154,7 @@ class RegisterView(View):
             )
 
         try:
-            _, verification_mode = AccountRegistrationService.register_user(request, form)
+            created_user, verification_mode = AccountRegistrationService.register_user(request, form)
         except IntegrityError:
             form.add_error('email', 'Користувач з таким email вже існує.')
             return render(
@@ -159,6 +163,8 @@ class RegisterView(View):
                 {'form': form, 'next': safe_next},
                 status=400,
             )
+
+        logger.info('Auth register succeeded: user_id=%s ip=%s', created_user.pk, ip)
 
         if verification_mode == 'mandatory':
             messages.info(
@@ -208,6 +214,11 @@ class LoginView(View):
 
         if ip_limited or email_limited:
             retry_after = max(ip_retry_after, email_retry_after)
+            logger.warning(
+                'Auth login rate limited: ip=%s email=%s',
+                ip,
+                mask_email(normalized_email),
+            )
             msg = 'Забагато невдалих спроб входу. Будь ласка, зачекайте хвилину.'
             messages.error(request, msg)
             return rate_limit_429_response(
@@ -235,9 +246,15 @@ class LoginView(View):
                     user,
                     backend='django.contrib.auth.backends.ModelBackend',
                 )
+                logger.info('Auth login succeeded: user_id=%s ip=%s', user.pk, ip)
                 messages.success(request, 'Ви успішно увійшли в систему.')
                 return redirect(safe_next or reverse('accounts:profile'))
 
+        logger.warning(
+            'Auth login failed: ip=%s email=%s',
+            ip,
+            mask_email(normalized_email),
+        )
         return render(
             request,
             'accounts/login.html',
@@ -247,7 +264,9 @@ class LoginView(View):
 
 class LogoutView(View):
     def post(self, request: HttpRequest) -> HttpResponse:
+        user_id = getattr(request.user, 'pk', None) if request.user.is_authenticated else None
         logout(request)
+        logger.info('Auth logout: user_id=%s ip=%s', user_id, get_client_ip(request))
         messages.info(request, 'Ви вийшли з облікового запису.')
         return redirect('home')
 
@@ -390,13 +409,26 @@ class CustomPasswordResetView(PasswordResetView):
     form_class = CustomPasswordResetForm
 
     def post(self, request: HttpRequest, *args: Any, **kwargs: Any) -> HttpResponse:
-        limited, retry_after = consume_rate_limit(
+        ip = get_client_ip(request)
+        normalized_email = normalize_email(request.POST.get('email'))
+        ip_limited, ip_retry_after = consume_rate_limit(
             'pw_reset_ip',
-            get_client_ip(request),
+            ip,
             limit=5,
             period=60,
         )
-        if limited:
+        email_limited, email_retry_after = (
+            consume_rate_limit('pw_reset_email', normalized_email, limit=10, period=300)
+            if (normalized_email and not ip_limited)
+            else (False, 0)
+        )
+        if ip_limited or email_limited:
+            retry_after = max(ip_retry_after, email_retry_after)
+            logger.warning(
+                'Auth password reset rate limited: ip=%s email=%s',
+                ip,
+                mask_email(normalized_email),
+            )
             msg = 'Забагато запитів на скидання пароля. Будь ласка, зачекайте хвилину.'
             messages.error(request, msg)
             return rate_limit_429_response(
@@ -406,6 +438,11 @@ class CustomPasswordResetView(PasswordResetView):
                 template_name=self.template_name,
                 context=self.get_context_data(form=self.form_class()),
             )
+        logger.info(
+            'Auth password reset requested: ip=%s email=%s',
+            ip,
+            mask_email(normalized_email),
+        )
         try:
             return super().post(request, *args, **kwargs)
         except (smtplib.SMTPException, OSError):
@@ -426,6 +463,45 @@ class CustomPasswordResetConfirmView(PasswordResetConfirmView):
     template_name = 'accounts/password_reset_confirm.html'
     success_url = reverse_lazy('accounts:password_reset_complete')
     form_class = CustomSetPasswordForm
+
+    def dispatch(self, *args: Any, **kwargs: Any) -> HttpResponse:
+        response = super().dispatch(*args, **kwargs)
+        response['Referrer-Policy'] = 'no-referrer'
+        return response
+
+    def post(self, request: HttpRequest, *args: Any, **kwargs: Any) -> HttpResponse:
+        ip = get_client_ip(request)
+        limited, retry_after = consume_rate_limit(
+            'pw_reset_confirm_ip',
+            ip,
+            limit=10,
+            period=60,
+        )
+        if limited:
+            logger.warning('Auth password reset confirm rate limited: ip=%s', ip)
+            msg = 'Забагато спроб підтвердження скидання пароля. Будь ласка, зачекайте хвилину.'
+            messages.error(request, msg)
+            response = rate_limit_429_response(
+                request,
+                retry_after,
+                msg,
+                template_name=self.template_name,
+                context=self.get_context_data(form=self.get_form()),
+            )
+            response['Referrer-Policy'] = 'no-referrer'
+            return response
+        return super().post(request, *args, **kwargs)
+
+    def form_valid(self, form: Any) -> HttpResponse:
+        target_user = self.user
+        response = super().form_valid(form)
+        logger.info(
+            'Auth password reset completed: user_id=%s ip=%s',
+            getattr(target_user, 'pk', None),
+            get_client_ip(self.request),
+        )
+        send_password_changed_email(target_user, request=self.request)
+        return response
 
 
 class CustomPasswordResetCompleteView(PasswordResetCompleteView):

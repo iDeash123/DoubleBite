@@ -8,9 +8,15 @@ from allauth.account.internal.flows.email_verification import (
 from allauth.account.models import EmailAddress
 from allauth.account.signals import user_signed_up
 from allauth.core.context import request_context
+from config.emails import (
+    resolve_site_domain,
+    resolve_site_protocol,
+    send_templated_email,
+)
 from config.transactions import schedule_on_commit
 from django.conf import settings
 from django.contrib.auth import get_user_model
+from django.core.exceptions import DisallowedHost
 from django.db import transaction
 from django.http import HttpRequest
 
@@ -40,6 +46,39 @@ def send_verification_email_with_context(
             email_address,
             signup=True,
         )
+
+
+def send_password_changed_email(
+    user: User | None,
+    *,
+    request: HttpRequest | None = None,
+) -> None:
+    if user is None or not getattr(user, 'email', None):
+        return
+    if request is not None:
+        protocol = 'https' if request.is_secure() else 'http'
+        try:
+            domain = request.get_host()
+        except DisallowedHost:
+            domain = resolve_site_domain()
+    else:
+        protocol = resolve_site_protocol()
+        domain = resolve_site_domain()
+
+    context = {
+        'user': user,
+        'customer_name': user.get_full_name() or user.email,
+        'protocol': protocol,
+        'domain': domain,
+    }
+    schedule_on_commit(
+        send_templated_email,
+        subject='Double Bite: Ваш пароль було змінено',
+        template_prefix='emails/password_changed_email',
+        context=context,
+        recipient_list=[user.email],
+        fail_silently=True,
+    )
 
 
 class AccountRegistrationService:
