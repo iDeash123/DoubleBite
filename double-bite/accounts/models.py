@@ -1,16 +1,12 @@
-import threading
-from contextlib import nullcontext
 from typing import Any
 
 from config.validators import normalize_email, normalize_phone, phone_validator
 from django.conf import settings
 from django.contrib.auth.base_user import BaseUserManager
 from django.contrib.auth.models import AbstractUser
-from django.db import models, transaction
+from django.db import models
 from django.db.models import Q
 from django.db.models.functions import Lower
-
-_SQLITE_ADDRESS_LOCK = threading.Lock()
 
 
 class Role(models.TextChoices):
@@ -138,31 +134,17 @@ class DeliveryAddress(models.Model):
 
     def save(self, *args: Any, **kwargs: Any) -> None:
         if self.is_default and self.user_id:
-            db_conn = transaction.get_connection(using=kwargs.get('using'))
-            use_sqlite_lock = (
-                db_conn.vendor == 'sqlite' and not db_conn.in_atomic_block
+            from .services import DeliveryAddressService
+
+            DeliveryAddressService.save_with_default_invariant(
+                self,
+                save_fn=lambda: super(DeliveryAddress, self).save(*args, **kwargs),
+                using=kwargs.get('using'),
             )
-            guard = _SQLITE_ADDRESS_LOCK if use_sqlite_lock else nullcontext()
-            with guard, transaction.atomic():
-                User.objects.select_for_update().filter(pk=self.user_id).exists()
-                list(
-                    DeliveryAddress.objects.select_for_update().filter(
-                        user_id=self.user_id
-                    )
-                )
-                other_defaults = DeliveryAddress.objects.filter(
-                    user_id=self.user_id,
-                    is_default=True,
-                )
-                if self.pk is not None:
-                    other_defaults = other_defaults.exclude(pk=self.pk)
-                other_defaults.update(is_default=False)
-                super().save(*args, **kwargs)
             return
         super().save(*args, **kwargs)
 
     def format_full_address(self) -> str:
-        """Build a clean comma-separated delivery address string omitting blank parts."""
         parts: list[str] = []
         city = (self.city or '').strip()
         if city:
@@ -173,9 +155,6 @@ class DeliveryAddress(models.Model):
         apartment = (self.apartment or '').strip()
         if apartment:
             parts.append(f'кв. {apartment}')
-        entrance = (getattr(self, 'entrance', '') or '').strip()
-        if entrance:
-            parts.append(f"під'їзд {entrance}")
         floor = (self.floor or '').strip()
         if floor:
             parts.append(f'поверх {floor}')

@@ -3,17 +3,18 @@ import secrets
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
-from config.transactions import schedule_on_commit
 from django.conf import settings
 from django.core.exceptions import ObjectDoesNotExist
 from django.core.validators import MaxValueValidator, MinValueValidator
-from django.db import models, transaction
+from django.db import IntegrityError, models, transaction
 from django.db.models import Q
 from menu.models import Dish
 
-from .exceptions import InvalidStatusTransitionError
+from .codes import generate_alphanumeric_order_number
 
 logger = logging.getLogger('orders')
+
+MAX_ORDER_NUMBER_GENERATION_ATTEMPTS = 20
 
 
 class OrderStatus(models.TextChoices):
@@ -280,6 +281,76 @@ class Order(models.Model):
         decimal_places=2,
         default=Decimal('0.00'),
     )
+    subtotal_amount = models.DecimalField(
+        'Сума страв (грн)',
+        max_digits=10,
+        decimal_places=2,
+        default=Decimal('0.00'),
+    )
+    delivery_fee_amount = models.DecimalField(
+        'Вартість доставки (грн)',
+        max_digits=8,
+        decimal_places=2,
+        default=Decimal('0.00'),
+    )
+    discount_amount = models.DecimalField(
+        'Знижка (грн)',
+        max_digits=10,
+        decimal_places=2,
+        default=Decimal('0.00'),
+    )
+    applied_promotion = models.ForeignKey(
+        'menu.Promotion',
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='orders',
+        verbose_name='Застосована акція',
+    )
+    source_chat_session = models.ForeignKey(
+        'support.ChatSession',
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='created_orders',
+        verbose_name='Сесія чату',
+    )
+    chat_idempotency_key = models.CharField(
+        'Ключ ідемпотентності чату',
+        max_length=64,
+        blank=True,
+        default='',
+        db_index=True,
+    )
+    receipt_number = models.CharField(
+        'Номер чека',
+        max_length=32,
+        blank=True,
+        default='',
+        db_index=True,
+    )
+    receipt_issued_at = models.DateTimeField(
+        'Час видачі чека',
+        null=True,
+        blank=True,
+    )
+    receipt_fiscal_code = models.CharField(
+        'Фіскальний код чека',
+        max_length=32,
+        blank=True,
+        default='',
+    )
+    receipt_sent_at = models.DateTimeField(
+        'Чек надіслано о',
+        null=True,
+        blank=True,
+    )
+    delivered_at = models.DateTimeField(
+        'Час доставки',
+        null=True,
+        blank=True,
+        db_index=True,
+    )
     eta_minutes = models.PositiveIntegerField(
         'Орієнтовний час доставки (хв)',
         default=30,
@@ -296,6 +367,18 @@ class Order(models.Model):
         verbose_name = 'Замовлення'
         verbose_name_plural = 'Замовлення'
         ordering = ('-created_at',)
+        constraints = [
+            models.UniqueConstraint(
+                fields=['chat_idempotency_key'],
+                condition=~Q(chat_idempotency_key=''),
+                name='unique_order_chat_idempotency_key',
+            ),
+            models.UniqueConstraint(
+                fields=['receipt_number'],
+                condition=~Q(receipt_number=''),
+                name='unique_order_receipt_number',
+            ),
+        ]
 
     @property
     def is_online_payment(self) -> bool:
@@ -324,42 +407,33 @@ class Order(models.Model):
         return target_status in ALLOWED_TRANSITIONS.get(self.status, set())
 
     def transition_to(self, target_status: str) -> None:
-        with transaction.atomic():
-            locked_order = Order.objects.select_for_update().get(pk=self.pk)
-            if not locked_order.can_transition_to(target_status):
-                raise InvalidStatusTransitionError(
-                    f"Неприпустимий перехід статусу з {locked_order.status} до {target_status}."
-                )
-            locked_order.status = target_status
-            if target_status == OrderStatus.PAID:
-                locked_order.payment_status = PaymentStatus.PAID
-            elif (
-                target_status == OrderStatus.DELIVERED
-                and not locked_order.is_online_payment
-                and locked_order.payment_status == PaymentStatus.PENDING
-            ):
-                locked_order.payment_status = PaymentStatus.PAID
-            locked_order.save(update_fields=['status', 'payment_status', 'updated_at'])
-            self.status = locked_order.status
-            self.payment_status = locked_order.payment_status
-            self.updated_at = locked_order.updated_at
+        from orders.services import OrderService
 
-            if target_status in (
-                OrderStatus.PREPARING,
-                OrderStatus.ON_WAY,
-                OrderStatus.DELIVERED,
-                OrderStatus.CANCELLED,
-            ):
-                from orders.emails import send_order_status_update_email
-
-                schedule_on_commit(send_order_status_update_email, locked_order)
+        OrderService.transition_order_status(self, target_status)
 
     def save(self, *args: Any, **kwargs: Any) -> None:
-        is_new = self.pk is None
+        if self._state.adding and not (self.order_number or '').strip():
+            self.order_number = ''
+            for attempt in range(MAX_ORDER_NUMBER_GENERATION_ATTEMPTS):
+                candidate = generate_alphanumeric_order_number()
+                if Order.objects.filter(order_number=candidate).exists():
+                    continue
+                self.order_number = candidate
+                try:
+                    with transaction.atomic():
+                        super().save(*args, **kwargs)
+                    return
+                except IntegrityError:
+                    self.order_number = ''
+                    if attempt == MAX_ORDER_NUMBER_GENERATION_ATTEMPTS - 1:
+                        raise
+                    if not Order.objects.filter(order_number=candidate).exists():
+                        raise
+            raise RuntimeError(
+                'Не вдалося згенерувати унікальний номер замовлення після '
+                f'{MAX_ORDER_NUMBER_GENERATION_ATTEMPTS} спроб.'
+            )
         super().save(*args, **kwargs)
-        if is_new and not self.order_number:
-            self.order_number = f"DB-{self.pk:04d}"
-            super().save(update_fields=['order_number'])
 
     def __str__(self) -> str:
         return f"{self.order_number or f'Order #{self.pk}'} ({self.get_status_display()}) — {self.total_amount} грн"

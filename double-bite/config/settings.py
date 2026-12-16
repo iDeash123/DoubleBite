@@ -2,6 +2,8 @@ import ipaddress
 import mimetypes
 import os
 import sys
+import tempfile
+from decimal import Decimal
 from pathlib import Path
 
 from django.core.exceptions import ImproperlyConfigured
@@ -9,14 +11,37 @@ from django.utils.csp import CSP
 from dotenv import load_dotenv
 
 from config.constants import (
+    DEFAULT_AI_CHAT_MAX_ATTACHMENT_MB,
+    DEFAULT_AI_CHAT_MAX_ATTACHMENTS,
+    DEFAULT_AI_MAX_RESPONSE_SENTENCES,
+    DEFAULT_AI_MEMORY_SUMMARY_TRIGGER_MSGS,
+    DEFAULT_AI_MENU_CACHE_TTL_SEC,
     DEFAULT_DELIVERY_FEE,
     DEFAULT_FREE_DELIVERY_THRESHOLD,
+    DEFAULT_GEMINI_CIRCUIT_BREAKER_COOLDOWN_SEC,
+    DEFAULT_GEMINI_CIRCUIT_BREAKER_THRESHOLD,
+    DEFAULT_GEMINI_EMBEDDING_MODEL,
+    DEFAULT_GEMINI_FALLBACK_MODEL,
+    DEFAULT_GEMINI_INCLUDE_THOUGHTS,
+    DEFAULT_GEMINI_MAX_TOKENS,
+    DEFAULT_GEMINI_MODEL,
+    DEFAULT_GEMINI_REASONING_EFFORT,
+    DEFAULT_GEMINI_TEMPERATURE,
+    DEFAULT_GEMINI_TIMEOUT_MS,
+    DEFAULT_GEMINI_VISION_MODEL,
     DEFAULT_MIN_ORDER_AMOUNT,
+    DEFAULT_PASSWORD_RESET_TIMEOUT,
+    DEFAULT_RECEIPT_FISCAL_POS_ID,
+    DEFAULT_RECEIPT_MERCHANT_NAME,
+    DEFAULT_RECEIPT_MERCHANT_TAX_ID,
     DEFAULT_RESTAURANT_ADDRESS,
     DEFAULT_RESTAURANT_HOTLINE,
     DEFAULT_SUPPORT_WORK_END_HOUR,
     DEFAULT_SUPPORT_WORK_START_HOUR,
+    DEFAULT_TELEGRAM_MEDIA_TIMEOUT_SEC,
     DISALLOWED_ALLOWED_HOSTS,
+    MAX_PASSWORD_RESET_TIMEOUT,
+    MIN_PASSWORD_RESET_TIMEOUT,
     env_bool,
     env_decimal,
     env_int,
@@ -60,6 +85,64 @@ TELEGRAM_BOT_ENABLED = False if is_testing else env_bool('TELEGRAM_BOT_ENABLED',
 TELEGRAM_BOT_TOKEN = os.getenv('TELEGRAM_BOT_TOKEN', '').strip()
 TELEGRAM_SUPPORT_CHAT_ID = os.getenv('TELEGRAM_SUPPORT_CHAT_ID', '').strip()
 TELEGRAM_WEBHOOK_SECRET = os.getenv('TELEGRAM_WEBHOOK_SECRET', '').strip()
+TELEGRAM_MEDIA_TIMEOUT_SEC = env_int(
+    'TELEGRAM_MEDIA_TIMEOUT_SEC', DEFAULT_TELEGRAM_MEDIA_TIMEOUT_SEC
+)
+if TELEGRAM_MEDIA_TIMEOUT_SEC < 1:
+    raise ImproperlyConfigured('TELEGRAM_MEDIA_TIMEOUT_SEC must be >= 1')
+
+GEMINI_API_KEY = env_str('GEMINI_API_KEY', '')
+GEMINI_MODEL = env_str('GEMINI_MODEL', DEFAULT_GEMINI_MODEL)
+GEMINI_FALLBACK_MODEL = env_str('GEMINI_FALLBACK_MODEL', DEFAULT_GEMINI_FALLBACK_MODEL)
+GEMINI_VISION_MODEL = env_str('GEMINI_VISION_MODEL', DEFAULT_GEMINI_VISION_MODEL)
+GEMINI_EMBEDDING_MODEL = env_str('GEMINI_EMBEDDING_MODEL', DEFAULT_GEMINI_EMBEDDING_MODEL)
+GEMINI_TEMPERATURE = env_decimal('GEMINI_TEMPERATURE', DEFAULT_GEMINI_TEMPERATURE)
+if not (Decimal('0.0') <= GEMINI_TEMPERATURE <= Decimal('2.0')):
+    raise ImproperlyConfigured('GEMINI_TEMPERATURE must be between 0.0 and 2.0')
+GEMINI_MAX_TOKENS = env_int('GEMINI_MAX_TOKENS', DEFAULT_GEMINI_MAX_TOKENS)
+if GEMINI_MAX_TOKENS < 1:
+    raise ImproperlyConfigured('GEMINI_MAX_TOKENS must be >= 1')
+GEMINI_TIMEOUT_MS = env_int('GEMINI_TIMEOUT_MS', DEFAULT_GEMINI_TIMEOUT_MS)
+if GEMINI_TIMEOUT_MS < 1:
+    raise ImproperlyConfigured('GEMINI_TIMEOUT_MS must be >= 1')
+GEMINI_REASONING_EFFORT = env_str('GEMINI_REASONING_EFFORT', DEFAULT_GEMINI_REASONING_EFFORT)
+GEMINI_INCLUDE_THOUGHTS = env_bool('GEMINI_INCLUDE_THOUGHTS', DEFAULT_GEMINI_INCLUDE_THOUGHTS)
+GEMINI_CIRCUIT_BREAKER_THRESHOLD = env_int(
+    'GEMINI_CIRCUIT_BREAKER_THRESHOLD', DEFAULT_GEMINI_CIRCUIT_BREAKER_THRESHOLD
+)
+if GEMINI_CIRCUIT_BREAKER_THRESHOLD < 1:
+    raise ImproperlyConfigured('GEMINI_CIRCUIT_BREAKER_THRESHOLD must be >= 1')
+GEMINI_CIRCUIT_BREAKER_COOLDOWN_SEC = env_int(
+    'GEMINI_CIRCUIT_BREAKER_COOLDOWN_SEC', DEFAULT_GEMINI_CIRCUIT_BREAKER_COOLDOWN_SEC
+)
+if GEMINI_CIRCUIT_BREAKER_COOLDOWN_SEC < 1:
+    raise ImproperlyConfigured('GEMINI_CIRCUIT_BREAKER_COOLDOWN_SEC must be >= 1')
+
+AI_MENU_CACHE_TTL_SEC = env_int('AI_MENU_CACHE_TTL_SEC', DEFAULT_AI_MENU_CACHE_TTL_SEC)
+if AI_MENU_CACHE_TTL_SEC < 1:
+    raise ImproperlyConfigured('AI_MENU_CACHE_TTL_SEC must be >= 1')
+AI_MEMORY_SUMMARY_TRIGGER_MSGS = env_int(
+    'AI_MEMORY_SUMMARY_TRIGGER_MSGS', DEFAULT_AI_MEMORY_SUMMARY_TRIGGER_MSGS
+)
+if AI_MEMORY_SUMMARY_TRIGGER_MSGS < 2:
+    raise ImproperlyConfigured('AI_MEMORY_SUMMARY_TRIGGER_MSGS must be >= 2')
+AI_MAX_RESPONSE_SENTENCES = env_int(
+    'AI_MAX_RESPONSE_SENTENCES', DEFAULT_AI_MAX_RESPONSE_SENTENCES
+)
+if not (1 <= AI_MAX_RESPONSE_SENTENCES <= 10):
+    raise ImproperlyConfigured('AI_MAX_RESPONSE_SENTENCES must be between 1 and 10')
+AI_CHAT_MAX_ATTACHMENTS = env_int('AI_CHAT_MAX_ATTACHMENTS', DEFAULT_AI_CHAT_MAX_ATTACHMENTS)
+if not (1 <= AI_CHAT_MAX_ATTACHMENTS <= 10):
+    raise ImproperlyConfigured('AI_CHAT_MAX_ATTACHMENTS must be between 1 and 10')
+AI_CHAT_MAX_ATTACHMENT_MB = env_int(
+    'AI_CHAT_MAX_ATTACHMENT_MB', DEFAULT_AI_CHAT_MAX_ATTACHMENT_MB
+)
+if not (1 <= AI_CHAT_MAX_ATTACHMENT_MB <= 20):
+    raise ImproperlyConfigured('AI_CHAT_MAX_ATTACHMENT_MB must be between 1 and 20')
+
+RECEIPT_MERCHANT_NAME = env_str('RECEIPT_MERCHANT_NAME', DEFAULT_RECEIPT_MERCHANT_NAME)
+RECEIPT_MERCHANT_TAX_ID = env_str('RECEIPT_MERCHANT_TAX_ID', DEFAULT_RECEIPT_MERCHANT_TAX_ID)
+RECEIPT_FISCAL_POS_ID = env_str('RECEIPT_FISCAL_POS_ID', DEFAULT_RECEIPT_FISCAL_POS_ID)
 
 DJANGO_ADMIN_URL = normalize_admin_url(os.getenv('DJANGO_ADMIN_URL', 'admin/'))
 
@@ -77,7 +160,7 @@ if not is_testing and not DEBUG:
         )
 elif not SECRET_KEY:
     SECRET_KEY = (
-        'django-insecure-doublebite-dev-secret-key-change-in-production-2026!'  # noqa: S105 - dev/test fallback
+        'django-insecure-doublebite-dev-secret-key-change-in-production-2026!'  # noqa: S105
     )
 
 ALLOWED_HOSTS = [h.strip() for h in os.getenv('ALLOWED_HOSTS', '').split(',') if h.strip()]
@@ -141,11 +224,13 @@ MIDDLEWARE = [
     'django.middleware.security.SecurityMiddleware',
     'whitenoise.middleware.WhiteNoiseMiddleware',
     'django.middleware.csp.ContentSecurityPolicyMiddleware',
+    'config.middleware.SecurityHeadersMiddleware',
     'django.contrib.sessions.middleware.SessionMiddleware',
     'orders.middleware.PreserveSessionKeyMiddleware',
     'django.middleware.common.CommonMiddleware',
     'django.middleware.csrf.CsrfViewMiddleware',
     'django.contrib.auth.middleware.AuthenticationMiddleware',
+    'config.middleware.AdminLoginRateLimitMiddleware',
     'allauth.account.middleware.AccountMiddleware',
     'django.contrib.messages.middleware.MessageMiddleware',
     'django.middleware.clickjacking.XFrameOptionsMiddleware',
@@ -160,9 +245,12 @@ SECURE_CSP = {
     'connect-src': [CSP.SELF, 'https://api.stripe.com'],
     'frame-src': [CSP.SELF, 'https://checkout.stripe.com', 'https://js.stripe.com'],
     'frame-ancestors': [CSP.SELF],
+    'form-action': [CSP.SELF],
     'object-src': [CSP.NONE],
     'base-uri': [CSP.SELF],
 }
+if not DEBUG:
+    SECURE_CSP['upgrade-insecure-requests'] = True
 
 TRUST_PROXY_HEADERS = env_bool('TRUST_PROXY_HEADERS', False)
 TRUSTED_PROXY_IPS = [
@@ -289,6 +377,23 @@ else:
         }
     }
 
+PASSWORD_HASHERS = [
+    'django.contrib.auth.hashers.Argon2PasswordHasher',
+    'django.contrib.auth.hashers.PBKDF2PasswordHasher',
+    'django.contrib.auth.hashers.PBKDF2SHA1PasswordHasher',
+    'django.contrib.auth.hashers.BCryptSHA256PasswordHasher',
+    'django.contrib.auth.hashers.ScryptPasswordHasher',
+]
+
+PASSWORD_RESET_TIMEOUT = env_int(
+    'PASSWORD_RESET_TIMEOUT', DEFAULT_PASSWORD_RESET_TIMEOUT
+)
+if not (MIN_PASSWORD_RESET_TIMEOUT <= PASSWORD_RESET_TIMEOUT <= MAX_PASSWORD_RESET_TIMEOUT):
+    raise ImproperlyConfigured(
+        f'PASSWORD_RESET_TIMEOUT must be between {MIN_PASSWORD_RESET_TIMEOUT} '
+        f'and {MAX_PASSWORD_RESET_TIMEOUT} seconds'
+    )
+
 AUTH_PASSWORD_VALIDATORS = [
     {
         'NAME': 'django.contrib.auth.password_validation.UserAttributeSimilarityValidator',
@@ -322,6 +427,9 @@ STORAGES = {
     'default': {
         'BACKEND': 'django.core.files.storage.FileSystemStorage',
     },
+    'private_attachments': {
+        'BACKEND': 'support.storage.PrivateAttachmentStorage',
+    },
     'staticfiles': {
         'BACKEND': (
             'whitenoise.storage.CompressedManifestStaticFilesStorage'
@@ -333,6 +441,11 @@ STORAGES = {
 
 MEDIA_URL = '/media/'
 MEDIA_ROOT = BASE_DIR / 'media'
+PRIVATE_MEDIA_ROOT = (
+    Path(tempfile.gettempdir()) / 'double_bite_test_private_media'
+    if is_testing
+    else BASE_DIR / 'private_media'
+)
 
 DEFAULT_AUTO_FIELD = 'django.db.models.BigAutoField'
 
@@ -355,6 +468,11 @@ REQUEST_LOG_HANDLERS = (
 LOGGING = {
     'version': 1,
     'disable_existing_loggers': False,
+    'filters': {
+        'secret_redaction': {
+            '()': 'config.logging_filters.SecretRedactionFilter',
+        },
+    },
     'formatters': {
         'verbose': {
             'format': '{levelname} {asctime} {module} {message}',
@@ -365,6 +483,7 @@ LOGGING = {
         'console': {
             'class': 'logging.StreamHandler',
             'formatter': 'verbose',
+            'filters': ['secret_redaction'],
         },
         'file': {
             'class': 'logging.handlers.RotatingFileHandler',
@@ -374,10 +493,12 @@ LOGGING = {
             'encoding': 'utf-8',
             'delay': True,
             'formatter': 'verbose',
+            'filters': ['secret_redaction'],
         },
         'mail_admins': {
             'level': 'ERROR',
             'class': 'django.utils.log.AdminEmailHandler',
+            'filters': ['secret_redaction'],
         },
     },
     'loggers': {
@@ -405,6 +526,16 @@ LOGGING = {
             'handlers': ACTIVE_LOG_HANDLERS,
             'level': 'INFO',
             'propagate': True,
+        },
+        'httpx': {
+            'handlers': ACTIVE_LOG_HANDLERS,
+            'level': 'WARNING',
+            'propagate': False,
+        },
+        'httpcore': {
+            'handlers': ACTIVE_LOG_HANDLERS,
+            'level': 'WARNING',
+            'propagate': False,
         },
         'django.request': {
             'handlers': REQUEST_LOG_HANDLERS,
@@ -476,10 +607,15 @@ AUTHENTICATION_BACKENDS = [
     'allauth.account.auth_backends.AuthenticationBackend',
 ]
 
+ACCOUNT_ADAPTER = 'accounts.adapter.DoubleBiteAccountAdapter'
+ACCOUNT_EMAIL_SUBJECT_PREFIX = ''
 ACCOUNT_USER_MODEL_USERNAME_FIELD = None
 ACCOUNT_LOGIN_METHODS = {'email'}
 ACCOUNT_SIGNUP_FIELDS = ['email*']
 ACCOUNT_EMAIL_VERIFICATION = 'mandatory'
+ACCOUNT_EMAIL_CONFIRMATION_EXPIRE_DAYS = 1
+ACCOUNT_MAX_EMAIL_ADDRESSES = 3
+ACCOUNT_LOGOUT_ON_PASSWORD_CHANGE = False
 SOCIALACCOUNT_EMAIL_VERIFICATION = 'mandatory'
 SOCIALACCOUNT_AUTO_SIGNUP = True
 SOCIALACCOUNT_EMAIL_AUTHENTICATION = False

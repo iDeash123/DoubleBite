@@ -1,11 +1,52 @@
 from typing import Any
 
+from allauth.account import app_settings as account_app_settings
+from allauth.account.adapter import DefaultAccountAdapter
 from allauth.account.models import EmailAddress
 from allauth.socialaccount.adapter import DefaultSocialAccountAdapter
 from allauth.socialaccount.models import SocialLogin
+from config.constants import DEFAULT_RESTAURANT_ADDRESS, DEFAULT_RESTAURANT_HOTLINE
+from config.security import get_client_ip
 from config.validators import normalize_email
+from django.conf import settings
 from django.contrib.auth import get_user_model
 from django.http import HttpRequest
+from django.utils.encoding import force_str
+
+
+class DoubleBiteAccountAdapter(DefaultAccountAdapter):
+    """Account adapter providing Double Bite email branding and subject formatting."""
+
+    def get_client_ip(self, request: HttpRequest) -> str:
+        ip = get_client_ip(request)
+        if not ip:
+            return super().get_client_ip(request)
+        return ip
+
+    def format_email_subject(self, subject: str) -> str:
+        prefix = account_app_settings.EMAIL_SUBJECT_PREFIX
+        if prefix is None:
+            return force_str(subject)
+        return f'{prefix}{force_str(subject)}'
+
+    def send_mail(self, template_prefix: str, email: str, context: dict[str, Any]) -> None:
+        enriched_context: dict[str, Any] = {
+            'restaurant_address': (
+                getattr(settings, 'RESTAURANT_ADDRESS', '')
+                or DEFAULT_RESTAURANT_ADDRESS
+            ),
+            'restaurant_hotline': (
+                getattr(settings, 'RESTAURANT_HOTLINE', '')
+                or DEFAULT_RESTAURANT_HOTLINE
+            ),
+        }
+        user = context.get('user')
+        if user is not None and not context.get('customer_name'):
+            full_name = user.get_full_name() if hasattr(user, 'get_full_name') else ''
+            if full_name:
+                enriched_context['customer_name'] = full_name
+        enriched_context.update(context)
+        super().send_mail(template_prefix, email, enriched_context)
 
 
 class AccountSecuritySocialAdapter(DefaultSocialAccountAdapter):

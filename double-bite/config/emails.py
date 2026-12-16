@@ -62,6 +62,7 @@ def send_templated_email(
     html_template: str | None = None,
     txt_template: str | None = None,
     include_html: bool = True,
+    attachments: Sequence[tuple[str, bytes, str]] | None = None,
 ) -> int:
     if not recipient_list:
         return 0
@@ -127,6 +128,9 @@ def send_templated_email(
         )
         if html_content:
             message.attach_alternative(html_content, 'text/html')
+        if attachments:
+            for filename, content, mimetype in attachments:
+                message.attach(filename, content, mimetype)
         return message.send(fail_silently=fail_silently)
     except Exception as e:
         logger.error('Failed to send email to %s: %s', recipients, e)

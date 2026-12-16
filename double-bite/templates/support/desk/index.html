@@ -28,8 +28,17 @@
   >
     <div class="px-3.5 pt-3.5 pb-2.5 border-b border-db-linen bg-db-paper shrink-0 space-y-2.5">
       <div class="flex items-center justify-between gap-2">
-        <h1 class="font-serif text-xl font-medium text-db-text">Пульт підтримки</h1>
-        <span class="font-mono tabular-nums text-[11px] text-db-subtle">{{ working_hours_label|default:"10:00–22:00" }}</span>
+        <h1 class="font-display text-xl font-medium text-db-text">Пульт підтримки</h1>
+        <div class="flex items-center gap-2">
+          <a
+            href="{% url 'support:desk_logs' %}"
+            class="px-2.5 py-1 rounded-md border border-db-linen bg-white hover:bg-db-boucle text-db-crust-dark text-[11px] font-sans font-medium inline-flex items-center gap-1 transition-colors whitespace-nowrap"
+            title="Перейти до журналу логів AI та дій персоналу"
+          >
+            <span>Логи та дії</span>
+          </a>
+          <span class="font-mono tabular-nums text-[11px] text-db-subtle">{{ working_hours_label|default:"10:00–22:00" }}</span>
+        </div>
       </div>
       <div class="relative">
         <label for="desk-search-input" class="sr-only">Пошук звернень</label>
@@ -69,7 +78,7 @@
               <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"></path>
             </svg>
           </div>
-          <h2 class="font-serif text-2xl font-medium text-db-text">Немає звернень в очікуванні</h2>
+          <h2 class="font-display text-2xl font-medium text-db-text">Немає звернень в очікуванні</h2>
           <p class="font-sans text-sm text-db-muted leading-relaxed">
             Оберіть діалог у лівій панелі або переключіться на вкладки «В роботі» чи «Активні AI», щоб переглянути переписку чи перехопити чат.
           </p>
@@ -89,6 +98,42 @@
       </div>
     {% endif %}
   </main>
+
+  <dialog
+    id="desk-image-preview-dialog"
+    closedby="any"
+    aria-label="Перегляд фото"
+    @cancel.prevent="closeImagePreview()"
+    @close="handleImagePreviewClose()"
+    @pointerdown="handleImagePreviewPointerDown($event)"
+    @pointerup="handleImagePreviewPointerUp($event)"
+    class="db-photo-dialog fixed inset-0 m-auto z-[60] max-w-[520px] w-[calc(100%-2rem)] max-h-[70vh] bg-white rounded-2xl p-1.5 shadow-2xl border border-db-linen overflow-hidden backdrop:bg-black/55"
+  >
+    <div class="flex flex-col max-h-[calc(70vh-0.75rem)]">
+      <div class="flex items-center justify-end pb-0 shrink-0">
+        <button
+          type="button"
+          autofocus
+          @click="closeImagePreview()"
+          aria-label="Закрити перегляд фото"
+          class="min-w-[44px] min-h-[44px] inline-flex items-center justify-center rounded-xl text-db-muted hover:text-db-text hover:bg-db-boucle transition-colors cursor-pointer"
+        >
+          <svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <line x1="18" y1="6" x2="6" y2="18"></line>
+            <line x1="6" y1="6" x2="18" y2="18"></line>
+          </svg>
+        </button>
+      </div>
+      <div class="flex-1 min-h-0 flex items-center justify-center overflow-hidden">
+        <img
+          x-show="previewImageUrl"
+          :src="previewImageUrl"
+          alt="Перегляд вкладеного фото"
+          class="max-h-[calc(70vh-3.5rem)] w-auto max-w-full mx-auto object-contain rounded-xl block"
+        >
+      </div>
+    </div>
+  </dialog>
 </div>
 
 <script nonce="{{ csp_nonce }}">
@@ -102,6 +147,15 @@ function supportDeskController(initial) {
     assignedOperatorId: initial.assignedOperatorId || '',
     isOwnedByMe: Boolean(initial.isOwnedByMe),
     replyText: '',
+    pendingAttachments: [],
+    replyDragOver: false,
+    replyDragDepth: 0,
+    previewImageUrl: '',
+    previewImageOpen: false,
+    previewPressedOutside: false,
+    previewTriggerEl: null,
+    trackedBlobUrls: [],
+    attKeySeq: 0,
     sending: false,
     actionLoading: false,
     errorBanner: '',
@@ -132,6 +186,7 @@ function supportDeskController(initial) {
     beforeRequestHandler: null,
     afterSwapHandler: null,
     htmxErrorHandler: null,
+    previewEscHandler: null,
 
     init() {
       this.isDesktopViewport = this.isDesktop();
@@ -284,12 +339,25 @@ function supportDeskController(initial) {
         }
       };
       document.addEventListener('visibilitychange', this.visibilityHandler);
+      this.previewEscHandler = (evt) => {
+        if (evt.key === 'Escape' && this.previewImageOpen) {
+          evt.preventDefault();
+          evt.stopPropagation();
+          this.closeImagePreview();
+        }
+      };
+      document.addEventListener('keydown', this.previewEscHandler, true);
       this.startRealtime(false);
     },
 
     destroy() {
       this.stopRealtime();
+      this.closeImagePreview();
+      this.revokeAllBlobUrls();
       this.closeContextDrawer({ restoreFocus: false });
+      if (this.previewEscHandler) {
+        document.removeEventListener('keydown', this.previewEscHandler, true);
+      }
       if (this.desktopMediaQuery && this.desktopMediaHandler) {
         if (typeof this.desktopMediaQuery.removeEventListener === 'function') {
           this.desktopMediaQuery.removeEventListener('change', this.desktopMediaHandler);
@@ -465,6 +533,9 @@ function supportDeskController(initial) {
       this.activeSessionUuid = uuid;
       this.errorBanner = '';
       this.replyText = '';
+      this.resetReplyHeight();
+      this.clearPendingAttachments();
+      this.closeImagePreview();
       this.closeContextDrawer({ restoreFocus: false });
       this.expandedPast = {};
       this.mobileView = 'chat';
@@ -521,6 +592,7 @@ function supportDeskController(initial) {
           this.errorBanner = (data && data.error) || 'Не вдалося виконати дію.';
         }
         if (res.ok && data) {
+          this.clearPendingAttachments();
           if (data.status === 'ACTIVE') {
             this.activeTab = 'ai';
           } else if (data.status === 'RESOLVED') {
@@ -540,6 +612,22 @@ function supportDeskController(initial) {
       }
     },
 
+    autoResizeReply() {
+      if (typeof document === 'undefined' || typeof document.getElementById !== 'function') return;
+      const el = document.getElementById('desk-reply-input');
+      if (!el || !el.style) return;
+      el.style.height = 'auto';
+      el.style.height = Math.min(el.scrollHeight || 48, 144) + 'px';
+    },
+
+    resetReplyHeight() {
+      if (typeof document === 'undefined' || typeof document.getElementById !== 'function') return;
+      const el = document.getElementById('desk-reply-input');
+      if (el && el.style) {
+        el.style.height = '';
+      }
+    },
+
     handleReplyKeydown(evt) {
       if (evt.key === 'Enter' && !evt.shiftKey) {
         evt.preventDefault();
@@ -556,23 +644,359 @@ function supportDeskController(initial) {
       this.pollActiveSession();
     },
 
+    isAudioFile(file) {
+      if (!file) return false;
+      const mime = String(file.type || '').split(';')[0].trim().toLowerCase();
+      if (mime.startsWith('audio/') || mime === 'video/webm' || mime === 'application/ogg') {
+        return true;
+      }
+      const name = String(file.name || '').toLowerCase();
+      const dot = name.lastIndexOf('.');
+      if (dot === -1) return false;
+      const ext = name.slice(dot);
+      return ['.ogg', '.oga', '.opus', '.mp3', '.wav', '.m4a', '.aac', '.flac', '.wma', '.amr', '.webm'].includes(ext);
+    },
+
+    isSupportedImageFile(file) {
+      if (!file) return false;
+      const mime = String(file.type || '').split(';')[0].trim().toLowerCase();
+      if (mime === 'image/jpeg' || mime === 'image/jpg' || mime === 'image/png' || mime === 'image/webp') {
+        return true;
+      }
+      if (!mime) {
+        const name = String(file.name || '').toLowerCase();
+        const dot = name.lastIndexOf('.');
+        if (dot !== -1) {
+          const ext = name.slice(dot);
+          return ['.jpg', '.jpeg', '.png', '.webp'].includes(ext);
+        }
+      }
+      return false;
+    },
+
+    createPreviewUrl(file) {
+      if (typeof URL !== 'undefined' && URL && typeof URL.createObjectURL === 'function') {
+        try {
+          const blobUrl = URL.createObjectURL(file);
+          if (typeof blobUrl === 'string' && blobUrl) {
+            this.trackedBlobUrls.push(blobUrl);
+            return blobUrl;
+          }
+        } catch (e) {}
+      }
+      return '';
+    },
+
+    revokeBlobUrl(url) {
+      if (!url || typeof url !== 'string' || !url.startsWith('blob:')) return;
+      const idx = this.trackedBlobUrls.indexOf(url);
+      if (idx !== -1) {
+        this.trackedBlobUrls.splice(idx, 1);
+      }
+      if (typeof URL !== 'undefined' && URL && typeof URL.revokeObjectURL === 'function') {
+        try {
+          URL.revokeObjectURL(url);
+        } catch (e) {}
+      }
+    },
+
+    revokeAllBlobUrls() {
+      const urls = this.trackedBlobUrls.slice();
+      this.trackedBlobUrls = [];
+      if (typeof URL !== 'undefined' && URL && typeof URL.revokeObjectURL === 'function') {
+        for (const url of urls) {
+          try {
+            URL.revokeObjectURL(url);
+          } catch (e) {}
+        }
+      }
+    },
+
+    isFileDragEvent(event) {
+      const dt = event && event.dataTransfer;
+      if (!dt) return false;
+      const types = dt.types;
+      if (!types) return Boolean(dt.files && dt.files.length > 0);
+      if (typeof types.includes === 'function') {
+        return types.includes('Files');
+      }
+      if (typeof types.contains === 'function') {
+        return types.contains('Files');
+      }
+      return Array.from(types).includes('Files');
+    },
+
+    addPendingFiles(fileList) {
+      if (!fileList) return;
+      const files = Array.from(fileList);
+      if (files.length === 0) return;
+      this.errorBanner = '';
+      const maxCount = 3;
+      const maxBytes = 5 * 1024 * 1024;
+      for (const file of files) {
+        if (this.isAudioFile(file)) {
+          this.errorBanner = 'Голосові повідомлення не підтримуються — будь ласка, напишіть текстом.';
+          continue;
+        }
+        if (!this.isSupportedImageFile(file)) {
+          this.errorBanner = 'Підтримуються лише зображення у форматах JPEG, PNG або WebP.';
+          continue;
+        }
+        if (typeof file.size === 'number' && file.size > maxBytes) {
+          this.errorBanner = 'Розмір файлу перевищує 5 МБ.';
+          continue;
+        }
+        if (this.pendingAttachments.length >= maxCount) {
+          this.errorBanner = 'Можна прикріпити не більше 3 зображень за одне повідомлення.';
+          break;
+        }
+        const key = 'desk-att-' + (++this.attKeySeq);
+        const instantUrl = this.createPreviewUrl(file);
+        this.pendingAttachments.push({
+          key,
+          file,
+          name: file.name || 'photo',
+          previewUrl: instantUrl,
+        });
+        if (!instantUrl && typeof FileReader === 'function') {
+          try {
+            const reader = new FileReader();
+            reader.onload = () => {
+              const target = this.pendingAttachments.find((a) => a.key === key);
+              if (target && typeof reader.result === 'string') {
+                target.previewUrl = reader.result;
+              }
+            };
+            reader.readAsDataURL(file);
+          } catch (e) {}
+        }
+      }
+    },
+
+    removePendingAttachment(key) {
+      const removed = this.pendingAttachments.find((a) => a.key === key);
+      if (removed && removed.previewUrl) {
+        this.revokeBlobUrl(removed.previewUrl);
+      }
+      this.pendingAttachments = this.pendingAttachments.filter((a) => a.key !== key);
+    },
+
+    clearPendingAttachments() {
+      for (const item of this.pendingAttachments) {
+        if (item && item.previewUrl) {
+          this.revokeBlobUrl(item.previewUrl);
+        }
+      }
+      this.pendingAttachments = [];
+      this.replyDragOver = false;
+      this.replyDragDepth = 0;
+      const inputEl = typeof document !== 'undefined' ? document.getElementById('desk-reply-file-input') : null;
+      if (inputEl) {
+        try {
+          inputEl.value = '';
+        } catch (e) {}
+      }
+    },
+
+    openReplyFilePicker() {
+      if (this.sending || this.pendingAttachments.length >= 3) return;
+      const inputEl = typeof document !== 'undefined' ? document.getElementById('desk-reply-file-input') : null;
+      if (inputEl && typeof inputEl.click === 'function') {
+        inputEl.click();
+      }
+    },
+
+    handleReplyFileChange(event) {
+      if (!event || !event.target) return;
+      if (event.target.files && event.target.files.length > 0) {
+        this.addPendingFiles(event.target.files);
+      }
+      try {
+        event.target.value = '';
+      } catch (e) {}
+    },
+
+    handleReplyPaste(event) {
+      if (!event || !event.clipboardData) return;
+      const extracted = [];
+      if (event.clipboardData.items && event.clipboardData.items.length > 0) {
+        for (const item of Array.from(event.clipboardData.items)) {
+          if (item && item.kind === 'file' && typeof item.getAsFile === 'function') {
+            const f = item.getAsFile();
+            if (f) extracted.push(f);
+          }
+        }
+      } else if (event.clipboardData.files && event.clipboardData.files.length > 0) {
+        extracted.push(...Array.from(event.clipboardData.files));
+      }
+      if (extracted.length > 0) {
+        this.addPendingFiles(extracted);
+        const plainText = typeof event.clipboardData.getData === 'function'
+          ? event.clipboardData.getData('text/plain')
+          : '';
+        if (!plainText && typeof event.preventDefault === 'function') {
+          event.preventDefault();
+        }
+      }
+    },
+
+    handleReplyDragEnter(event) {
+      if (!this.isFileDragEvent(event)) return;
+      this.replyDragDepth += 1;
+      this.replyDragOver = true;
+    },
+
+    handleReplyDragOver(event) {
+      if (!this.isFileDragEvent(event)) return;
+      this.replyDragOver = true;
+    },
+
+    handleReplyDragLeave() {
+      if (this.replyDragDepth > 0) {
+        this.replyDragDepth -= 1;
+      }
+      if (this.replyDragDepth === 0) {
+        this.replyDragOver = false;
+      }
+    },
+
+    handleReplyDrop(event) {
+      this.replyDragDepth = 0;
+      this.replyDragOver = false;
+      if (this.sending) return;
+      if (event && event.dataTransfer && event.dataTransfer.files && event.dataTransfer.files.length > 0) {
+        this.addPendingFiles(event.dataTransfer.files);
+      }
+    },
+
+    openImagePreview(url) {
+      if (!url) return;
+      this.previewTriggerEl = (typeof document !== 'undefined' && document && document.activeElement)
+        ? document.activeElement
+        : null;
+      this.previewImageUrl = String(url);
+      this.previewImageOpen = true;
+      this.$nextTick(() => {
+        const dlg = typeof document !== 'undefined' ? document.getElementById('desk-image-preview-dialog') : null;
+        if (dlg && typeof dlg.showModal === 'function' && !dlg.open) {
+          try {
+            dlg.showModal();
+          } catch (e) {}
+        }
+      });
+    },
+
+    restoreFocusAfterPreview() {
+      const trigger = this.previewTriggerEl;
+      this.previewTriggerEl = null;
+      if (trigger && trigger.isConnected !== false && typeof trigger.focus === 'function') {
+        const focusEl = () => {
+          try {
+            trigger.focus({ preventScroll: true });
+          } catch (e) {}
+        };
+        if (typeof this.$nextTick === 'function') {
+          this.$nextTick(focusEl);
+        } else {
+          focusEl();
+        }
+      }
+    },
+
+    closeImagePreview() {
+      const wasOpen = this.previewImageOpen;
+      const dlg = typeof document !== 'undefined' ? document.getElementById('desk-image-preview-dialog') : null;
+      if (dlg && dlg.open && typeof dlg.close === 'function') {
+        try {
+          dlg.close();
+        } catch (e) {}
+      }
+      this.previewImageOpen = false;
+      this.previewImageUrl = '';
+      this.previewPressedOutside = false;
+      if (wasOpen) {
+        this.restoreFocusAfterPreview();
+      }
+    },
+
+    handleImagePreviewClose() {
+      const wasOpen = this.previewImageOpen;
+      this.previewImageOpen = false;
+      this.previewImageUrl = '';
+      this.previewPressedOutside = false;
+      if (wasOpen) {
+        this.restoreFocusAfterPreview();
+      }
+    },
+
+    supportsDialogClosedBy() {
+      return typeof HTMLDialogElement !== 'undefined' && 'closedBy' in HTMLDialogElement.prototype;
+    },
+
+    isPointOutsidePreviewDialog(event, dlg) {
+      if (!event || !dlg || typeof dlg.getBoundingClientRect !== 'function') return false;
+      const r = dlg.getBoundingClientRect();
+      return (
+        event.clientX < r.left ||
+        event.clientX > r.right ||
+        event.clientY < r.top ||
+        event.clientY > r.bottom
+      );
+    },
+
+    handleImagePreviewPointerDown(event) {
+      if (this.supportsDialogClosedBy()) return;
+      const dlg = typeof document !== 'undefined' ? document.getElementById('desk-image-preview-dialog') : null;
+      this.previewPressedOutside = this.isPointOutsidePreviewDialog(event, dlg);
+    },
+
+    handleImagePreviewPointerUp(event) {
+      if (this.supportsDialogClosedBy()) return;
+      const dlg = typeof document !== 'undefined' ? document.getElementById('desk-image-preview-dialog') : null;
+      const shouldClose = this.previewPressedOutside && this.isPointOutsidePreviewDialog(event, dlg);
+      this.previewPressedOutside = false;
+      if (shouldClose) {
+        this.closeImagePreview();
+      }
+    },
+
     async sendReply() {
       const content = this.replyText.trim();
-      if (!content || !this.activeSessionUuid || this.sending) return;
+      const attachmentsSnapshot = this.pendingAttachments.slice();
+      if ((!content && attachmentsSnapshot.length === 0) || !this.activeSessionUuid || this.sending) return;
       const targetUuid = this.activeSessionUuid;
       this.sending = true;
       this.errorBanner = '';
       try {
-        const res = await fetch(
-          `/support/desk/api/sessions/${encodeURIComponent(targetUuid)}/reply/`,
-          {
+        let fetchOptions = null;
+        if (attachmentsSnapshot.length > 0 && typeof FormData === 'function') {
+          const formData = new FormData();
+          formData.append('message', content);
+          for (const item of attachmentsSnapshot) {
+            if (item && item.file) {
+              formData.append('attachments[]', item.file);
+            }
+          }
+          fetchOptions = {
+            method: 'POST',
+            headers: {
+              'X-CSRFToken': this.getCsrfToken(),
+            },
+            body: formData,
+          };
+        } else {
+          fetchOptions = {
             method: 'POST',
             headers: {
               'Content-Type': 'application/json',
               'X-CSRFToken': this.getCsrfToken(),
             },
             body: JSON.stringify({ message: content }),
-          }
+          };
+        }
+        const res = await fetch(
+          `/support/desk/api/sessions/${encodeURIComponent(targetUuid)}/reply/`,
+          fetchOptions
         );
         let data = null;
         try {
@@ -588,6 +1012,8 @@ function supportDeskController(initial) {
 
         if (res.ok && data && data.message) {
           this.replyText = '';
+          this.resetReplyHeight();
+          this.clearPendingAttachments();
           this.appendMessages([data.message], { advanceCursor: false });
           if (!this.sseConnected) {
             if (this.pollingInFlight) {
@@ -742,12 +1168,42 @@ function supportDeskController(initial) {
           time.textContent = msg.created_at || '';
           meta.appendChild(time);
 
-          const body = document.createElement('div');
-          body.className = 'font-sans text-sm leading-relaxed break-words whitespace-pre-line';
-          body.textContent = msg.content || '';
-
           bubble.appendChild(meta);
-          bubble.appendChild(body);
+
+          const attachments = Array.isArray(msg.attachments) ? msg.attachments.filter((a) => a && a.url) : [];
+          if (attachments.length > 0) {
+            const attWrap = document.createElement('div');
+            attWrap.className = attachments.length === 1
+              ? ('max-w-full' + (msg.content ? ' mb-2' : ''))
+              : ('flex flex-wrap gap-1.5 max-w-full' + (msg.content ? ' mb-2' : ''));
+            for (const att of attachments) {
+              const btn = document.createElement('button');
+              btn.type = 'button';
+              btn.setAttribute('aria-label', 'Переглянути фото');
+              btn.className = attachments.length === 1
+                ? 'block max-w-full p-0 border-0 bg-transparent rounded-xl overflow-hidden cursor-zoom-in'
+                : 'block shrink-0 p-0 border-0 bg-transparent rounded-lg overflow-hidden cursor-zoom-in';
+              btn.addEventListener('click', () => this.openImagePreview(att.url));
+
+              const img = document.createElement('img');
+              img.src = att.url;
+              img.alt = 'Вкладене фото';
+              img.loading = 'lazy';
+              img.className = attachments.length === 1
+                ? 'max-w-[160px] max-h-[120px] w-auto h-auto object-cover rounded-xl border border-db-linen cursor-zoom-in block'
+                : 'w-[80px] h-[80px] max-w-[80px] max-h-[80px] object-cover rounded-lg border border-db-linen cursor-zoom-in block';
+              btn.appendChild(img);
+              attWrap.appendChild(btn);
+            }
+            bubble.appendChild(attWrap);
+          }
+
+          if (msg.content) {
+            const body = document.createElement('div');
+            body.className = 'font-sans text-sm leading-relaxed break-words whitespace-pre-line';
+            body.textContent = msg.content || '';
+            bubble.appendChild(body);
+          }
           row.appendChild(bubble);
         }
 

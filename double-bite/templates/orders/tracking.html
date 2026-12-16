@@ -9,7 +9,7 @@
   <nav class="flex items-center flex-wrap gap-1.5 text-xs font-sans text-db-muted mb-6" aria-label="Хлібні крихти">
     <a href="/" class="hover:text-db-text transition-colors">Головна</a>
     <span class="text-db-subtle" aria-hidden="true">/</span>
-    <a href="{% url 'menu:catalog' %}" class="hover:text-db-text transition-colors">Меню</a>
+    <a href="{% url 'orders:order_lookup' %}" class="hover:text-db-text transition-colors">Відстеження</a>
     <span class="text-db-subtle" aria-hidden="true">/</span>
     <span class="text-db-text font-medium font-mono db-tabular">{{ order.order_number }}</span>
   </nav>
@@ -19,9 +19,28 @@
       <span class="font-sans text-xs font-medium text-db-crust-dark tracking-wide block mb-1.5">
         Трекінг доставки в реальному часі
       </span>
-      <h1 class="font-serif text-3xl sm:text-5xl font-medium text-db-text tracking-tight">
+      <h1 class="font-display text-3xl sm:text-5xl font-medium text-db-text tracking-tight">
         Замовлення <span class="font-mono db-tabular">{{ order.order_number }}</span>
       </h1>
+      <div class="mt-3 flex flex-wrap items-center gap-2.5">
+        <span class="inline-flex items-center gap-2 px-3 py-1.5 rounded-lg bg-db-boucle border border-db-linen font-mono db-tabular text-xs font-semibold text-db-text">
+          <span>Код:</span>
+          <span data-order-code="{{ order.order_number }}">{{ order.order_number }}</span>
+        </span>
+        <button
+          type="button"
+          data-copy-order-code="{{ order.order_number }}"
+          class="min-h-[36px] px-3 py-1.5 rounded-lg border border-db-linen bg-white text-db-text text-xs font-sans font-medium hover:border-db-noir/30 transition-colors cursor-pointer"
+        >
+          Копіювати код
+        </button>
+        <a
+          href="{% url 'orders:order_lookup' %}"
+          class="min-h-[36px] px-3 py-1.5 rounded-lg text-xs font-sans font-medium text-db-muted hover:text-db-text transition-colors inline-flex items-center"
+        >
+          Знайти інше замовлення
+        </a>
+      </div>
     </div>
     <div class="font-sans text-xs text-db-muted">
       Створено: <span class="font-mono db-tabular text-db-text font-medium">{{ order.created_at|date:"d.m.Y H:i" }}</span>
@@ -39,7 +58,7 @@
       <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-4 border-b border-db-linen pb-5 mb-6">
         <div>
           <span class="font-sans text-xs text-db-subtle block mb-1">Поточний статус</span>
-          <div class="font-serif text-2xl sm:text-3xl font-medium text-db-text">
+          <div class="font-display text-2xl sm:text-3xl font-medium text-db-text">
             {{ order.get_status_display }}
           </div>
         </div>
@@ -265,8 +284,21 @@
         </div>
       {% endif %}
 
-      {% if can_pay_online or can_cancel %}
+      {% if can_pay_online or can_cancel or can_download_receipt %}
         <div class="pt-5 mt-5 border-t border-db-linen flex flex-wrap items-center justify-end gap-3">
+          {% if can_download_receipt %}
+            <a
+              href="{% url 'orders:order_receipt_pdf' order.order_number %}{% if request.GET.t %}?t={{ request.GET.t|urlencode }}{% endif %}"
+              target="_blank"
+              rel="noopener noreferrer"
+              class="min-h-[44px] px-5 py-2.5 rounded-lg border border-db-linen bg-db-boucle text-db-text text-sm font-sans font-medium hover:border-db-noir/40 hover:bg-white transition-colors inline-flex items-center gap-2"
+            >
+              <svg class="w-4 h-4 shrink-0" fill="none" stroke="currentColor" stroke-width="1.9" viewBox="0 0 24 24" aria-hidden="true">
+                <path stroke-linecap="round" stroke-linejoin="round" d="M12 3v12m0 0l4-4m-4 4l-4-4M4 17v2a2 2 0 002 2h12a2 2 0 002-2v-2"/>
+              </svg>
+              <span>Завантажити чек (PDF)</span>
+            </a>
+          {% endif %}
           {% if can_pay_online %}
             <form method="post" action="{% url 'orders:stripe_checkout' order.order_number %}">
               {% csrf_token %}
@@ -296,7 +328,7 @@
 
     <div class="grid grid-cols-1 lg:grid-cols-12 gap-6 sm:gap-8 items-start">
       <div class="lg:col-span-8 bg-white p-6 sm:p-8 rounded-2xl border border-db-linen shadow-sm">
-        <h2 class="font-serif text-2xl font-medium text-db-text border-b border-db-linen pb-3.5 mb-4">
+        <h2 class="font-display text-2xl font-medium text-db-text border-b border-db-linen pb-3.5 mb-4">
           Позиції у замовленні
         </h2>
 
@@ -323,6 +355,25 @@
           {% endfor %}
         </div>
 
+        {% if order.discount_amount > 0 or order.delivery_fee_amount > 0 %}
+          <div class="border-t border-db-linen pt-4 mt-4 space-y-2 text-sm font-sans">
+            <div class="flex justify-between items-baseline text-db-muted">
+              <span>Сума страв</span>
+              <span class="font-mono db-tabular text-db-text">{{ order.subtotal_amount|format_price }}</span>
+            </div>
+            {% if order.discount_amount > 0 %}
+              <div class="flex justify-between items-baseline text-emerald-700">
+                <span>Знижка{% if order.applied_promotion %} ({{ order.applied_promotion.title }}){% endif %}</span>
+                <span class="font-mono db-tabular font-medium">-{{ order.discount_amount|format_price }}</span>
+              </div>
+            {% endif %}
+            <div class="flex justify-between items-baseline text-db-muted">
+              <span>Доставка</span>
+              <span class="font-mono db-tabular text-db-text">{% if order.delivery_fee_amount > 0 %}{{ order.delivery_fee_amount|format_price }}{% else %}Безкоштовно{% endif %}</span>
+            </div>
+          </div>
+        {% endif %}
+
         <div class="border-t border-db-linen pt-4 mt-4 flex justify-between items-baseline">
           <span class="font-sans text-sm font-medium text-db-muted">Загальна вартість</span>
           <span class="font-mono db-tabular text-2xl font-semibold text-db-text">{{ order.total_amount|format_price }}</span>
@@ -330,7 +381,7 @@
       </div>
 
       <div class="lg:col-span-4 bg-white p-6 sm:p-7 rounded-2xl border border-db-linen shadow-sm space-y-4">
-        <h2 class="font-serif text-2xl font-medium text-db-text border-b border-db-linen pb-3.5">
+        <h2 class="font-display text-2xl font-medium text-db-text border-b border-db-linen pb-3.5">
           Деталі доставки
         </h2>
 
@@ -351,6 +402,12 @@
             <dt class="text-xs text-db-subtle">Спосіб оплати</dt>
             <dd class="text-db-text font-medium mt-0.5">{{ order.get_payment_method_display }} ({{ order.get_payment_status_display }})</dd>
           </div>
+          {% if order.receipt_number %}
+            <div>
+              <dt class="text-xs text-db-subtle">Номер чека</dt>
+              <dd class="font-mono db-tabular text-db-text font-medium mt-0.5">{{ order.receipt_number }}</dd>
+            </div>
+          {% endif %}
           {% if order.notes %}
             <div>
               <dt class="text-xs text-db-subtle">Коментар</dt>
@@ -369,6 +426,23 @@
     var btn = evt.target && evt.target.closest ? evt.target.closest('button[data-confirm]') : null;
     if (btn && !window.confirm(btn.getAttribute('data-confirm'))) {
       evt.preventDefault();
+      return;
+    }
+    var copyBtn = evt.target && evt.target.closest ? evt.target.closest('button[data-copy-order-code]') : null;
+    if (copyBtn) {
+      var code = copyBtn.getAttribute('data-copy-order-code') || '';
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(code).then(function() {
+          if (copyBtn._copyResetTimer) {
+            window.clearTimeout(copyBtn._copyResetTimer);
+          }
+          copyBtn.textContent = 'Скопійовано';
+          copyBtn._copyResetTimer = window.setTimeout(function() {
+            copyBtn.textContent = 'Копіювати код';
+            copyBtn._copyResetTimer = null;
+          }, 2000);
+        }).catch(function() {});
+      }
     }
   });
 </script>

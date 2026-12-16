@@ -1,35 +1,60 @@
 {% extends "emails/base_email.html" %}
 
-{% block title %}Квитанція про оплату #{{ order.order_number }} — Double Bite{% endblock %}
+{% block title %}Фіскальний чек #{{ order.order_number }} — Double Bite{% endblock %}
 
 {% block content %}
 <div style="margin-bottom: 24px;">
-  <div style="font-family: 'JetBrains Mono', monospace; font-size: 11px; text-transform: uppercase; letter-spacing: 1.5px; color: #8C8C8C; margin-bottom: 8px;">Електронний чек Stripe</div>
+  <div style="font-family: 'JetBrains Mono', monospace; font-size: 11px; text-transform: uppercase; letter-spacing: 1.5px; color: #8C8C8C; margin-bottom: 8px;">Фіскальний електронний чек Stripe</div>
   <h2 style="font-size: 20px; font-weight: 700; color: #262626; margin: 0 0 16px 0; letter-spacing: -0.5px;">Оплату успішно здійснено</h2>
   <p style="font-size: 14px; line-height: 1.6; color: #262626; margin: 0 0 20px 0;">
-    Шановний(-а) {{ order.customer_name }}, ваша онлайн-оплата замовлення <strong class="mono">#{{ order.order_number }}</strong> була успішно підтверджена через платіжну систему Stripe.
+    Шановний(-а) {{ order.customer_name }}, ваша онлайн-оплата замовлення <strong class="mono">#{{ order.order_number }}</strong> успішно підтверджена через платіжну систему Stripe. PDF-чек прикріплено до цього листа.
   </p>
 
-  <div style="background-color: #F6F6F6; border: 1px solid #E5E5E5; padding: 20px; margin: 24px 0;">
+  <div style="background-color: #F6F6F6; border: 1px dashed #262626; padding: 20px; margin: 24px 0;">
+    {% if receipt %}
+    <div style="text-align: center; border-bottom: 1px dashed #CCCCCC; padding-bottom: 12px; margin-bottom: 14px;">
+      <div class="mono" style="font-family: 'JetBrains Mono', 'Courier New', monospace; font-size: 14px; font-weight: 700; color: #262626; letter-spacing: 1px;">DOUBLE BITE</div>
+      <div class="mono" style="font-family: 'JetBrains Mono', 'Courier New', monospace; font-size: 11px; color: #262626; margin-top: 4px;">{{ receipt.merchant_name }}</div>
+      <div class="mono" style="font-family: 'JetBrains Mono', 'Courier New', monospace; font-size: 10px; color: #737373; margin-top: 2px;">ЄДРПОУ/ІПН: {{ receipt.merchant_tax_id }} · ФН: {{ receipt.fiscal_pos_id }}</div>
+    </div>
+    {% endif %}
     <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="border-collapse: collapse;">
+      {% if receipt and receipt.receipt_number %}
       <tr>
-        <td align="left" valign="top" style="padding: 0 12px 12px 0; font-family: 'JetBrains Mono', monospace; font-size: 11px; text-transform: uppercase; color: #8C8C8C;">Номер замовлення:</td>
-        <td align="right" valign="top" class="mono" style="padding: 0 0 12px 0; font-family: 'JetBrains Mono', 'Courier New', monospace; font-size: 12px; font-weight: 700; color: #262626;">#{{ order.order_number }}</td>
+        <td align="left" valign="top" style="padding: 0 12px 10px 0; font-family: 'JetBrains Mono', monospace; font-size: 11px; text-transform: uppercase; color: #8C8C8C;">Номер чека:</td>
+        <td align="right" valign="top" class="mono" style="padding: 0 0 10px 0; font-family: 'JetBrains Mono', 'Courier New', monospace; font-size: 12px; font-weight: 700; color: #262626;">{{ receipt.receipt_number }}</td>
+      </tr>
+      {% endif %}
+      <tr>
+        <td align="left" valign="top" style="padding: 0 12px 10px 0; font-family: 'JetBrains Mono', monospace; font-size: 11px; text-transform: uppercase; color: #8C8C8C;">Номер замовлення:</td>
+        <td align="right" valign="top" class="mono" style="padding: 0 0 10px 0; font-family: 'JetBrains Mono', 'Courier New', monospace; font-size: 12px; font-weight: 700; color: #262626;">#{{ order.order_number }}</td>
+      </tr>
+      {% if receipt and receipt.issued_at_kyiv %}
+      <tr>
+        <td align="left" valign="top" style="padding: 0 12px 10px 0; font-family: 'JetBrains Mono', monospace; font-size: 11px; text-transform: uppercase; color: #8C8C8C;">Дата та час (Київ):</td>
+        <td align="right" valign="top" class="mono" style="padding: 0 0 10px 0; font-family: 'JetBrains Mono', 'Courier New', monospace; font-size: 11px; color: #262626;">{{ receipt.issued_at_kyiv }}</td>
+      </tr>
+      {% endif %}
+      <tr>
+        <td align="left" valign="top" style="padding: 0 12px 10px 0; font-family: 'JetBrains Mono', monospace; font-size: 11px; text-transform: uppercase; color: #8C8C8C;">Сума оплати:</td>
+        <td align="right" valign="top" class="mono" style="padding: 0 0 10px 0; font-family: 'JetBrains Mono', 'Courier New', monospace; font-size: 14px; font-weight: 700; color: #262626;">{{ order.total_amount }} грн</td>
       </tr>
       <tr>
-        <td align="left" valign="top" style="padding: 0 12px 12px 0; font-family: 'JetBrains Mono', monospace; font-size: 11px; text-transform: uppercase; color: #8C8C8C;">Сума оплати:</td>
-        <td align="right" valign="top" class="mono" style="padding: 0 0 12px 0; font-family: 'JetBrains Mono', 'Courier New', monospace; font-size: 14px; font-weight: 700; color: #262626;">{{ order.total_amount }} грн</td>
-      </tr>
-      <tr>
-        <td align="left" valign="middle" style="padding: 0 12px {% if order.stripe_payment_intent_id %}12px{% else %}0{% endif %} 0; font-family: 'JetBrains Mono', monospace; font-size: 11px; text-transform: uppercase; color: #8C8C8C;">Статус платежу:</td>
-        <td align="right" valign="middle" style="padding: 0 0 {% if order.stripe_payment_intent_id %}12px{% else %}0{% endif %} 0;">
-          <span class="mono" style="display: inline-block; background-color: #F4F1EB; border: 1px solid #E8E3DA; color: #262626; font-size: 10px; font-weight: 700; text-transform: uppercase; padding: 3px 8px;">СПЛАЧЕНО</span>
+        <td align="left" valign="middle" style="padding: 0 12px 10px 0; font-family: 'JetBrains Mono', monospace; font-size: 11px; text-transform: uppercase; color: #8C8C8C;">Статус платежу:</td>
+        <td align="right" valign="middle" style="padding: 0 0 10px 0;">
+          <span class="mono" style="display: inline-block; background-color: #ECFDF5; border: 1px solid #A7F3D0; color: #065F46; font-size: 10px; font-weight: 700; text-transform: uppercase; padding: 3px 8px;">СПЛАЧЕНО</span>
         </td>
       </tr>
       {% if order.stripe_payment_intent_id %}
       <tr>
-        <td align="left" valign="top" style="padding: 0 12px 0 0; font-family: 'JetBrains Mono', monospace; font-size: 11px; text-transform: uppercase; color: #8C8C8C;">ID транзакції:</td>
-        <td align="right" valign="top" class="mono" style="padding: 0; font-family: 'JetBrains Mono', 'Courier New', monospace; font-size: 11px; color: #262626;">{{ order.stripe_payment_intent_id }}</td>
+        <td align="left" valign="top" style="padding: 0 12px 10px 0; font-family: 'JetBrains Mono', monospace; font-size: 11px; text-transform: uppercase; color: #8C8C8C;">ID транзакції:</td>
+        <td align="right" valign="top" class="mono" style="padding: 0 0 10px 0; font-family: 'JetBrains Mono', 'Courier New', monospace; font-size: 11px; color: #262626;">{{ order.stripe_payment_intent_id }}</td>
+      </tr>
+      {% endif %}
+      {% if receipt and receipt.fiscal_code %}
+      <tr>
+        <td align="left" valign="top" style="padding: 0 12px 0 0; font-family: 'JetBrains Mono', monospace; font-size: 11px; text-transform: uppercase; color: #8C8C8C;">Фіскальний код (ФК):</td>
+        <td align="right" valign="top" class="mono" style="padding: 0; font-family: 'JetBrains Mono', 'Courier New', monospace; font-size: 12px; font-weight: 700; color: #262626;">{{ receipt.fiscal_code }}</td>
       </tr>
       {% endif %}
     </table>
@@ -61,6 +86,22 @@
       {% endfor %}
     </tbody>
     <tfoot>
+      {% if receipt %}
+      <tr style="border-top: 1px solid #E5E5E5;">
+        <td colspan="2" style="padding: 10px 0 4px 0; font-family: 'JetBrains Mono', monospace; font-size: 11px; color: #737373;">Сума страв:</td>
+        <td style="padding: 10px 0 4px 0; font-family: 'JetBrains Mono', monospace; font-size: 12px; color: #262626; text-align: right;">{{ receipt.subtotal_amount }} грн</td>
+      </tr>
+      {% if receipt.discount_amount > 0 %}
+      <tr>
+        <td colspan="2" style="padding: 4px 0; font-family: 'JetBrains Mono', monospace; font-size: 11px; color: #065F46;">Знижка{% if receipt.promotion_title %} ({{ receipt.promotion_title }}){% endif %}:</td>
+        <td style="padding: 4px 0; font-family: 'JetBrains Mono', monospace; font-size: 12px; color: #065F46; text-align: right;">-{{ receipt.discount_amount }} грн</td>
+      </tr>
+      {% endif %}
+      <tr>
+        <td colspan="2" style="padding: 4px 0 10px 0; font-family: 'JetBrains Mono', monospace; font-size: 11px; color: #737373;">Доставка:</td>
+        <td style="padding: 4px 0 10px 0; font-family: 'JetBrains Mono', monospace; font-size: 12px; color: #262626; text-align: right;">{% if receipt.delivery_fee_amount > 0 %}{{ receipt.delivery_fee_amount }} грн{% else %}Безкоштовно{% endif %}</td>
+      </tr>
+      {% endif %}
       <tr style="border-top: 2px solid #262626;">
         <td colspan="2" style="padding: 16px 0; font-family: 'JetBrains Mono', monospace; font-size: 12px; font-weight: 700; text-transform: uppercase; color: #262626;">Сплачено в повному обсязі:</td>
         <td style="padding: 16px 0; font-family: 'JetBrains Mono', monospace; font-size: 16px; font-weight: 700; color: #262626; text-align: right;">{{ order.total_amount }} грн</td>
@@ -68,14 +109,27 @@
     </tfoot>
   </table>
 
-  <div style="text-align: center; margin: 32px 0;">
-    <a href="{{ tracking_url }}" class="btn-primary" style="display: inline-block; padding: 14px 28px; background-color: #262626; color: #FFFFFF !important; text-decoration: none; font-size: 12px; font-weight: 600; letter-spacing: 1px; text-transform: uppercase;">
-      Відстежити замовлення →
-    </a>
-  </div>
+  <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="border-collapse: collapse; margin: 28px 0;">
+    <tr>
+      <td align="center" style="padding: 0 0 12px 0;">
+        <a href="{{ tracking_url }}" class="btn-primary" style="display: inline-block; padding: 14px 28px; background-color: #262626; color: #FFFFFF !important; text-decoration: none; font-size: 12px; font-weight: 600; letter-spacing: 1px; text-transform: uppercase;">
+          Відстежити замовлення →
+        </a>
+      </td>
+    </tr>
+    {% if receipt_url %}
+    <tr>
+      <td align="center" style="padding: 0;">
+        <a href="{{ receipt_url }}" style="display: inline-block; padding: 11px 22px; background-color: #F6F6F6; border: 1px solid #262626; color: #262626 !important; text-decoration: none; font-family: 'JetBrains Mono', monospace; font-size: 11px; font-weight: 700; letter-spacing: 0.5px; text-transform: uppercase;">
+          Завантажити чек (PDF)
+        </a>
+      </td>
+    </tr>
+    {% endif %}
+  </table>
 
   <p style="font-size: 11px; line-height: 1.5; color: #8C8C8C; margin: 16px 0 0 0; text-align: center;">
-    Електронний чек згенеровано автоматично на основі даних Stripe.
+    Фіскальний електронний чек згенеровано автоматично на основі підтвердженого платежу Stripe. Копію PDF-чека прикріплено до цього листа.
   </p>
 </div>
 {% endblock %}

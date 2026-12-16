@@ -15,6 +15,8 @@ from django.shortcuts import render
 from django.utils.http import url_has_allowed_host_and_scheme
 from redis.exceptions import RedisError
 
+from config.logging_filters import redact_secrets
+
 logger = logging.getLogger('config')
 
 _RATE_LIMIT_LOCK = threading.Lock()
@@ -193,7 +195,7 @@ def consume_rate_limit(
             else:
                 ttl = max(1, ttl)
         except (RedisError, OSError, TypeError, ValueError, IndexError) as exc:
-            logger.warning('Redis rate limit check failed for %s: %s', key, exc)
+            logger.warning('Redis rate limit check failed for %s: %s', key, redact_secrets(str(exc)))
             return (False, 0)
     else:
         with _RATE_LIMIT_LOCK:
@@ -226,7 +228,7 @@ def reset_rate_limit(scope: str, identifier: Any, *, cache_backend: Any = None) 
         try:
             backend.delete(key)
         except (RedisError, OSError) as exc:
-            logger.warning('Redis rate limit reset failed for %s: %s', key, exc)
+            logger.warning('Redis rate limit reset failed for %s: %s', key, redact_secrets(str(exc)))
     else:
         with _RATE_LIMIT_LOCK:
             backend.delete(key)

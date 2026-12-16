@@ -18,7 +18,7 @@
   <meta property="og:image:width" content="1200">
   <meta property="og:image:height" content="630">
   <meta property="og:type" content="{% block og_type %}website{% endblock %}">
-  <meta property="og:url" content="{% block og_url %}{{ request.build_absolute_uri }}{% endblock %}">
+  <meta property="og:url" content="{% block og_url %}{{ request.scheme }}://{{ request.get_host }}{{ request.path }}{% endblock %}">
   <meta property="og:locale" content="uk_UA">
   {% endblock %}
 
@@ -30,8 +30,10 @@
   <link rel="manifest" href="{% static 'favicon/site.webmanifest' %}">
   <meta name="theme-color" content="#FAF8F5">
 
-  <link rel="stylesheet" href="{% static 'css/fonts.css' %}">
-  <link rel="stylesheet" href="{% static 'css/tailwind.css' %}">
+  <link rel="preload" as="font" type="font/woff2" href="{% static 'fonts/AlloVariable.woff2' %}" crossorigin>
+  <link rel="preload" as="font" type="font/woff2" href="{% static 'fonts/unbounded-normal-200-900-cyrillic.woff2' %}" crossorigin>
+  <link rel="stylesheet" href="{% static 'css/fonts.css' %}?v=20261204-fonts">
+  <link rel="stylesheet" href="{% static 'css/tailwind.css' %}?v=20261204-fonts">
 
   <script src="{% static 'js/htmx.min.js' %}"></script>
   <script defer src="{% static 'js/alpine.min.js' %}"></script>
@@ -87,7 +89,7 @@
             <path d="M18.28 13.53 A9 9 0 1 1 13.38 1.66 A4.2 4.2 0 0 0 17.72 7.57 A3.4 3.4 0 0 0 18.28 13.53 Z"/>
           </svg>
           <span class="flex flex-col leading-none">
-            <span class="font-bold text-lg font-sans tracking-tight text-db-noir">double bite<span class="text-[10px] font-mono align-top ml-0.5 text-db-crust-dark">™</span></span>
+            <span class="font-semibold text-base lg:text-lg font-display tracking-tight text-db-noir">double bite<span class="text-[10px] font-mono align-top ml-0.5 text-db-crust-dark">™</span></span>
             <span class="text-[10px] font-sans tracking-wide text-db-subtle mt-0.5">Kyiv</span>
           </span>
         </a>
@@ -148,7 +150,7 @@
           {% if is_support_operator %}
             <a
               href="{% url 'support:desk_index' %}"
-              class="h-10 px-3 rounded-lg border {% if request and '/support/desk/' in request.path %}border-db-crust bg-db-boucle text-db-crust-dark{% else %}border-db-linen bg-white text-db-text hover:border-db-noir/30{% endif %} inline-flex items-center gap-2 text-sm font-sans font-medium transition-colors shrink-0"
+              class="h-10 px-3 rounded-lg border {% if request and '/support/desk/' in request.path and '/support/desk/logs/' not in request.path %}border-db-crust bg-db-boucle text-db-crust-dark{% else %}border-db-linen bg-white text-db-text hover:border-db-noir/30{% endif %} inline-flex items-center gap-2 text-sm font-sans font-medium transition-colors shrink-0"
               title="Пульт підтримки"
               aria-label="Пульт підтримки"
             >
@@ -161,6 +163,20 @@
                   {{ support_waiting_count }}
                 </span>
               {% endif %}
+            </a>
+            <a
+              href="{% url 'support:desk_logs' %}"
+              class="h-10 px-3 rounded-lg border {% if request and '/support/desk/logs/' in request.path %}border-db-crust bg-db-boucle text-db-crust-dark{% else %}border-db-linen bg-white text-db-text hover:border-db-noir/30{% endif %} inline-flex items-center gap-2 text-sm font-sans font-medium transition-colors shrink-0"
+              title="Логи та дії"
+              aria-label="Логи та дії"
+            >
+              <svg class="w-4 h-4 text-db-crust-dark shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path>
+                <polyline points="14 2 14 8 20 8"></polyline>
+                <line x1="8" y1="13" x2="16" y2="13"></line>
+                <line x1="8" y1="17" x2="13" y2="17"></line>
+              </svg>
+              <span class="hidden lg:inline">Логи та дії</span>
             </a>
           {% endif %}
 
@@ -219,7 +235,7 @@
           <svg class="w-[18px] h-[18px] text-db-crust-dark shrink-0" viewBox="0 0 20 20" fill="currentColor" aria-hidden="true">
             <path d="M18.28 13.53 A9 9 0 1 1 13.38 1.66 A4.2 4.2 0 0 0 17.72 7.57 A3.4 3.4 0 0 0 18.28 13.53 Z"/>
           </svg>
-          <span class="font-bold text-[15px] sm:text-base font-sans tracking-tight text-db-noir whitespace-nowrap">double bite<span class="text-[9px] font-mono align-top ml-0.5 text-db-crust-dark">™</span></span>
+          <span class="font-semibold text-sm sm:text-base font-display tracking-tight text-db-noir whitespace-nowrap">double bite<span class="text-[9px] font-mono align-top ml-0.5 text-db-crust-dark">™</span></span>
         </a>
 
         <div class="flex items-center gap-1.5 shrink-0">
@@ -337,7 +353,7 @@
               <a
                 href="{% url 'support:desk_index' %}"
                 @click="mobileOpen = false"
-                class="flex items-center justify-between min-h-[44px] px-3 py-2 rounded-lg border {% if request and '/support/desk/' in request.path %}border-db-crust bg-db-boucle text-db-crust-dark{% else %}border-db-linen bg-white text-db-text hover:border-db-noir/30{% endif %} transition-colors"
+                class="flex items-center justify-between min-h-[44px] px-3 py-2 rounded-lg border {% if request and '/support/desk/' in request.path and '/support/desk/logs/' not in request.path %}border-db-crust bg-db-boucle text-db-crust-dark{% else %}border-db-linen bg-white text-db-text hover:border-db-noir/30{% endif %} transition-colors"
               >
                 <span class="inline-flex items-center gap-2 text-sm font-medium">
                   <svg class="w-4 h-4 text-db-crust-dark shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -350,6 +366,21 @@
                     {{ support_waiting_count }}
                   </span>
                 {% endif %}
+              </a>
+              <a
+                href="{% url 'support:desk_logs' %}"
+                @click="mobileOpen = false"
+                class="flex items-center justify-between min-h-[44px] px-3 py-2 rounded-lg border {% if request and '/support/desk/logs/' in request.path %}border-db-crust bg-db-boucle text-db-crust-dark{% else %}border-db-linen bg-white text-db-text hover:border-db-noir/30{% endif %} transition-colors"
+              >
+                <span class="inline-flex items-center gap-2 text-sm font-medium">
+                  <svg class="w-4 h-4 text-db-crust-dark shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path>
+                    <polyline points="14 2 14 8 20 8"></polyline>
+                    <line x1="8" y1="13" x2="16" y2="13"></line>
+                    <line x1="8" y1="17" x2="13" y2="17"></line>
+                  </svg>
+                  <span>Логи та дії</span>
+                </span>
               </a>
             {% endif %}
 
@@ -394,7 +425,7 @@
           <svg class="w-5 h-5 text-db-crust-soft shrink-0" viewBox="0 0 20 20" fill="currentColor" aria-hidden="true">
             <path d="M18.28 13.53 A9 9 0 1 1 13.38 1.66 A4.2 4.2 0 0 0 17.72 7.57 A3.4 3.4 0 0 0 18.28 13.53 Z"/>
           </svg>
-          <span class="font-bold text-lg font-sans tracking-tight text-white">double bite<span class="text-[10px] font-mono align-top ml-0.5 text-db-crust-soft">™</span></span>
+          <span class="font-semibold text-lg font-display tracking-tight text-white">double bite<span class="text-[10px] font-mono align-top ml-0.5 text-db-crust-soft">™</span></span>
         </a>
         <p class="text-sm font-sans text-white/70 max-w-xl">
           Авторська ресторанна кухня з власною курʼєрською доставкою по Києву — свіжі інгредієнти, чесний смак і турботливий сервіс.
@@ -469,7 +500,7 @@
       </div>
 
       <div class="pt-4 overflow-hidden select-none pointer-events-none" aria-hidden="true">
-        <p class="text-[11vw] font-serif font-medium tracking-tight text-white/[0.06] uppercase leading-[0.88] text-center w-full whitespace-nowrap">
+        <p class="text-[clamp(2.25rem,8.8vw,8.5rem)] font-display font-semibold tracking-tight text-white/[0.06] uppercase leading-[0.88] text-center w-full whitespace-nowrap">
           DOUBLE BITE
         </p>
       </div>

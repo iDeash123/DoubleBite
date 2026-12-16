@@ -1,17 +1,26 @@
 from typing import Any
 
+from django.shortcuts import get_object_or_404
+
+from .models import DeliveryAddress, User
+
+
+def get_user_address_by_pk(user: User, pk: int) -> DeliveryAddress | None:
+    return DeliveryAddress.objects.filter(pk=pk, user=user).first()
+
+
+def get_user_address_or_404(user: User, pk: int) -> DeliveryAddress:
+    return get_object_or_404(DeliveryAddress, pk=pk, user=user)
+
 
 def get_user_profile_context(
-    user: Any,
+    user: User,
     user_form: Any,
     address_form: Any,
-    editing_address: Any = None,
+    editing_address: DeliveryAddress | None = None,
 ) -> dict[str, Any]:
-    """Assemble context data for the user profile and address management views."""
     from allauth.socialaccount.models import SocialAccount
     from orders.models import Order
-
-    from .models import DeliveryAddress
 
     addresses = list(DeliveryAddress.objects.filter(user=user))
     orders = list(

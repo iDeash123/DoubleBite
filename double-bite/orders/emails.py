@@ -1,14 +1,37 @@
+import logging
+import smtplib
+from datetime import datetime
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
 from config.emails import resolve_site_domain, resolve_site_protocol, send_templated_email
+from config.validators import normalize_email
+from django.core.exceptions import ValidationError
+from django.core.validators import validate_email
+from django.db import DatabaseError, transaction
+from django.template import TemplateDoesNotExist, TemplateSyntaxError
 from django.urls import reverse
+from django.utils import timezone
 
-from .models import PaymentStatus
+from .models import Order, PaymentStatus
+from .receipts import ReceiptData, ReceiptService
+
+logger = logging.getLogger('orders')
+
+_RECEIPT_SEND_ERRORS = (
+    smtplib.SMTPException,
+    OSError,
+    TimeoutError,
+    ValueError,
+    TypeError,
+    RuntimeError,
+    TemplateDoesNotExist,
+    TemplateSyntaxError,
+    DatabaseError,
+)
 
 
 def _extract_field(obj: Any, key: str) -> Any:
-    """Read an attribute or dictionary key from a Stripe object or plain dict."""
     if obj is None:
         return None
     if isinstance(obj, dict):
@@ -17,14 +40,12 @@ def _extract_field(obj: Any, key: str) -> Any:
 
 
 def _clean_email(value: Any) -> str:
-    """Return a trimmed email string if non-empty, otherwise empty string."""
     if not value:
         return ''
     return value.strip() if isinstance(value, str) else str(value)
 
 
 def _resolve_order_email(order: Any, *candidates: Any) -> str:
-    """Resolve recipient email from explicit candidates, then order.customer_email, then order.user.email."""
     for candidate in candidates:
         cleaned = _clean_email(candidate)
         if cleaned:
@@ -53,10 +74,21 @@ def get_tracking_url(order: Any, domain: str | None = None, protocol: str | None
     return f'{effective_protocol}://{effective_domain}{path}'
 
 
+def get_receipt_url(order: Any, domain: str | None = None, protocol: str | None = None) -> str:
+    path = reverse('orders:order_receipt_pdf', kwargs={'order_number': order.order_number})
+    token = getattr(order, 'access_token', None)
+    if token:
+        path = f'{path}?t={token}'
+    effective_domain = resolve_site_domain(domain)
+    effective_protocol = resolve_site_protocol(protocol)
+    return f'{effective_protocol}://{effective_domain}{path}'
+
+
 def _build_order_email_context(
     order: Any,
     domain: str | None = None,
     protocol: str | None = None,
+    receipt_data: ReceiptData | None = None,
 ) -> dict[str, Any]:
     effective_domain = resolve_site_domain(domain)
     effective_protocol = resolve_site_protocol(protocol)
@@ -65,12 +97,140 @@ def _build_order_email_context(
         domain=effective_domain,
         protocol=effective_protocol,
     )
-    return {
+    receipt_url = get_receipt_url(
+        order,
+        domain=effective_domain,
+        protocol=effective_protocol,
+    )
+    ctx: dict[str, Any] = {
         'order': order,
         'tracking_url': tracking_url,
+        'receipt_url': receipt_url,
         'protocol': effective_protocol,
         'domain': effective_domain,
     }
+    if receipt_data is not None:
+        ctx['receipt'] = receipt_data
+    return ctx
+
+
+def _claim_receipt_send_slot(
+    order: Any,
+    *,
+    fallback_email: str = '',
+) -> tuple[Any, datetime | None, bool]:
+    order_pk = getattr(order, 'pk', None)
+    if not order_pk:
+        return order, None, True
+
+    with transaction.atomic():
+        locked_order = (
+            Order.objects.select_for_update(of=('self',))
+            .select_related('applied_promotion', 'user')
+            .prefetch_related('items')
+            .get(pk=order_pk)
+        )
+        if locked_order.receipt_sent_at is not None:
+            order.receipt_sent_at = locked_order.receipt_sent_at
+            order.receipt_number = locked_order.receipt_number
+            order.receipt_issued_at = locked_order.receipt_issued_at
+            order.receipt_fiscal_code = locked_order.receipt_fiscal_code
+            return locked_order, None, False
+
+        ReceiptService.ensure_receipt_metadata(locked_order)
+
+        claim_ts = timezone.now()
+        update_fields = ['receipt_sent_at', 'updated_at']
+        locked_order.receipt_sent_at = claim_ts
+
+        if fallback_email and not (locked_order.customer_email or '').strip():
+            normalized = normalize_email(fallback_email)
+            if normalized:
+                try:
+                    validate_email(normalized)
+                    locked_order.customer_email = normalized
+                    update_fields.append('customer_email')
+                except ValidationError:
+                    pass
+
+        locked_order.save(update_fields=update_fields)
+        order.receipt_number = locked_order.receipt_number
+        order.receipt_issued_at = locked_order.receipt_issued_at
+        order.receipt_fiscal_code = locked_order.receipt_fiscal_code
+        order.receipt_sent_at = locked_order.receipt_sent_at
+        order.customer_email = locked_order.customer_email
+        order.updated_at = locked_order.updated_at
+        return locked_order, claim_ts, True
+
+
+def _release_receipt_send_slot(order: Any, claim_ts: datetime | None) -> None:
+    order_pk = getattr(order, 'pk', None)
+    if not order_pk or claim_ts is None:
+        return
+    with transaction.atomic():
+        Order.objects.filter(pk=order_pk, receipt_sent_at=claim_ts).update(
+            receipt_sent_at=None
+        )
+    order.receipt_sent_at = None
+
+
+def _send_order_receipt_email(
+    order: Any,
+    *,
+    to_email: str,
+    subject_prefix: str,
+    template_prefix: str,
+    log_label: str,
+    domain: str | None = None,
+    protocol: str | None = None,
+) -> int:
+    locked_order, claim_ts, claimed = _claim_receipt_send_slot(
+        order,
+        fallback_email=to_email,
+    )
+    if not claimed:
+        return 0
+
+    sent = 0
+    try:
+        receipt_data = ReceiptService.build_receipt_data(
+            locked_order,
+            domain=domain,
+            protocol=protocol,
+        )
+        pdf_bytes = ReceiptService.build_receipt_pdf(
+            locked_order,
+            domain=domain,
+            protocol=protocol,
+            receipt_data=receipt_data,
+        )
+        filename = ReceiptService.get_receipt_filename(locked_order.order_number)
+        context = _build_order_email_context(
+            locked_order,
+            domain=domain,
+            protocol=protocol,
+            receipt_data=receipt_data,
+        )
+        sent = send_templated_email(
+            subject=subject_prefix.format(order_number=locked_order.order_number),
+            template_prefix=template_prefix,
+            context=context,
+            recipient_list=[to_email],
+            fail_silently=False,
+            attachments=[(filename, pdf_bytes, 'application/pdf')],
+        )
+    except _RECEIPT_SEND_ERRORS as exc:
+        logger.error(
+            'Failed to send %s for order %s: %s',
+            log_label,
+            getattr(locked_order, 'order_number', ''),
+            exc,
+        )
+        return 0
+    finally:
+        if sent <= 0:
+            _release_receipt_send_slot(order, claim_ts)
+    return sent
 
 
 def send_order_confirmation_email(
@@ -83,12 +243,24 @@ def send_order_confirmation_email(
     if not to_email:
         return 0
 
-    context = _build_order_email_context(order, domain=domain, protocol=protocol)
-    return send_templated_email(
-        subject=f'Double Bite: Замовлення #{order.order_number} підтверджено!',
+    attach_receipt = not getattr(order, 'is_online_payment', False)
+    if not attach_receipt:
+        context = _build_order_email_context(order, domain=domain, protocol=protocol)
+        return send_templated_email(
+            subject=f'Double Bite: Замовлення #{order.order_number} підтверджено!',
+            template_prefix='emails/order_confirmation',
+            context=context,
+            recipient_list=[to_email],
+        )
+
+    return _send_order_receipt_email(
+        order,
+        to_email=to_email,
+        subject_prefix='Double Bite: Замовлення #{order_number} підтверджено!',
         template_prefix='emails/order_confirmation',
-        context=context,
-        recipient_list=[to_email],
+        log_label='confirmation receipt email',
+        domain=domain,
+        protocol=protocol,
     )
 
 
@@ -129,12 +301,14 @@ def send_stripe_receipt_email(
     if not to_email:
         return 0
 
-    context = _build_order_email_context(order, domain=domain, protocol=protocol)
-    return send_templated_email(
-        subject=f'Double Bite: Квитанція про успішну оплату замовлення #{order.order_number}',
+    return _send_order_receipt_email(
+        order,
+        to_email=to_email,
+        subject_prefix='Double Bite: Квитанція про успішну оплату замовлення #{order_number}',
         template_prefix='emails/stripe_receipt',
-        context=context,
-        recipient_list=[to_email],
+        log_label='Stripe fiscal receipt email',
+        domain=domain,
+        protocol=protocol,
     )
 
 

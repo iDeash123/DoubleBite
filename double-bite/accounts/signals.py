@@ -1,15 +1,21 @@
+import logging
 from typing import Any
 
-from allauth.account.signals import user_signed_up
+from allauth.account.signals import password_changed, user_signed_up
 from config.emails import (
     resolve_site_domain,
     resolve_site_protocol,
     send_templated_email,
 )
+from config.security import get_client_ip
 from config.transactions import schedule_on_commit
 from django.core.exceptions import DisallowedHost
 from django.dispatch import receiver
 from django.http import HttpRequest
+
+from .services import send_password_changed_email
+
+logger = logging.getLogger('accounts')
 
 
 @receiver(user_signed_up, dispatch_uid='accounts.send_welcome_email_on_signup')
@@ -46,3 +52,19 @@ def send_welcome_email_on_signup(
         context=context,
         recipient_list=[user.email],
     )
+
+
+@receiver(password_changed, dispatch_uid='accounts.notify_password_changed')
+def notify_on_password_changed(
+    sender: Any,
+    request: HttpRequest | None,
+    user: Any,
+    **kwargs: Any,
+) -> None:
+    ip = get_client_ip(request) if request is not None else ''
+    logger.info(
+        'Auth password changed: user_id=%s ip=%s',
+        getattr(user, 'pk', None),
+        ip,
+    )
+    send_password_changed_email(user, request=request)

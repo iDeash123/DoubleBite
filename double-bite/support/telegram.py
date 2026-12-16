@@ -1,15 +1,23 @@
 import html
 import ipaddress
+import json
 import logging
+import re
+from collections.abc import Sequence
 from typing import Any
 from urllib.parse import urlsplit
 
 import httpx
+from config.constants import DEFAULT_TELEGRAM_MEDIA_TIMEOUT_SEC
+from config.logging_filters import redact_secrets
 from django.conf import settings
 from django.db import DatabaseError, IntegrityError
+from django.utils import timezone
 
 from support.emails import get_desk_ticket_url
+from support.media import attachment_to_telegram_jpeg_bytes
 from support.models import (
+    ChatAttachment,
     ChatMessage,
     ChatSessionStatus,
     MessageRole,
@@ -19,6 +27,7 @@ from support.models import (
 )
 from support.selectors import format_session_customer_name
 from support.services import (
+    format_order_delivery_info,
     get_operator_display_name,
     get_support_working_hours,
     get_working_hours_label,
@@ -31,7 +40,10 @@ TELEGRAM_API_BASE_URL = 'https://api.telegram.org'
 DEFAULT_TELEGRAM_TIMEOUT = 4.0
 TELEGRAM_TOPIC_NAME_LIMIT = 128
 TELEGRAM_MESSAGE_LIMIT = 4096
+TELEGRAM_CAPTION_LIMIT = 1024
 TELEGRAM_EXCERPT_LIMIT = 8
+TELEGRAM_ESCALATION_MAX_PHOTOS = 10
+TELEGRAM_MEDIA_GROUP_MAX_ITEMS = 10
 
 
 def get_telegram_bot_token() -> str:
@@ -82,7 +94,7 @@ def call_telegram_api(
         logger.warning(
             'Telegram API %s request failed: %s',
             method,
-            exc or type(exc).__name__,
+            redact_secrets(str(exc) or type(exc).__name__),
         )
         return None
 
@@ -113,6 +125,180 @@ def call_telegram_api(
     return data.get('result')
 
 
+def get_telegram_media_timeout() -> float:
+    raw = getattr(
+        settings,
+        'TELEGRAM_MEDIA_TIMEOUT_SEC',
+        DEFAULT_TELEGRAM_MEDIA_TIMEOUT_SEC,
+    )
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return float(DEFAULT_TELEGRAM_MEDIA_TIMEOUT_SEC)
+    return max(1.0, value)
+
+
+def call_telegram_multipart_api(
+    method: str,
+    data: dict[str, Any],
+    files: dict[str, Any] | list[tuple[str, Any]],
+    *,
+    timeout: float | None = None,
+) -> Any:
+    token = get_telegram_bot_token()
+    if not token:
+        return None
+
+    url = f'{TELEGRAM_API_BASE_URL}/bot{token}/{method}'
+    resolved_timeout = (
+        get_telegram_media_timeout() if timeout is None else float(timeout)
+    )
+    try:
+        response = httpx.post(
+            url,
+            data=data,
+            files=files,
+            timeout=resolved_timeout,
+        )
+    except (httpx.HTTPError, OSError, ValueError) as exc:
+        logger.warning(
+            'Telegram multipart API %s request failed: %s',
+            method,
+            redact_secrets(str(exc) or type(exc).__name__),
+        )
+        return None
+
+    try:
+        parsed = response.json()
+    except ValueError:
+        logger.warning(
+            'Telegram multipart API %s returned non-JSON response (status=%s)',
+            method,
+            response.status_code,
+        )
+        return None
+
+    if (
+        response.status_code >= 400
+        or not isinstance(parsed, dict)
+        or not parsed.get('ok')
+    ):
+        description = (
+            parsed.get('description')
+            if isinstance(parsed, dict)
+            else f'HTTP {response.status_code}'
+        )
+        logger.warning(
+            'Telegram multipart API %s error (status=%s): %s',
+            method,
+            response.status_code,
+            description,
+        )
+        return None
+
+    return parsed.get('result')
+
+
+def _attachment_to_telegram_jpeg_bytes(attachment: ChatAttachment) -> bytes | None:
+    return attachment_to_telegram_jpeg_bytes(attachment)
+
+
+def download_telegram_file(
+    file_id: str,
+    *,
+    max_bytes: int,
+    timeout: float | None = None,
+) -> tuple[bytes | None, str]:
+    cleaned_id = str(file_id or '').strip()
+    if not cleaned_id or max_bytes <= 0:
+        return None, ''
+    token = get_telegram_bot_token()
+    if not token:
+        return None, ''
+
+    resolved_timeout = (
+        get_telegram_media_timeout() if timeout is None else float(timeout)
+    )
+    file_meta = call_telegram_api(
+        'getFile',
+        {'file_id': cleaned_id},
+        timeout=resolved_timeout,
+    )
+    if not isinstance(file_meta, dict):
+        return None, ''
+
+    meta_size = file_meta.get('file_size')
+    if (
+        isinstance(meta_size, int)
+        and not isinstance(meta_size, bool)
+        and meta_size > max_bytes
+    ):
+        logger.warning(
+            'Telegram file %s exceeds size limit (%s > %s)',
+            cleaned_id,
+            meta_size,
+            max_bytes,
+        )
+        return None, ''
+
+    file_path = str(file_meta.get('file_path') or '').strip().lstrip('/')
+    if not file_path or '..' in file_path or '://' in file_path:
+        return None, ''
+
+    download_url = f'{TELEGRAM_API_BASE_URL}/file/bot{token}/{file_path}'
+    try:
+        with httpx.stream('GET', download_url, timeout=resolved_timeout) as response:
+            if response.status_code >= 400:
+                logger.warning(
+                    'Telegram file download HTTP error (status=%s) for %s',
+                    response.status_code,
+                    cleaned_id,
+                )
+                return None, ''
+            raw_content_length = response.headers.get('content-length')
+            if raw_content_length:
+                try:
+                    if int(raw_content_length) > max_bytes:
+                        logger.warning(
+                            'Telegram file %s exceeds Content-Length limit (%s > %s)',
+                            cleaned_id,
+                            raw_content_length,
+                            max_bytes,
+                        )
+                        return None, ''
+                except ValueError:
+                    pass
+            chunks = bytearray()
+            for chunk in response.iter_bytes(chunk_size=65536):
+                if not chunk:
+                    continue
+                chunks.extend(chunk)
+                if len(chunks) > max_bytes:
+                    logger.warning(
+                        'Telegram downloaded file %s exceeded stream limit (>%s bytes)',
+                        cleaned_id,
+                        max_bytes,
+                    )
+                    return None, ''
+            payload = bytes(chunks)
+    except (httpx.HTTPError, OSError, ValueError) as exc:
+        logger.warning(
+            'Telegram file download failed for %s: %s',
+            cleaned_id,
+            redact_secrets(str(exc) or type(exc).__name__),
+        )
+        return None, ''
+
+    if not payload:
+        logger.warning(
+            'Telegram downloaded file %s invalid size (0 bytes, limit=%s)',
+            cleaned_id,
+            max_bytes,
+        )
+        return None, ''
+    return payload, file_path
+
+
 def format_telegram_topic_name(ticket: SupportTicket) -> str:
     customer_name = ' '.join(format_session_customer_name(ticket.session).split())
     reason_display = ' '.join(str(ticket.get_reason_display() or '').split())
@@ -120,13 +306,6 @@ def format_telegram_topic_name(ticket: SupportTicket) -> str:
     if len(raw_name) <= TELEGRAM_TOPIC_NAME_LIMIT:
         return raw_name
     return raw_name[: TELEGRAM_TOPIC_NAME_LIMIT - 1].rstrip() + '…'
-
-
-def _truncate_text(text: str, limit: int) -> str:
-    cleaned = str(text or '').strip()
-    if len(cleaned) <= limit:
-        return cleaned
-    return cleaned[: limit - 1].rstrip() + '…'
 
 
 def _escape_truncated(raw_text: str, max_escaped_len: int) -> str:
@@ -137,7 +316,6 @@ def _escape_truncated(raw_text: str, max_escaped_len: int) -> str:
     if len(escaped) <= max_escaped_len:
         return escaped
 
-    # Shrink raw text via binary search so we never slice through an HTML entity.
     low, high = 0, len(candidate)
     best = ''
     while low <= high:
@@ -154,14 +332,159 @@ def _escape_truncated(raw_text: str, max_escaped_len: int) -> str:
     return best
 
 
+_HTML_TAG_RE = re.compile(r'<[^>]+>')
+
+
+def _safe_truncate_html_fallback(raw_html: str, max_len: int) -> str:
+    if len(raw_html) <= max_len:
+        return raw_html
+    plain = html.unescape(_HTML_TAG_RE.sub('', raw_html))
+    return _escape_truncated(plain, max_len)
+
+
 def _format_telegram_html_message(
     prefix_html: str,
     raw_content: str,
     *,
     max_len: int = TELEGRAM_MESSAGE_LIMIT,
 ) -> str:
-    available = max(1, max_len - len(prefix_html))
+    available = max_len - len(prefix_html)
+    if available <= 0:
+        return _safe_truncate_html_fallback(prefix_html, max_len)
     return f'{prefix_html}{_escape_truncated(raw_content, available)}'
+
+
+def _split_telegram_caption(
+    prefix_html: str,
+    raw_content: str,
+    *,
+    empty_fallback_html: str,
+) -> tuple[str, str | None]:
+    cleaned = str(raw_content or '').strip()
+    if not cleaned:
+        return _safe_truncate_html_fallback(
+            empty_fallback_html,
+            TELEGRAM_CAPTION_LIMIT,
+        ), None
+
+    full_html = f'{prefix_html}{html.escape(cleaned, quote=False)}'
+    if len(full_html) <= TELEGRAM_CAPTION_LIMIT:
+        return full_html, None
+
+    caption_html = _format_telegram_html_message(
+        prefix_html,
+        cleaned,
+        max_len=TELEGRAM_CAPTION_LIMIT,
+    )
+    overflow_html = _format_telegram_html_message(
+        prefix_html,
+        cleaned,
+        max_len=TELEGRAM_MESSAGE_LIMIT,
+    )
+    return caption_html, overflow_html
+
+
+def _send_attachments_to_telegram_topic(
+    *,
+    chat_id: int,
+    thread_id: int,
+    attachments: Sequence[ChatAttachment],
+    caption_html: str,
+    overflow_text_html: str | None = None,
+) -> tuple[bool, int | None, int]:
+    prepared: list[tuple[ChatAttachment, bytes]] = []
+    for att in attachments:
+        jpg_bytes = _attachment_to_telegram_jpeg_bytes(att)
+        if jpg_bytes:
+            prepared.append((att, jpg_bytes))
+
+    if not prepared:
+        return False, None, 0
+
+    any_sent = False
+    first_tg_msg_id: int | None = None
+    sent_attachments_count = 0
+    now = timezone.now()
+
+    for start in range(0, len(prepared), TELEGRAM_MEDIA_GROUP_MAX_ITEMS):
+        batch = prepared[start : start + TELEGRAM_MEDIA_GROUP_MAX_ITEMS]
+        batch_caption = caption_html if start == 0 else ''
+        if len(batch) == 1:
+            att, jpg_bytes = batch[0]
+            data_payload: dict[str, Any] = {
+                'chat_id': str(chat_id),
+                'message_thread_id': str(thread_id),
+            }
+            if batch_caption:
+                data_payload['caption'] = batch_caption
+                data_payload['parse_mode'] = 'HTML'
+            result = call_telegram_multipart_api(
+                'sendPhoto',
+                data=data_payload,
+                files={'photo': ('photo.jpg', jpg_bytes, 'image/jpeg')},
+            )
+            if isinstance(result, dict):
+                any_sent = True
+                sent_attachments_count += 1
+                if first_tg_msg_id is None:
+                    raw_id = result.get('message_id')
+                    if isinstance(raw_id, int) and not isinstance(raw_id, bool) and raw_id > 0:
+                        first_tg_msg_id = raw_id
+                ChatAttachment.objects.filter(
+                    pk=att.pk,
+                    synced_to_telegram_at__isnull=True,
+                ).update(synced_to_telegram_at=now)
+        else:
+            media_items: list[dict[str, Any]] = []
+            files_payload: dict[str, Any] = {}
+            for idx, (_att, jpg_bytes) in enumerate(batch):
+                attach_key = f'photo_{idx}'
+                media_entry: dict[str, Any] = {
+                    'type': 'photo',
+                    'media': f'attach://{attach_key}',
+                }
+                if idx == 0 and batch_caption:
+                    media_entry['caption'] = batch_caption
+                    media_entry['parse_mode'] = 'HTML'
+                media_items.append(media_entry)
+                files_payload[attach_key] = (
+                    f'{attach_key}.jpg',
+                    jpg_bytes,
+                    'image/jpeg',
+                )
+            result = call_telegram_multipart_api(
+                'sendMediaGroup',
+                data={
+                    'chat_id': str(chat_id),
+                    'message_thread_id': str(thread_id),
+                    'media': json.dumps(media_items, ensure_ascii=False),
+                },
+                files=files_payload,
+            )
+            if isinstance(result, list) and result:
+                any_sent = True
+                sent_attachments_count += len(batch)
+                if first_tg_msg_id is None and isinstance(result[0], dict):
+                    raw_id = result[0].get('message_id')
+                    if isinstance(raw_id, int) and not isinstance(raw_id, bool) and raw_id > 0:
+                        first_tg_msg_id = raw_id
+                ChatAttachment.objects.filter(
+                    pk__in=[att.pk for att, _ in batch],
+                    synced_to_telegram_at__isnull=True,
+                ).update(synced_to_telegram_at=now)
+
+    if any_sent and overflow_text_html:
+        call_telegram_api(
+            'sendMessage',
+            {
+                'chat_id': chat_id,
+                'message_thread_id': thread_id,
+                'text': overflow_text_html,
+                'parse_mode': 'HTML',
+            },
+        )
+
+    return any_sent, first_tg_msg_id, sent_attachments_count
 
 
 def _is_telegram_button_url_allowed(url: str) -> bool:
@@ -274,12 +597,15 @@ def build_ticket_card_text(
     customer_parts = [_escape_truncated(customer_name, 200)]
     if user is not None and user.email:
         customer_parts.append(_escape_truncated(user.email, 200))
+    elif ticket.order is not None and ticket.order.customer_email:
+        customer_parts.append(_escape_truncated(ticket.order.customer_email, 200))
     else:
         customer_parts.append('Гість')
 
     phone = (
         ticket.customer_phone
         or (user.phone if user is not None and user.phone else '')
+        or (ticket.order.customer_phone if ticket.order is not None and ticket.order.customer_phone else '')
     )
 
     start_hour, _ = get_support_working_hours()
@@ -306,6 +632,19 @@ def build_ticket_card_text(
             f'({_escape_truncated(order.get_status_display(), 80)}, '
             f'{order.total_amount} грн)'
         )
+        delivered_at_kyiv, delivery_info = format_order_delivery_info(order)
+        if delivered_at_kyiv:
+            lines.append(f'Доставлено: {_escape_truncated(delivered_at_kyiv, 120)}')
+        elif delivery_info:
+            lines.append(f'Доставка: {_escape_truncated(delivery_info, 200)}')
+        if order.delivery_address:
+            lines.append(f'Адреса: {_escape_truncated(order.delivery_address, 240)}')
+        order_items = list(order.items.all())
+        if order_items:
+            composition = ', '.join(
+                f'{item.dish_title} × {item.quantity}' for item in order_items
+            )
+            lines.append(f'Склад: {_escape_truncated(composition, 360)}')
     if ticket.details:
         details_budget = max(
             120,
@@ -329,6 +668,7 @@ def build_ticket_card_text(
             ]
         )
         .select_related('sender_user')
+        .prefetch_related('attachments')
         .order_by('-created_at', '-id')[:TELEGRAM_EXCERPT_LIMIT]
     )
     recent_msgs.reverse()
@@ -350,6 +690,11 @@ def build_ticket_card_text(
         else:
             speaker = 'AI'
         snippet = _escape_truncated(' '.join((msg.content or '').split()), 240)
+        att_count = len(list(msg.attachments.all()))
+        if not snippet and att_count:
+            snippet = f'[📷 Фото ({att_count} шт.)]' if att_count > 1 else '[📷 Фото]'
+        elif att_count:
+            snippet = f'{snippet} [📷 {att_count}]'
         entry = (
             f'• <b>{_escape_truncated(speaker, 120)}:</b> '
             f'{snippet}'
@@ -400,6 +745,85 @@ def _save_outbound_telegram_message_id(msg_id: int, tg_message_id: Any) -> None:
         )
 
 
+def sync_unsynced_session_attachments_to_telegram(
+    ticket: SupportTicket,
+    *,
+    chat_id: int,
+) -> int:
+    if ticket.telegram_thread_id is None:
+        return 0
+
+    unsynced = list(
+        ChatAttachment.objects.select_related('message', 'message__sender_user')
+        .filter(
+            session_id=ticket.session_id,
+            synced_to_telegram_at__isnull=True,
+        )
+        .order_by('-created_at', '-id')[:TELEGRAM_ESCALATION_MAX_PHOTOS]
+    )
+    if not unsynced:
+        return 0
+    unsynced.reverse()
+
+    grouped: list[tuple[ChatMessage | None, list[ChatAttachment]]] = []
+    for att in unsynced:
+        if (
+            grouped
+            and grouped[-1][0] is not None
+            and att.message_id is not None
+            and grouped[-1][0].id == att.message_id
+        ):
+            grouped[-1][1].append(att)
+        elif grouped and grouped[-1][0] is None and att.message_id is None:
+            grouped[-1][1].append(att)
+        else:
+            grouped.append((att.message, [att]))
+
+    order_prefix = (
+        f'📦 Замовлення <code>{_escape_truncated(ticket.order.order_number, 64)}</code>\n'
+        if ticket.order is not None
+        else ''
+    )
+    customer_name = _escape_truncated(
+        format_session_customer_name(ticket.session),
+        160,
+    )
+    sent_count = 0
+    for msg, att_group in grouped:
+        if msg is not None and msg.role == MessageRole.OPERATOR:
+            operator_name = _escape_truncated(
+                get_operator_display_name(msg.sender_user),
+                160,
+            )
+            prefix = f'{order_prefix}💬 <b>[Веб-пульт · {operator_name}]:</b>\n'
+            empty_fallback = (
+                f'{order_prefix}📷 💬 <b>[Веб-пульт · {operator_name}]</b> '
+                f'надіслав(ла) фото ({len(att_group)} шт.)'
+            )
+        else:
+            prefix = f'{order_prefix}👤 <b>{customer_name}:</b>\n'
+            empty_fallback = (
+                f'{order_prefix}📷 👤 <b>{customer_name}</b> '
+                f'надіслав(ла) фото ({len(att_group)} шт.)'
+            )
+        raw_text = msg.content if msg is not None else ''
+        caption_html, overflow_html = _split_telegram_caption(
+            prefix,
+            raw_text,
+            empty_fallback_html=empty_fallback,
+        )
+        ok, _, sent_in_group = _send_attachments_to_telegram_topic(
+            chat_id=chat_id,
+            thread_id=ticket.telegram_thread_id,
+            attachments=att_group,
+            caption_html=caption_html,
+            overflow_text_html=overflow_html,
+        )
+        if ok:
+            sent_count += sent_in_group
+    return sent_count
+
+
 def sync_ticket_escalated_to_telegram(ticket_id: int) -> bool:
     if not is_telegram_enabled():
         return False
@@ -415,6 +839,7 @@ def sync_ticket_escalated_to_telegram(ticket_id: int) -> bool:
             'order',
             'assigned_operator',
         )
+        .prefetch_related('order__items')
         .filter(pk=ticket_id)
         .first()
     )
@@ -477,6 +902,7 @@ def sync_ticket_escalated_to_telegram(ticket_id: int) -> bool:
                     'disable_notification': True,
                 },
             )
+    sync_unsynced_session_attachments_to_telegram(ticket, chat_id=chat_id)
     return True
 
 
@@ -489,6 +915,7 @@ def sync_customer_message_to_telegram(message_id: int) -> bool:
 
     msg = (
         ChatMessage.objects.select_related('session', 'session__user')
+        .prefetch_related('attachments')
         .filter(pk=message_id)
         .first()
     )
@@ -509,6 +936,33 @@ def sync_customer_message_to_telegram(message_id: int) -> bool:
         160,
     )
     prefix = f'👤 <b>{customer_name}:</b>\n'
+    all_attachments = list(msg.attachments.all())
+    if all_attachments:
+        unsynced = [att for att in all_attachments if att.synced_to_telegram_at is None]
+        if not unsynced:
+            return False
+        empty_fallback = (
+            f'📷 👤 <b>{customer_name}</b> надіслав(ла) фото ({len(unsynced)} шт.)'
+        )
+        caption_html, overflow_html = _split_telegram_caption(
+            prefix,
+            msg.content,
+            empty_fallback_html=empty_fallback,
+        )
+        ok, tg_msg_id, _ = _send_attachments_to_telegram_topic(
+            chat_id=chat_id,
+            thread_id=ticket.telegram_thread_id,
+            attachments=unsynced,
+            caption_html=caption_html,
+            overflow_text_html=overflow_html,
+        )
+        if ok:
+            _save_outbound_telegram_message_id(msg.id, tg_msg_id)
+        return ok
+
+    if not (msg.content or '').strip():
+        return False
+
     text = _format_telegram_html_message(prefix, msg.content)
     result = call_telegram_api(
         'sendMessage',
@@ -534,6 +988,7 @@ def sync_operator_message_to_telegram(message_id: int) -> bool:
 
     msg = (
         ChatMessage.objects.select_related('session', 'sender_user')
+        .prefetch_related('attachments')
         .filter(pk=message_id)
         .first()
     )
@@ -558,6 +1013,34 @@ def sync_operator_message_to_telegram(message_id: int) -> bool:
         160,
     )
     prefix = f'💬 <b>[Веб-пульт · {operator_name}]:</b>\n'
+    all_attachments = list(msg.attachments.all())
+    if all_attachments:
+        unsynced = [att for att in all_attachments if att.synced_to_telegram_at is None]
+        if not unsynced:
+            return False
+        empty_fallback = (
+            f'📷 💬 <b>[Веб-пульт · {operator_name}]</b> '
+            f'надіслав(ла) фото ({len(unsynced)} шт.)'
+        )
+        caption_html, overflow_html = _split_telegram_caption(
+            prefix,
+            msg.content,
+            empty_fallback_html=empty_fallback,
+        )
+        ok, tg_msg_id, _ = _send_attachments_to_telegram_topic(
+            chat_id=chat_id,
+            thread_id=ticket.telegram_thread_id,
+            attachments=unsynced,
+            caption_html=caption_html,
+            overflow_text_html=overflow_html,
+        )
+        if ok:
+            _save_outbound_telegram_message_id(msg.id, tg_msg_id)
+        return ok
+
+    if not (msg.content or '').strip():
+        return False
+
     text = _format_telegram_html_message(prefix, msg.content)
     result = call_telegram_api(
         'sendMessage',
@@ -595,6 +1078,7 @@ def sync_ticket_card_updated_to_telegram(
             'order',
             'assigned_operator',
         )
+        .prefetch_related('order__items')
         .filter(pk=ticket_id)
         .first()
     )
@@ -649,6 +1133,7 @@ def sync_ticket_claimed_to_telegram(
             'order',
             'assigned_operator',
         )
+        .prefetch_related('order__items')
         .filter(pk=ticket_id)
         .first()
     )
@@ -701,6 +1186,7 @@ def sync_ticket_closed_to_telegram(
             'order',
             'assigned_operator',
         )
+        .prefetch_related('order__items')
         .filter(pk=ticket_id)
         .first()
     )

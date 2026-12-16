@@ -7,6 +7,7 @@ from config.constants import (
     DEFAULT_MIN_ORDER_AMOUNT,
     DEFAULT_RESTAURANT_ADDRESS,
     DEFAULT_RESTAURANT_HOTLINE,
+    calculate_free_delivery_progress,
 )
 from django.conf import settings
 from django.core.exceptions import SynchronousOnlyOperation
@@ -57,7 +58,7 @@ class LazyValue(SimpleLazyObject):
 
 
 def cart_context(request: HttpRequest) -> dict[str, Any]:
-    def _get_cart():
+    def _get_cart() -> Any:
         if hasattr(request, '_cached_cart_obj'):
             return request._cached_cart_obj
         try:
@@ -67,7 +68,7 @@ def cart_context(request: HttpRequest) -> dict[str, Any]:
         request._cached_cart_obj = cart
         return cart
 
-    def _get_summary():
+    def _get_summary() -> Any:
         if hasattr(request, '_cached_cart_summary_obj'):
             return request._cached_cart_summary_obj
         cart = _get_cart()
@@ -81,33 +82,19 @@ def cart_context(request: HttpRequest) -> dict[str, Any]:
     free_delivery_threshold = getattr(
         settings, 'FREE_DELIVERY_THRESHOLD', DEFAULT_FREE_DELIVERY_THRESHOLD
     )
-    threshold_dec = (
-        free_delivery_threshold
-        if isinstance(free_delivery_threshold, Decimal)
-        else Decimal(str(free_delivery_threshold))
-    )
+
+    def _get_delivery_progress() -> tuple[bool, Decimal, int]:
+        total = _get_summary().total_amount or Decimal('0.00')
+        return calculate_free_delivery_progress(total, free_delivery_threshold)
 
     def _meets_free_delivery() -> bool:
-        if threshold_dec <= Decimal('0.00'):
-            return True
-        total = _get_summary().total_amount or Decimal('0.00')
-        return total >= threshold_dec
+        return _get_delivery_progress()[0]
 
     def _free_delivery_remaining() -> Decimal:
-        if threshold_dec <= Decimal('0.00'):
-            return Decimal('0.00')
-        total = _get_summary().total_amount or Decimal('0.00')
-        return max(Decimal('0.00'), threshold_dec - total)
+        return _get_delivery_progress()[1]
 
     def _free_delivery_percent() -> int:
-        if threshold_dec <= Decimal('0.00'):
-            return 100
-        total = _get_summary().total_amount or Decimal('0.00')
-        if total >= threshold_dec:
-            return 100
-        if total <= Decimal('0.00'):
-            return 0
-        return min(100, max(0, int((total * 100) // threshold_dec)))
+        return _get_delivery_progress()[2]
 
     return {
         'cart': LazyValue(_get_cart),

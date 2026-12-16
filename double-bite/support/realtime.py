@@ -6,7 +6,7 @@ import os
 import threading
 import time
 import uuid
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Sequence
 from typing import Any
 
 import redis
@@ -17,12 +17,13 @@ from config.constants import (
     DEFAULT_SUPPORT_WORK_START_HOUR,
 )
 from django.conf import settings
-from django.db import close_old_connections, connections
 from django.db.models import Count, Max, Q, Sum
 from django.utils import timezone
 from redis.exceptions import RedisError
 
+from support.media import serialize_message_attachments
 from support.models import (
+    ChatAttachment,
     ChatMessage,
     ChatSession,
     ChatSessionStatus,
@@ -31,6 +32,7 @@ from support.models import (
     SupportTicket,
     TicketStatus,
 )
+from support.streaming import close_non_atomic_connections as _close_non_atomic_connections
 
 logger = logging.getLogger('support')
 
@@ -50,12 +52,14 @@ SYSTEM_LABEL = 'Система'
 
 SESSION_EVENT_TYPES = frozenset({
     'message',
+    'order_paid',
     'operator_joined',
     'status_changed',
     'session_resolved',
 })
 DESK_EVENT_TYPES = frozenset({
     'message',
+    'order_paid',
     'operator_joined',
     'status_changed',
     'session_resolved',
@@ -70,11 +74,6 @@ _SYNC_CLIENT_GENERATION = 0
 
 def session_channel(session_uuid: uuid.UUID | str) -> str:
     return f'support:session:{session_uuid}'
-
-
-def _close_non_atomic_connections() -> None:
-    if not any(conn.in_atomic_block for conn in connections.all(initialized_only=True)):
-        close_old_connections()
 
 
 def get_realtime_redis_url() -> str:
@@ -157,8 +156,6 @@ def _begin_sync_publish_attempt(
         now = time.monotonic()
         if now < until:
             return False, False, generation, until
-        # Reserve a single-flight probe lease so concurrent threads do not stampede
-        # an unreachable Redis while this caller checks recovery.
         _SYNC_PUBLISH_BACKOFF_UNTIL[redis_url] = now + cooldown
         return True, True, generation, until
 
@@ -194,7 +191,7 @@ def _release_sync_publish_probe_lease(
             _SYNC_PUBLISH_BACKOFF_UNTIL[redis_url] = previous_until
 
 
-def _resolve_sender_kind(role: str) -> str:
+def resolve_message_sender(role: str) -> str:
     if role == MessageRole.OPERATOR:
         return 'operator'
     if role == MessageRole.ASSISTANT:
@@ -204,6 +201,9 @@ def _resolve_sender_kind(role: str) -> str:
     if role == MessageRole.USER:
         return 'user'
     return 'ai'
+
+
+_resolve_sender_kind = resolve_message_sender
 
 
 def _format_user_display_name(user: Any) -> str:
@@ -271,6 +271,7 @@ def build_message_event_data(
     session: ChatSession | None = None,
     customer_name: str | None = None,
     operator_name: str | None = None,
+    attachments: Sequence[ChatAttachment] | None = None,
 ) -> dict[str, Any]:
     created_local = (
         timezone.localtime(msg.created_at)
@@ -289,8 +290,12 @@ def build_message_event_data(
         'sender': sender,
         'source': msg.source,
         'content': msg.content,
+        'attachments': serialize_message_attachments(msg, attachments=attachments),
         'created_at': created_str,
     }
+    structured = sanitize_structured_payload(getattr(msg, 'structured_payload', None))
+    if structured is not None:
+        payload['structured_payload'] = structured
     if msg.role == MessageRole.OPERATOR:
         resolved_op_name = operator_name
         if resolved_op_name is None:
@@ -366,6 +371,90 @@ def build_status_event_data(
     return data
 
 
+def _is_safe_attachment_url(url: str) -> bool:
+    if not url or not url.startswith('/support/chat/attachments/'):
+        return False
+    if '//' in url or '\\' in url or '\r' in url or '\n' in url or '\x00' in url:
+        return False
+    return True
+
+
+def _is_safe_relative_order_url(url: str, prefix: str) -> bool:
+    if not url or not url.startswith(prefix):
+        return False
+    if '//' in url or '\\' in url or '\r' in url or '\n' in url or '\x00' in url:
+        return False
+    if any(ch in url for ch in ('"', "'", '<', '>')):
+        return False
+    return True
+
+
+def _is_safe_external_payment_url(url: str) -> bool:
+    if not url or not (url.startswith('https://') or url.startswith('http://')):
+        return False
+    if '\\' in url or '\r' in url or '\n' in url or '\x00' in url:
+        return False
+    if any(ch in url for ch in ('"', "'", '<', '>', ' ')):
+        return False
+    return True
+
+
+def sanitize_structured_payload(raw: Any) -> dict[str, Any] | None:
+    if not isinstance(raw, dict):
+        return None
+    kind = str(raw.get('kind') or '').strip()
+    if kind == 'payment_card':
+        payment_url = str(raw.get('payment_url') or '').strip()
+        tracking_url = str(raw.get('tracking_url') or '').strip()
+        if not _is_safe_external_payment_url(payment_url):
+            return None
+        clean_card: dict[str, Any] = {
+            'kind': 'payment_card',
+            'order_number': str(raw.get('order_number') or '').strip()[:32],
+            'payment_method': str(raw.get('payment_method') or 'ONLINE').strip()[:20],
+            'total_amount': str(raw.get('total_amount') or '0.00').strip()[:24],
+            'currency': str(raw.get('currency') or 'грн').strip()[:16],
+            'payment_url': payment_url,
+            'subtitle': str(raw.get('subtitle') or 'Картка, Apple Pay, Google Pay').strip()[:120],
+        }
+        if _is_safe_relative_order_url(tracking_url, '/orders/tracking/'):
+            clean_card['tracking_url'] = tracking_url
+        return clean_card
+    if kind == 'order_paid':
+        tracking_url = str(raw.get('tracking_url') or '').strip()
+        receipt_url = str(raw.get('receipt_url') or '').strip()
+        clean_paid: dict[str, Any] = {
+            'kind': 'order_paid',
+            'order_number': str(raw.get('order_number') or '').strip()[:32],
+            'receipt_emailed': bool(raw.get('receipt_emailed', False)),
+        }
+        if _is_safe_relative_order_url(tracking_url, '/orders/tracking/'):
+            clean_paid['tracking_url'] = tracking_url
+        if _is_safe_relative_order_url(receipt_url, '/orders/receipt/'):
+            clean_paid['receipt_url'] = receipt_url
+        return clean_paid
+    return None
+
+
+def _sanitize_attachment_list(raw_attachments: Any) -> list[dict[str, Any]]:
+    if not isinstance(raw_attachments, list):
+        return []
+    cleaned: list[dict[str, Any]] = []
+    for item in raw_attachments:
+        if not isinstance(item, dict):
+            continue
+        url = str(item.get('url') or '').strip()
+        if not _is_safe_attachment_url(url):
+            continue
+        cleaned.append({
+            'id': item.get('id'),
+            'url': url,
+            'width': item.get('width'),
+            'height': item.get('height'),
+        })
+    return cleaned
+
+
 def sanitize_event_for_client(payload: dict[str, Any]) -> dict[str, Any]:
     """Strip all operator PII / internal desk metadata before sending to customer SSE."""
     ev_type = str(payload.get('type') or '')
@@ -373,8 +462,8 @@ def sanitize_event_for_client(payload: dict[str, Any]) -> dict[str, Any]:
     event_id = payload.get('event_id')
     raw_data = payload.get('data') if isinstance(payload.get('data'), dict) else {}
 
-    if ev_type == 'message':
-        role = raw_data.get('role', '')
+    if ev_type in ('message', 'order_paid'):
+        role = raw_data.get('role', MessageRole.SYSTEM if ev_type == 'order_paid' else '')
         sender = raw_data.get('sender') or _resolve_sender_kind(str(role))
         if sender == 'operator':
             sender_label = OPERATOR_PUBLIC_LABEL
@@ -391,8 +480,12 @@ def sanitize_event_for_client(payload: dict[str, Any]) -> dict[str, Any]:
             'sender_label': sender_label,
             'source': raw_data.get('source', MessageSource.WEB),
             'content': raw_data.get('content', ''),
+            'attachments': _sanitize_attachment_list(raw_data.get('attachments')),
             'created_at': raw_data.get('created_at', ''),
         }
+        structured = sanitize_structured_payload(raw_data.get('structured_payload'))
+        if structured is not None:
+            clean_data['structured_payload'] = structured
     elif ev_type == 'operator_joined':
         clean_data = {
             'status': raw_data.get('status', ChatSessionStatus.ESCALATED),
@@ -441,10 +534,16 @@ def format_event_for_desk(payload: dict[str, Any]) -> dict[str, Any]:
     event_id = payload.get('event_id')
     raw_data = dict(payload.get('data')) if isinstance(payload.get('data'), dict) else {}
 
-    if ev_type == 'message':
-        role = raw_data.get('role', '')
+    if ev_type in ('message', 'order_paid'):
+        role = raw_data.get('role', MessageRole.SYSTEM if ev_type == 'order_paid' else '')
         sender = raw_data.get('sender') or _resolve_sender_kind(str(role))
         raw_data['sender'] = sender
+        raw_data['attachments'] = _sanitize_attachment_list(raw_data.get('attachments'))
+        structured = sanitize_structured_payload(raw_data.get('structured_payload'))
+        if structured is not None:
+            raw_data['structured_payload'] = structured
+        else:
+            raw_data.pop('structured_payload', None)
         if sender == 'operator':
             raw_data.setdefault('sender_label', OPERATOR_PUBLIC_LABEL)
             raw_data.setdefault('operator_name', OPERATOR_PUBLIC_LABEL)
@@ -475,10 +574,8 @@ def format_sse_event(payload: dict[str, Any]) -> str:
     ev_type = str(payload.get('type') or 'message').replace('\r', '').replace('\n', '')
     event_id = payload.get('event_id')
     lines: list[str] = []
-    # Only emit SSE `id:` for positive integer message IDs so browser Last-Event-ID
-    # remains strictly aligned with ChatMessage.id across reconnects.
     if (
-        ev_type == 'message'
+        ev_type in ('message', 'order_paid')
         and isinstance(event_id, int)
         and not isinstance(event_id, bool)
         and event_id > 0
@@ -584,8 +681,10 @@ def _fetch_session_snapshot_sync(
         if session is None:
             return None
 
-        visible_qs = session.messages.exclude(role=MessageRole.TOOL).select_related(
-            'sender_user'
+        visible_qs = (
+            session.messages.exclude(role=MessageRole.TOOL)
+            .select_related('sender_user')
+            .prefetch_related('attachments')
         )
         customer_name = _format_customer_name(session)
         messages_data: list[dict[str, Any]] = []
@@ -841,8 +940,6 @@ async def subscribe_client_session_events(
     pubsub: Any = None
 
     try:
-        # Subscribe BEFORE reading DB catch-up and BEFORE yielding `retry:` so
-        # no event can be missed once EventSource.onopen fires on the client.
         redis_client, pubsub = await _open_redis_pubsub([channel])
 
         snapshot = await sync_to_async(
@@ -880,8 +977,14 @@ async def subscribe_client_session_events(
             msg_id = int(msg_data.get('id') or 0)
             if not dedup.should_deliver(msg_id):
                 continue
+            sp = msg_data.get('structured_payload')
+            msg_ev_type = (
+                'order_paid'
+                if isinstance(sp, dict) and sp.get('kind') == 'order_paid'
+                else 'message'
+            )
             ev = sanitize_event_for_client({
-                'type': 'message',
+                'type': msg_ev_type,
                 'session_uuid': session_uuid_str,
                 'event_id': msg_id,
                 'data': msg_data,
@@ -914,7 +1017,6 @@ async def subscribe_client_session_events(
             yield format_sse_event(status_ev)
             last_activity = time.monotonic()
 
-        # Primary mode: Redis Pub/Sub
         redis_used = pubsub is not None
         while pubsub is not None:
             elapsed = time.monotonic() - last_activity
@@ -949,7 +1051,7 @@ async def subscribe_client_session_events(
                         if isinstance(payload.get('data'), dict)
                         else {}
                     )
-                    if ev_type == 'message':
+                    if ev_type in ('message', 'order_paid'):
                         if ev_data.get('role') == MessageRole.TOOL:
                             continue
                         msg_id = int(ev_data.get('id') or 0)
@@ -986,7 +1088,6 @@ async def subscribe_client_session_events(
                 yield ': ping\n\n'
                 last_activity = time.monotonic()
 
-        # Fallback mode: DB polling (no Redis or Redis disconnected mid-stream)
         poll_cursor = dedup.floor_id if redis_used else dedup.max_id
         while True:
             elapsed = time.monotonic() - last_activity
@@ -1020,8 +1121,14 @@ async def subscribe_client_session_events(
                 msg_id = int(msg_data.get('id') or 0)
                 if not dedup.should_deliver(msg_id):
                     continue
+                sp = msg_data.get('structured_payload')
+                msg_ev_type = (
+                    'order_paid'
+                    if isinstance(sp, dict) and sp.get('kind') == 'order_paid'
+                    else 'message'
+                )
                 ev = sanitize_event_for_client({
-                    'type': 'message',
+                    'type': msg_ev_type,
                     'session_uuid': session_uuid_str,
                     'event_id': msg_id,
                     'data': msg_data,
@@ -1116,8 +1223,6 @@ async def subscribe_desk_events(
     pubsub: Any = None
 
     try:
-        # Subscribe and capture initial DB snapshot BEFORE yielding `retry:` so
-        # live pub/sub events are guaranteed to arrive as soon as the stream opens.
         redis_client, pubsub = await _open_redis_pubsub(channels)
 
         queue_fingerprint, _ = await sync_to_async(
@@ -1188,7 +1293,6 @@ async def subscribe_desk_events(
                 yield format_sse_event(ev)
                 last_activity = time.monotonic()
 
-        # Primary mode: Redis Pub/Sub
         redis_used = pubsub is not None
         while pubsub is not None:
             elapsed = time.monotonic() - last_activity
@@ -1266,7 +1370,6 @@ async def subscribe_desk_events(
                 yield ': ping\n\n'
                 last_activity = time.monotonic()
 
-        # Fallback mode: DB polling (no Redis or Redis disconnected mid-stream)
         poll_cursor = dedup.floor_id if redis_used else dedup.max_id
         while True:
             elapsed = time.monotonic() - last_activity

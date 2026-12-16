@@ -13,7 +13,7 @@
     </p>
     <div class="flex flex-col md:flex-row md:items-end justify-between gap-4">
       <div>
-        <h1 class="font-serif text-3xl sm:text-4xl font-medium tracking-tight text-db-text">
+        <h1 class="font-display text-3xl sm:text-4xl font-medium tracking-tight text-db-text">
           Персональні дані та адреси
         </h1>
         <p class="font-sans text-sm text-db-muted mt-1.5">
@@ -46,7 +46,7 @@
               <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"></path>
             </svg>
           </span>
-          <h2 class="font-serif text-xl sm:text-2xl font-medium text-db-text">Пульт підтримки</h2>
+          <h2 class="font-display text-xl sm:text-2xl font-medium text-db-text">Пульт підтримки</h2>
           {% if support_waiting_count > 0 %}
             <span class="inline-flex items-center px-2.5 py-0.5 rounded-full font-mono db-tabular text-xs font-semibold bg-db-crust-dark text-white">
               Очікують: {{ support_waiting_count }}
@@ -70,7 +70,7 @@
 
     <div class="lg:col-span-5 bg-white p-6 sm:p-8 border border-db-linen rounded-2xl shadow-sm space-y-6">
       <div class="flex items-center justify-between gap-3 border-b border-db-linen pb-4">
-        <h2 class="font-serif text-2xl font-medium text-db-text">Профіль</h2>
+        <h2 class="font-display text-2xl font-medium text-db-text">Профіль</h2>
         <span class="font-sans text-xs text-db-subtle">Основна інформація</span>
       </div>
 
@@ -190,9 +190,9 @@
               Керувати →
             </a>
           </div>
-          {% if user.socialaccount_set.all %}
+          {% if social_accounts %}
             <ul class="space-y-2">
-              {% for social_account in user.socialaccount_set.all %}
+              {% for social_account in social_accounts %}
                 <li class="px-3.5 py-2.5 rounded-lg bg-db-paper border border-db-linen flex items-center justify-between gap-2 font-sans text-sm">
                   <span class="font-medium text-db-text capitalize">{{ social_account.provider }}</span>
                   <span class="text-db-muted break-all text-xs">
@@ -220,7 +220,7 @@
 
       <div class="bg-white p-6 sm:p-8 border border-db-linen rounded-2xl shadow-sm">
         <div class="flex items-center justify-between gap-3 border-b border-db-linen pb-4 mb-6">
-          <h2 class="font-serif text-2xl font-medium text-db-text">Збережені адреси доставки</h2>
+          <h2 class="font-display text-2xl font-medium text-db-text">Збережені адреси доставки</h2>
           <span class="font-mono db-tabular text-xs text-db-muted bg-db-paper border border-db-linen px-2.5 py-1 rounded-full whitespace-nowrap shrink-0">
             {{ addresses|length }} адрес(и)
           </span>
@@ -552,7 +552,7 @@
 
       <div class="bg-white p-6 sm:p-8 border border-db-linen rounded-2xl shadow-sm">
         <div class="flex items-center justify-between gap-3 border-b border-db-linen pb-4 mb-6">
-          <h2 class="font-serif text-2xl font-medium text-db-text">Останні замовлення</h2>
+          <h2 class="font-display text-2xl font-medium text-db-text">Останні замовлення</h2>
           {% if orders %}
             <a href="{% url 'orders:order_list' %}" class="font-sans text-sm font-medium text-db-crust-dark hover:text-db-noir hover:underline underline-offset-4 transition-colors whitespace-nowrap shrink-0">
               Усі замовлення →

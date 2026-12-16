@@ -1,0 +1,138 @@
+<div id="desk-audit-panel-body" class="space-y-2.5 min-w-0">
+  {% if audit_logs.logs %}
+    <div class="space-y-2 min-w-0">
+      {% for log in audit_logs.logs %}
+        <article class="p-2.5 rounded-lg bg-db-paper border border-db-linen space-y-2 min-w-0">
+          <div class="flex flex-wrap items-center justify-between gap-1.5 text-[11px]">
+            <span class="inline-flex items-center gap-1.5 min-w-0">
+              <span class="font-mono font-semibold text-db-text truncate">{{ log.model_used }}</span>
+              {% if log.fallback_used %}
+                <span class="px-1.5 py-0.5 rounded bg-amber-50 text-amber-900 border border-amber-200 text-[10px] font-sans font-medium">
+                  Резервна
+                </span>
+              {% endif %}
+            </span>
+            <span class="font-mono tabular-nums text-[10px] text-db-subtle shrink-0">
+              {{ log.created_at_str }}
+            </span>
+          </div>
+
+          <div class="flex flex-wrap items-center gap-1.5 text-[10px] font-mono tabular-nums text-db-muted">
+            <span class="px-1.5 py-0.5 rounded bg-white border border-db-linen">
+              {{ log.latency_ms }} мс
+            </span>
+            <span class="px-1.5 py-0.5 rounded bg-white border border-db-linen">
+              {{ log.prompt_tokens }}/{{ log.completion_tokens }} ток.
+            </span>
+            {% if log.cached_tokens > 0 %}
+              <span class="px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-800 border border-emerald-200">
+                кеш {{ log.cached_tokens }}
+              </span>
+            {% endif %}
+            {% if log.verifier_passed %}
+              <span class="px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-800 border border-emerald-200 font-sans">
+                Перевірка OK
+              </span>
+            {% else %}
+              <span class="px-1.5 py-0.5 rounded bg-amber-50 text-amber-900 border border-amber-200 font-sans">
+                Кориговано
+              </span>
+            {% endif %}
+          </div>
+
+          {% if log.safety_flags %}
+            <div class="flex flex-wrap gap-1">
+              {% for flag in log.safety_flags %}
+                <span class="px-1.5 py-0.5 rounded bg-red-50 text-red-800 border border-red-200 text-[10px] font-mono">
+                  {{ flag }}
+                </span>
+              {% endfor %}
+            </div>
+          {% endif %}
+
+          {% if log.verifier_corrections %}
+            <div class="p-2 rounded bg-amber-50/70 border border-amber-200 text-[11px] font-sans text-amber-950 space-y-0.5">
+              <div class="font-semibold">Коригування верифікатора:</div>
+              <div class="font-mono text-[10px] break-words">{{ log.verifier_corrections|join:", " }}</div>
+            </div>
+          {% endif %}
+
+          {% if log.reasoning_trace or log.tools_invoked or log.execution_trace %}
+            <details class="rounded-lg bg-white border border-db-linen/80 p-2 text-xs">
+              <summary class="cursor-pointer font-sans font-medium text-db-crust-dark select-none flex items-center justify-between gap-2">
+                <span>Міркування та виклики ({{ log.tools_count }} інстр.)</span>
+                <span class="font-mono text-[10px] text-db-subtle">{{ log.rounds_used }} р.</span>
+              </summary>
+              <div class="mt-2 pt-2 border-t border-db-linen/70 space-y-2">
+                {% if log.reasoning_trace %}
+                  <div class="space-y-1">
+                    <div class="text-[10px] font-sans font-semibold uppercase tracking-wider text-db-subtle">
+                      Міркування моделі
+                    </div>
+                    <pre class="whitespace-pre-wrap break-words font-mono text-[11px] leading-relaxed text-db-text bg-db-paper p-2 rounded border border-db-linen max-h-48 overflow-y-auto">{{ log.reasoning_trace }}</pre>
+                  </div>
+                {% endif %}
+
+                {% if log.tools_invoked %}
+                  <div class="space-y-1">
+                    <div class="text-[10px] font-sans font-semibold uppercase tracking-wider text-db-subtle">
+                      Викликані інструменти
+                    </div>
+                    <ul class="space-y-1.5">
+                      {% for tool in log.tools_invoked %}
+                        <li class="p-1.5 rounded bg-db-paper border border-db-linen space-y-1">
+                          <div class="flex items-center justify-between gap-2">
+                            <span class="font-mono text-[11px] font-semibold text-db-text break-all">{{ tool.name }}</span>
+                            <span class="px-1.5 py-0.5 rounded text-[10px] font-mono {% if tool.ok %}bg-emerald-50 text-emerald-800 border border-emerald-200{% else %}bg-red-50 text-red-800 border border-red-200{% endif %}">
+                              {% if tool.ok %}OK{% else %}ERR{% endif %}
+                            </span>
+                          </div>
+                          {% if tool.arguments_json and tool.arguments_json != '{}' %}
+                            <pre class="whitespace-pre-wrap break-all font-mono text-[10px] text-db-muted bg-white p-1.5 rounded border border-db-linen/70 max-h-28 overflow-y-auto">{{ tool.arguments_json }}</pre>
+                          {% endif %}
+                          {% if tool.result_summary %}
+                            <div class="font-sans text-[11px] text-db-muted break-words">{{ tool.result_summary }}</div>
+                          {% endif %}
+                        </li>
+                      {% endfor %}
+                    </ul>
+                  </div>
+                {% endif %}
+
+                {% if log.execution_trace %}
+                  <div class="space-y-1">
+                    <div class="text-[10px] font-sans font-semibold uppercase tracking-wider text-db-subtle">
+                      Траса виконання
+                    </div>
+                    <ol class="space-y-1 text-[11px] font-sans text-db-muted">
+                      {% for step in log.execution_trace %}
+                        <li class="flex items-start gap-1.5 break-words">
+                          <span class="font-mono text-[10px] px-1 py-0.5 rounded bg-db-boucle text-db-crust-dark shrink-0">R{{ step.round }}·{{ step.phase }}</span>
+                          <span class="min-w-0 break-words">{{ step.summary }}</span>
+                        </li>
+                      {% endfor %}
+                    </ol>
+                  </div>
+                {% endif %}
+              </div>
+            </details>
+          {% endif %}
+        </article>
+      {% endfor %}
+    </div>
+
+    {% if audit_logs.has_more and audit_logs.next_before_id %}
+      <button
+        type="button"
+        hx-get="{% url 'support:desk_audit_partial' audit_logs.session_uuid %}?before_id={{ audit_logs.next_before_id }}&limit=20"
+        hx-target="#desk-audit-panel-body"
+        hx-swap="outerHTML"
+        class="w-full min-h-[40px] px-3 py-1.5 rounded-lg border border-db-linen bg-db-paper hover:bg-db-boucle text-xs font-sans font-medium text-db-text transition-colors cursor-pointer"
+      >
+        Показати старіші записи
+      </button>
+    {% endif %}
+  {% else %}
+    <p class="font-sans text-xs text-db-subtle">Логів ходів AI для цієї сесії ще немає.</p>
+  {% endif %}
+</div>

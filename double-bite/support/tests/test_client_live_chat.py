@@ -72,9 +72,6 @@ class ClientLiveChatApiTest(TestCase):
             role=Role.RESTAURANT_ADMIN,
         )
 
-    # ------------------------------------------------------------------
-    # URLs & HTTP methods
-    # ------------------------------------------------------------------
 
     def test_url_names_and_method_restrictions(self):
         self.assertEqual(reverse('support:chat_escalate'), '/support/chat/escalate/')
@@ -97,9 +94,6 @@ class ClientLiveChatApiTest(TestCase):
         )
         self.assertEqual(res_msg.status_code, 403)
 
-    # ------------------------------------------------------------------
-    # POST /support/chat/escalate/
-    # ------------------------------------------------------------------
 
     def test_escalate_authenticated_one_click_empty_body_and_idempotency(self):
         self.client_a.force_login(self.user_a)
@@ -128,7 +122,6 @@ class ClientLiveChatApiTest(TestCase):
         self.assertEqual(ticket.status, TicketStatus.OPEN)
         self.assertEqual(ticket.customer_phone, '+380501112233')
 
-        # Second click is idempotent: same ticket, no duplicate system messages
         with patch('support.views.timezone.now', return_value=in_hours):
             res2 = self.client_a.post(
                 '/support/chat/escalate/',
@@ -159,7 +152,6 @@ class ClientLiveChatApiTest(TestCase):
         self.assertEqual(ticket.details, 'Піца приїхала холодною')
         self.assertEqual(ticket.customer_phone, '+380671234567')
 
-        # Client cannot forge OPERATOR_TAKEOVER reason
         self.client_b.force_login(self.user_b)
         res_b = self.client_b.post(
             '/support/chat/escalate/',
@@ -281,9 +273,6 @@ class ClientLiveChatApiTest(TestCase):
         )
         self.assertEqual(blocked.status_code, 429)
 
-    # ------------------------------------------------------------------
-    # POST /support/chat/message/
-    # ------------------------------------------------------------------
 
     @patch('support.agent.client.GeminiSupportAgent.stream_chat_response')
     def test_chat_message_success_authenticated_and_does_not_call_ai(self, mock_ai):
@@ -323,7 +312,6 @@ class ClientLiveChatApiTest(TestCase):
         self.assertEqual(res_guest.status_code, 201)
         self.assertEqual(res_guest.json()['message']['content'], 'Повідомлення від гостя')
 
-        # Simulate user logging in with pre-login guest token carrying escalated session
         guest_session = ChatSession.objects.get(session_uuid=session_uuid)
         guest_token = guest_session.guest_token
         self.client_b.force_login(self.user_b)
@@ -363,7 +351,6 @@ class ClientLiveChatApiTest(TestCase):
             )
             self.assertEqual(res.status_code, 400, body[:60])
 
-        # Exact max length (2000 chars) succeeds
         max_text = 'я' * MAX_SUPPORT_MESSAGE_LENGTH
         res_ok = self.client_a.post(
             '/support/chat/message/',
@@ -374,7 +361,6 @@ class ClientLiveChatApiTest(TestCase):
         self.assertEqual(len(res_ok.json()['message']['content']), MAX_SUPPORT_MESSAGE_LENGTH)
 
     def test_chat_message_conflicts_409_when_not_escalated_or_no_session(self):
-        # Anonymous without session gets 409 and creates NO DB records
         initial_sessions = ChatSession.objects.count()
         res_anon = self.guest_client_1.post(
             '/support/chat/message/',
@@ -386,7 +372,6 @@ class ClientLiveChatApiTest(TestCase):
         self.assertEqual(res_anon.json()['status'], ChatSessionStatus.ACTIVE)
         self.assertEqual(ChatSession.objects.count(), initial_sessions)
 
-        # Authenticated ACTIVE session -> 409
         self.client_a.force_login(self.user_a)
         session = ChatSession.objects.create(
             user=self.user_a,
@@ -401,7 +386,6 @@ class ClientLiveChatApiTest(TestCase):
         self.assertEqual(res_active.json()['status'], ChatSessionStatus.ACTIVE)
         self.assertEqual(session.messages.count(), 0)
 
-        # Escalate -> return_to_ai -> 409 ACTIVE
         ChatSessionService.escalate_session(session, TicketReason.HUMAN_REQUESTED, 'help')
         SupportDeskService.return_to_ai(session, self.operator)
         res_returned = self.client_a.post(
@@ -412,7 +396,6 @@ class ClientLiveChatApiTest(TestCase):
         self.assertEqual(res_returned.status_code, 409)
         self.assertEqual(res_returned.json()['status'], ChatSessionStatus.ACTIVE)
 
-        # Resolve -> 409 RESOLVED
         SupportDeskService.resolve_session(session, self.operator)
         res_resolved = self.client_a.post(
             '/support/chat/message/',
@@ -467,9 +450,6 @@ class ClientLiveChatApiTest(TestCase):
         )
         self.assertEqual(blocked.status_code, 429)
 
-    # ------------------------------------------------------------------
-    # GET /support/chat/history/?after_id=<int>
-    # ------------------------------------------------------------------
 
     def test_history_empty_anonymous_contract_and_no_db_writes(self):
         initial_count = ChatSession.objects.count()
@@ -490,14 +470,12 @@ class ClientLiveChatApiTest(TestCase):
     def test_history_after_id_incremental_polling_and_lifecycle_transitions(self):
         self.client_a.force_login(self.user_a)
 
-        # 1. Escalate via endpoint
         esc = self.client_a.post('/support/chat/escalate/')
         self.assertEqual(esc.status_code, 200)
         session = ChatSession.objects.get(session_uuid=esc.json()['session_uuid'])
         cursor = esc.json()['last_message_id']
         self.assertGreater(cursor, 0)
 
-        # Polling with current cursor returns empty messages AND keeps last_message_id
         poll0 = self.client_a.get(f'/support/chat/history/?after_id={cursor}')
         self.assertEqual(poll0.status_code, 200)
         p0 = poll0.json()
@@ -506,7 +484,6 @@ class ClientLiveChatApiTest(TestCase):
         self.assertTrue(p0['is_escalated'])
         self.assertFalse(p0['operator_connected'])
 
-        # Tool message must remain hidden and not advance visible messages
         ChatMessage.objects.create(
             session=session,
             role=MessageRole.TOOL,
@@ -514,7 +491,6 @@ class ClientLiveChatApiTest(TestCase):
             content='{"secret": true}',
         )
 
-        # 2. Operator claims session
         SupportDeskService.claim_session(session, self.operator)
         poll1 = self.client_a.get(f'/support/chat/history/?after_id={cursor}')
         self.assertEqual(poll1.status_code, 200)
@@ -525,7 +501,6 @@ class ClientLiveChatApiTest(TestCase):
         self.assertIn('підключився адміністратор', p1['messages'][0]['content'])
         cursor = p1['last_message_id']
 
-        # 3. Operator replies -> client receives operator message WITHOUT operator_name leak
         SupportDeskService.send_operator_message(
             session,
             self.operator,
@@ -544,7 +519,6 @@ class ClientLiveChatApiTest(TestCase):
         self.assertNotIn('Олена', json.dumps(p2, ensure_ascii=False))
         cursor = p2['last_message_id']
 
-        # 4. Operator returns to AI
         SupportDeskService.return_to_ai(session, self.operator)
         poll3 = self.client_a.get(f'/support/chat/history/?after_id={cursor}')
         self.assertEqual(poll3.status_code, 200)
@@ -556,7 +530,6 @@ class ClientLiveChatApiTest(TestCase):
         self.assertIn('AI-консьєрж', p3['messages'][0]['content'])
         cursor = p3['last_message_id']
 
-        # 5. Operator resolves session -> history still surfaces RESOLVED status + final message
         SupportDeskService.resolve_session(session, self.operator)
         poll4 = self.client_a.get(f'/support/chat/history/?after_id={cursor}')
         self.assertEqual(poll4.status_code, 200)
@@ -568,7 +541,6 @@ class ClientLiveChatApiTest(TestCase):
         self.assertEqual(len(p4['messages']), 1)
         self.assertIn('Звернення завершено', p4['messages'][0]['content'])
 
-        # 6. Client clicks "Новий діалог" -> fresh ACTIVE session replaces RESOLVED in history
         reset_res = self.client_a.post('/support/chat/reset/')
         self.assertEqual(reset_res.status_code, 200)
         new_uuid = reset_res.json()['session_uuid']
@@ -619,7 +591,6 @@ class ClientLiveChatApiTest(TestCase):
             role=MessageRole.USER,
             content='Перевірка часу',
         )
-        # 11:15 UTC in summer = 14:15 Europe/Kyiv (UTC+3)
         summer_utc = datetime(2026, 7, 15, 11, 15, tzinfo=ZoneInfo('UTC'))
         ChatMessage.objects.filter(pk=msg.pk).update(created_at=summer_utc)
 
@@ -627,12 +598,8 @@ class ClientLiveChatApiTest(TestCase):
         self.assertEqual(res.status_code, 200)
         self.assertEqual(res.json()['messages'][0]['created_at'], '14:15')
 
-    # ------------------------------------------------------------------
-    # IDOR isolation
-    # ------------------------------------------------------------------
 
     def test_idor_isolation_between_authenticated_users_and_guests(self):
-        # User A escalates and posts private message
         self.client_a.force_login(self.user_a)
         esc_a = self.client_a.post('/support/chat/escalate/').json()
         session_a_uuid = esc_a['session_uuid']
@@ -642,7 +609,6 @@ class ClientLiveChatApiTest(TestCase):
             content_type='application/json',
         )
 
-        # User B tries passing session_uuid of User A in query and body -> completely ignored
         self.client_b.force_login(self.user_b)
         hist_b = self.client_b.get(
             f'/support/chat/history/?session_uuid={session_a_uuid}&after_id=0'
@@ -661,7 +627,6 @@ class ClientLiveChatApiTest(TestCase):
         )
         self.assertEqual(msg_b_attempt.status_code, 409)
 
-        # Guest 1 escalates and writes; Guest 2 cannot see or write into Guest 1's session
         esc_g1 = self.guest_client_1.post('/support/chat/escalate/').json()
         g1_uuid = esc_g1['session_uuid']
         self.guest_client_1.post(
@@ -670,7 +635,6 @@ class ClientLiveChatApiTest(TestCase):
             content_type='application/json',
         )
 
-        # Give Guest 2 its own distinct guest token
         g2_sess = self.guest_client_2.session
         g2_sess[GUEST_TOKEN_SESSION_KEY] = 'guest-token-isolated-2'
         g2_sess.save()
@@ -692,7 +656,6 @@ class ClientLiveChatApiTest(TestCase):
         )
         self.assertEqual(msg_g2.status_code, 409)
 
-        # Verify User A and Guest 1 sessions have only their own messages
         session_a = ChatSession.objects.get(session_uuid=session_a_uuid)
         contents_a = list(session_a.messages.values_list('content', flat=True))
         self.assertNotIn('Спроба інʼєкції в чужий чат', contents_a)
@@ -701,9 +664,6 @@ class ClientLiveChatApiTest(TestCase):
         contents_g1 = list(session_g1.messages.values_list('content', flat=True))
         self.assertNotIn('Гість 2 лізе до Гостя 1', contents_g1)
 
-    # ------------------------------------------------------------------
-    # Preservation of 409 on POST /support/chat/stream/
-    # ------------------------------------------------------------------
 
     @patch('support.agent.client.GeminiSupportAgent.stream_chat_response')
     async def test_stream_preserves_409_after_manual_escalate_and_proactive_takeover(
@@ -711,7 +671,6 @@ class ClientLiveChatApiTest(TestCase):
     ):
         await self.async_client.aforce_login(self.user_a)
 
-        # Manual escalation via POST /support/chat/escalate/
         esc = await self.async_client.post('/support/chat/escalate/')
         self.assertEqual(esc.status_code, 200)
 
@@ -726,7 +685,6 @@ class ClientLiveChatApiTest(TestCase):
         self.assertEqual(body['status'], ChatSessionStatus.ESCALATED)
         mock_stream.assert_not_called()
 
-        # Proactive takeover on User B's ACTIVE session -> /stream/ returns 409, /message/ returns 201
         session_b = await sync_to_async(ChatSession.objects.create, thread_sensitive=True)(
             user=self.user_b,
             status=ChatSessionStatus.ACTIVE,
@@ -758,12 +716,8 @@ class ClientLiveChatApiTest(TestCase):
             'Моє повідомлення під час перехоплення',
         )
 
-    # ------------------------------------------------------------------
-    # Concurrency, cache headers, and pre-login edge cases
-    # ------------------------------------------------------------------
 
     def test_chat_message_pre_login_guest_resolved_race_creates_no_new_session(self):
-        # Guest escalates, then logs in carrying PRE_LOGIN_GUEST_TOKEN_SESSION_KEY
         esc = self.guest_client_1.post('/support/chat/escalate/')
         self.assertEqual(esc.status_code, 200)
         guest_session = ChatSession.objects.get(session_uuid=esc.json()['session_uuid'])
@@ -774,8 +728,6 @@ class ClientLiveChatApiTest(TestCase):
         sess[PRE_LOGIN_GUEST_TOKEN_SESSION_KEY] = guest_token
         sess.save()
 
-        # Simulate operator resolving the guest session right between
-        # get_active_session() and attach_guest_session_to_user().
         orig_attach = ChatSessionService.attach_guest_session_to_user
 
         def resolve_then_attach(request, session):
@@ -798,7 +750,6 @@ class ClientLiveChatApiTest(TestCase):
         self.assertEqual(res['Cache-Control'], 'no-store')
         self.assertEqual(res.json()['status'], ChatSessionStatus.RESOLVED)
         self.assertFalse(res.json()['is_escalated'])
-        # Must NOT have created a bogus empty ACTIVE session hiding the RESOLVED one
         self.assertEqual(ChatSession.objects.count(), initial_session_count)
         hist = self.client_b.get('/support/chat/history/')
         self.assertEqual(hist.status_code, 200)
@@ -979,7 +930,6 @@ class ChatWidgetFrontendBehaviorTest(TestCase):
             '/support/chat/history/?after_id=',
             'Оператор',
             'Покликати оператора',
-            'Gemini AI',
             'Очікуємо менеджера',
             'Адміністратор',
             'Завершено',
@@ -997,15 +947,15 @@ class ChatWidgetFrontendBehaviorTest(TestCase):
         for snippet in required_snippets:
             self.assertIn(snippet, self.rendered)
 
-        # Ensure input is no longer disabled when isEscalated
+        self.assertNotIn('gemini', self.rendered.lower())
+        self.assertNotIn('mistral', self.rendered.lower())
+
         self.assertNotIn(':disabled="isEscalated || loading"', self.rendered)
         self.assertIn(':disabled="loading || escalating || resetting || isResolved"', self.rendered)
 
-        # All interactive controls meet mobile 44px touch-target requirement
         self.assertNotIn('min-h-[36px]', self.rendered)
         self.assertNotIn('min-w-[36px]', self.rendered)
 
-        # No emoji characters in UI
         self.assertIsNone(re.search(r'[\U0001F300-\U0001FAFF\u2600-\u27BF]', self.rendered))
 
     def test_js_manual_escalate_polling_visibility_pause_and_reset_confirm(self):

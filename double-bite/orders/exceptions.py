@@ -26,3 +26,8 @@ class CartForbiddenError(Exception):
     pass
 
 
+class StripeCheckoutError(Exception):
+    pass
+
+
+
