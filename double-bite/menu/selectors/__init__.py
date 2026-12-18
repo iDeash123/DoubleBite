@@ -24,6 +24,7 @@ from .catalog import (
     get_dish_by_slug,
     search_dishes_for_agent,
     serialize_dish_for_agent,
+    suggest_dishes,
 )
 from .home import (
     _match_collection_dishes,
@@ -86,5 +87,6 @@ __all__ = [
     'search_dishes_for_agent',
     'serialize_catalog_promotions',
     'serialize_dish_for_agent',
+    'suggest_dishes',
     'timezone',
 ]
