@@ -245,11 +245,36 @@ def get_delivery_page_context() -> dict[str, Any]:
         logger.warning('Failed to load active FAQ groups from database: %s', exc)
         faq_groups = []
 
+    faq_entities: list[dict[str, Any]] = []
+    for group in faq_groups:
+        for item in group.get('items', []):
+            question = str(item.get('question') or '').strip()
+            answer = str(item.get('answer') or '').strip()
+            if question and answer:
+                faq_entities.append({
+                    '@type': 'Question',
+                    'name': question,
+                    'acceptedAnswer': {
+                        '@type': 'Answer',
+                        'text': answer,
+                    },
+                })
+    faq_json_ld: dict[str, Any] | None = (
+        {
+            '@context': 'https://schema.org',
+            '@type': 'FAQPage',
+            'mainEntity': faq_entities,
+        }
+        if faq_entities
+        else None
+    )
+
     kitchen_status = get_kitchen_status()
     return {
         'delivery_districts': delivery_districts,
         'delivery_districts_json': json.dumps(delivery_districts, ensure_ascii=False),
         'faq_groups': faq_groups,
+        'faq_json_ld': faq_json_ld,
         'kitchen_status': kitchen_status,
         'min_order_amount': min_order_amount,
         'free_delivery_threshold': free_delivery_threshold,

@@ -18,6 +18,7 @@ from .selectors import (
     get_active_category_by_slug,
     get_active_promotions,
     get_available_dish_by_slug,
+    get_delivery_page_context,
     get_home_page_context,
     serialize_catalog_promotions,
 )
@@ -32,6 +33,19 @@ class HomeView(TemplateView):
         context = super().get_context_data(**kwargs)
         context.update(get_home_page_context(include_delivery_progress=False))
         return context
+
+
+class DeliveryPageView(TemplateView):
+    template_name = 'pages/delivery.html'
+
+    def get_context_data(self, **kwargs: Any) -> dict[str, Any]:
+        context = super().get_context_data(**kwargs)
+        context.update(get_delivery_page_context())
+        return context
+
+
+class AboutPageView(TemplateView):
+    template_name = 'pages/about.html'
 
 
 def catalog_view(request: HttpRequest, category_slug: str | None = None) -> HttpResponse:

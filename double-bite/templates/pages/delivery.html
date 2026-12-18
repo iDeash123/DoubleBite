@@ -1,0 +1,393 @@
+{% extends "base.html" %}
+{% load menu_extras %}
+
+{% block title %}Доставка, оплата та FAQ — Double Bite™ | Ресторанна доставка в Києві{% endblock %}
+{% block meta_title %}Доставка, оплата та FAQ — Double Bite™ | Ресторанна доставка в Києві{% endblock %}
+{% block meta_description %}Умови доставки авторських страв Double Bite по Києву: вартість, безкоштовна доставка, зони ETA, способи оплати, графік роботи та відповіді на часті запитання.{% endblock %}
+{% block og_title %}Доставка, оплата та FAQ — Double Bite™{% endblock %}
+{% block og_description %}Умови доставки авторських страв Double Bite по Києву: вартість, безкоштовна доставка, зони ETA, способи оплати, графік роботи та відповіді на часті запитання.{% endblock %}
+
+{% block structured_data %}
+{% if faq_json_ld %}
+{{ faq_json_ld|json_script:"faq-ld-json" }}
+{% endif %}
+{% endblock %}
+
+{% block content %}
+{{ delivery_districts|json_script:"delivery-districts-data" }}
+<script nonce="{{ csp_nonce }}">
+function deliveryZones() {
+  var districts = [];
+  var el = document.getElementById('delivery-districts-data');
+  if (el && el.textContent) {
+    try {
+      var parsed = JSON.parse(el.textContent);
+      if (Array.isArray(parsed)) {
+        districts = parsed;
+      }
+    } catch (e) {
+      districts = [];
+    }
+  }
+  return {
+    selectedDistrictIndex: 0,
+    districts: districts,
+    get currentDistrict() {
+      return this.districts[this.selectedDistrictIndex] || this.districts[0] || {
+        name: '',
+        eta: '',
+        zone_label: '',
+        areas: '',
+        fee: '',
+        free_from: ''
+      };
+    },
+    selectDistrict(index) {
+      if (index >= 0 && index < this.districts.length) {
+        this.selectedDistrictIndex = index;
+      }
+    }
+  };
+}
+</script>
+
+<div class="max-w-[1440px] mx-auto px-4 sm:px-8 py-8 sm:py-12 flex flex-col gap-8 lg:gap-12">
+  <section>
+    <nav class="flex items-center text-sm font-sans text-db-muted mb-6 sm:mb-8 overflow-x-auto no-scrollbar pb-3 border-b border-db-linen" aria-label="Хлібні крихти">
+      <a href="{% url 'home' %}" class="hover:text-db-crust-dark transition-colors whitespace-nowrap">Головна</a>
+      <span class="mx-2 text-db-subtle/50 select-none" aria-hidden="true">/</span>
+      <span class="text-db-text font-medium whitespace-nowrap" aria-current="page">Доставка і оплата</span>
+    </nav>
+
+    <div class="flex flex-col md:flex-row md:items-end justify-between gap-6 pb-8 border-b border-db-linen">
+      <div class="max-w-2xl">
+        <span class="font-sans text-xs font-medium tracking-wider uppercase text-db-crust-dark block mb-2">
+          Логістика та сервіс · Київ
+        </span>
+        <h1 class="font-display text-3xl sm:text-5xl font-medium text-db-text tracking-tight leading-[1.08]">
+          Доставка, оплата та відповіді на питання
+        </h1>
+        <p class="mt-3 font-sans text-sm sm:text-base text-db-muted leading-relaxed">
+          Власна курʼєрська служба Double Bite доставляє авторські страви по Києву у професійних термобоксах із окремими камерами для гарячих та охолоджених позицій.
+        </p>
+      </div>
+      <div class="shrink-0 flex flex-wrap items-center gap-3">
+        <a href="{% url 'menu:catalog' %}" class="db-btn-primary">
+          Перейти до меню
+        </a>
+        <a href="{% url 'orders:order_lookup' %}" class="db-btn-secondary">
+          Відстежити замовлення
+        </a>
+      </div>
+    </div>
+
+    <div class="mt-8 grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4" aria-label="Ключові умови доставки">
+      <div class="bg-white border border-db-linen rounded-2xl p-5 sm:p-6 shadow-sm flex flex-col justify-between gap-3">
+        <span class="font-mono text-[11px] uppercase tracking-wider text-db-subtle">Вартість доставки</span>
+        <div>
+          <p class="font-display text-2xl sm:text-3xl font-medium text-db-text db-tabular">
+            {{ delivery_fee|format_price }}
+          </p>
+          <p class="mt-1.5 font-sans text-xs text-db-muted leading-relaxed">
+            Безкоштовна доставка для замовлень від <strong class="font-mono db-tabular text-db-text">{{ free_delivery_threshold|format_price }}</strong>.
+          </p>
+        </div>
+      </div>
+
+      <div class="bg-white border border-db-linen rounded-2xl p-5 sm:p-6 shadow-sm flex flex-col justify-between gap-3">
+        <span class="font-mono text-[11px] uppercase tracking-wider text-db-subtle">Мінімальне замовлення</span>
+        <div>
+          <p class="font-display text-2xl sm:text-3xl font-medium text-db-text db-tabular">
+            {{ min_order_amount|format_price }}
+          </p>
+          <p class="mt-1.5 font-sans text-xs text-db-muted leading-relaxed">
+            Єдиний мінімальний поріг для всіх районів доставки в Києві.
+          </p>
+        </div>
+      </div>
+
+      <div class="bg-white border border-db-linen rounded-2xl p-5 sm:p-6 shadow-sm flex flex-col justify-between gap-3">
+        <div class="flex items-center justify-between gap-2">
+          <span class="font-mono text-[11px] uppercase tracking-wider text-db-subtle">Графік роботи</span>
+          {% if kitchen_status.is_open %}
+            <span class="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-emerald-50 border border-emerald-200 text-emerald-800 text-[11px] font-sans font-medium">
+              <span class="w-1.5 h-1.5 rounded-full bg-emerald-600" aria-hidden="true"></span>
+              Відкрито
+            </span>
+          {% else %}
+            <span class="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-db-boucle border border-db-linen text-db-muted text-[11px] font-sans font-medium">
+              <span class="w-1.5 h-1.5 rounded-full bg-db-crust" aria-hidden="true"></span>
+              Передзамовлення
+            </span>
+          {% endif %}
+        </div>
+        <div>
+          <p class="font-display text-xl sm:text-2xl font-medium text-db-text db-tabular">
+            Щодня {{ kitchen_status.working_hours_label }}
+          </p>
+          <p class="mt-1.5 font-sans text-xs text-db-muted leading-relaxed">
+            {% if kitchen_status.is_open %}
+              Кухня приймає замовлення на найближчу доставку.
+            {% else %}
+              Кухня відкривається о <span class="font-mono db-tabular text-db-text">{{ kitchen_status.open_hour_label }}</span>.
+            {% endif %}
+          </p>
+        </div>
+      </div>
+
+      <div class="bg-white border border-db-linen rounded-2xl p-5 sm:p-6 shadow-sm flex flex-col justify-between gap-3">
+        <span class="font-mono text-[11px] uppercase tracking-wider text-db-subtle">Середній час доставки</span>
+        <div>
+          <p class="font-display text-2xl sm:text-3xl font-medium text-db-text db-tabular">
+            25–45 хв
+          </p>
+          <p class="mt-1.5 font-sans text-xs text-db-muted leading-relaxed">
+            Окремі термобокси для гарячих страв та охолоджених десертів.
+          </p>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section x-data="deliveryZones()" class="bg-white border border-db-linen rounded-2xl p-6 sm:p-8 shadow-sm">
+    <div class="flex flex-col md:flex-row md:items-end justify-between gap-4 pb-6 mb-6 border-b border-db-linen">
+      <div>
+        <span class="font-mono text-[11px] uppercase tracking-wider text-db-crust-dark block mb-2">
+          Зональний розрахунок ETA
+        </span>
+        <h2 class="font-display text-2xl sm:text-3xl font-medium text-db-text tracking-tight">
+          Зони доставки по Києву
+        </h2>
+      </div>
+      <a
+        href="{% url 'orders:order_lookup' %}"
+        class="inline-flex items-center gap-1.5 text-sm font-sans font-medium text-db-crust-dark hover:text-db-noir transition-colors"
+      >
+        <span>Вже оформили замовлення? Відстежити за кодом</span>
+        <span aria-hidden="true">→</span>
+      </a>
+    </div>
+
+    <div class="grid grid-cols-1 lg:grid-cols-12 gap-6 lg:gap-10 items-start">
+      <div class="lg:col-span-5 flex flex-col gap-2" role="tablist" aria-label="Райони Києва">
+        {% for district in delivery_districts %}
+          <button
+            type="button"
+            role="tab"
+            @click="selectDistrict({{ forloop.counter0 }})"
+            :aria-selected="selectedDistrictIndex === {{ forloop.counter0 }} ? 'true' : 'false'"
+            :class="selectedDistrictIndex === {{ forloop.counter0 }} ? 'bg-db-noir text-white border-db-noir shadow-sm' : 'bg-db-paper text-db-text border-db-linen hover:border-db-noir/40'"
+            class="w-full min-h-[48px] px-4 py-3 rounded-xl border flex items-center justify-between gap-3 text-left transition-colors"
+          >
+            <span class="font-sans text-sm font-medium">{{ district.name }}</span>
+            <span
+              :class="selectedDistrictIndex === {{ forloop.counter0 }} ? 'text-db-crust-soft' : 'text-db-subtle'"
+              class="font-mono text-xs db-tabular whitespace-nowrap"
+            >{{ district.eta }}</span>
+          </button>
+        {% endfor %}
+      </div>
+
+      <div class="lg:col-span-7 bg-db-paper border border-db-linen rounded-2xl p-6 sm:p-8 flex flex-col justify-between gap-6" aria-live="polite">
+        <div class="space-y-4">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <span
+              class="inline-flex items-center px-2.5 py-1 rounded-md bg-db-boucle border border-db-linen font-mono text-[11px] uppercase tracking-wider text-db-crust-dark"
+              x-text="currentDistrict.zone_label"
+            >{{ delivery_districts.0.zone_label }}</span>
+            <span class="font-mono text-xs text-db-subtle">Власна курʼєрська служба</span>
+          </div>
+
+          <div>
+            <p class="font-sans text-xs uppercase tracking-wider text-db-subtle">Орієнтовний час прибуття</p>
+            <div class="mt-1 flex flex-wrap items-baseline gap-3">
+              <h3 class="font-display text-3xl sm:text-4xl font-medium text-db-text db-tabular" x-text="currentDistrict.eta">
+                {{ delivery_districts.0.eta }}
+              </h3>
+              <span class="font-sans text-base font-medium text-db-muted" x-text="currentDistrict.name">
+                {{ delivery_districts.0.name }}
+              </span>
+            </div>
+          </div>
+
+          <p class="font-sans text-sm text-db-muted leading-relaxed">
+            <strong class="font-medium text-db-text">Основні квартали та орієнтири:</strong>
+            <span x-text="currentDistrict.areas">{{ delivery_districts.0.areas }}</span>
+          </p>
+        </div>
+
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-5 border-t border-db-linen">
+          <div class="bg-white border border-db-linen rounded-xl p-4">
+            <span class="block font-mono text-[11px] uppercase tracking-wider text-db-subtle">
+              До <span x-text="currentDistrict.free_from">{{ delivery_districts.0.free_from }}</span>
+            </span>
+            <span class="mt-1 block font-mono text-xl font-semibold text-db-text db-tabular" x-text="currentDistrict.fee">
+              {{ delivery_districts.0.fee }}
+            </span>
+          </div>
+          <div class="bg-white border border-db-linen rounded-xl p-4">
+            <span class="block font-mono text-[11px] uppercase tracking-wider text-db-subtle">
+              Від <span x-text="currentDistrict.free_from">{{ delivery_districts.0.free_from }}</span>
+            </span>
+            <span class="mt-1 block font-mono text-xl font-semibold text-emerald-800 db-tabular">
+              0 ₴ · Безкоштовно
+            </span>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section class="space-y-6">
+    <div>
+      <span class="font-mono text-[11px] uppercase tracking-wider text-db-crust-dark block mb-2">
+        Безпечні розрахунки
+      </span>
+      <h2 class="font-display text-2xl sm:text-3xl font-medium text-db-text tracking-tight">
+        Способи оплати
+      </h2>
+    </div>
+
+    <div class="grid grid-cols-1 lg:grid-cols-3 gap-4">
+      <article class="bg-white border border-db-linen rounded-2xl p-6 shadow-sm space-y-3">
+        <div class="w-10 h-10 rounded-xl bg-db-boucle text-db-crust-dark flex items-center justify-center">
+          <svg class="w-5 h-5" fill="none" stroke="currentColor" stroke-width="1.8" viewBox="0 0 24 24" aria-hidden="true">
+            <rect x="2" y="5" width="20" height="14" rx="2"/>
+            <line x1="2" y1="10" x2="22" y2="10"/>
+          </svg>
+        </div>
+        <h3 class="font-display text-lg font-medium text-db-text">Онлайн карткою, Apple Pay та Google Pay</h3>
+        <p class="font-sans text-sm text-db-muted leading-relaxed">
+          Миттєва та захищена онлайн-оплата через сертифікований платіжний шлюз Stripe. Електронна квитанція надходить на вашу пошту одразу після підтвердження.
+        </p>
+      </article>
+
+      <article class="bg-white border border-db-linen rounded-2xl p-6 shadow-sm space-y-3">
+        <div class="w-10 h-10 rounded-xl bg-db-boucle text-db-crust-dark flex items-center justify-center">
+          <svg class="w-5 h-5" fill="none" stroke="currentColor" stroke-width="1.8" viewBox="0 0 24 24" aria-hidden="true">
+            <path stroke-linecap="round" stroke-linejoin="round" d="M12 18h.01M7 21h10a2 2 0 002-2V5a2 2 0 00-2-2H7a2 2 0 00-2 2v14a2 2 0 002 2z"/>
+          </svg>
+        </div>
+        <h3 class="font-display text-lg font-medium text-db-text">Термінал курʼєру при отриманні</h3>
+        <p class="font-sans text-sm text-db-muted leading-relaxed">
+          Кожен курʼєр має мобільний безконтактний POS-термінал для оплати банківською карткою, смартфоном або смарт-годинником під час передачі замовлення.
+        </p>
+      </article>
+
+      <article class="bg-white border border-db-linen rounded-2xl p-6 shadow-sm space-y-3">
+        <div class="w-10 h-10 rounded-xl bg-db-boucle text-db-crust-dark flex items-center justify-center">
+          <svg class="w-5 h-5" fill="none" stroke="currentColor" stroke-width="1.8" viewBox="0 0 24 24" aria-hidden="true">
+            <rect x="2" y="6" width="20" height="12" rx="2"/>
+            <circle cx="12" cy="12" r="2.5"/>
+          </svg>
+        </div>
+        <h3 class="font-display text-lg font-medium text-db-text">Готівкою курʼєру</h3>
+        <p class="font-sans text-sm text-db-muted leading-relaxed">
+          Розрахунок готівкою у гривні безпосередньо під час отримання страв. Якщо потрібна решта з певної купюри — просто зазначте це у коментарі до замовлення.
+        </p>
+      </article>
+    </div>
+  </section>
+
+  <section id="faq" class="space-y-6">
+    <div>
+      <span class="font-mono text-[11px] uppercase tracking-wider text-db-crust-dark block mb-2">
+        База знань Double Bite
+      </span>
+      <h2 class="font-display text-2xl sm:text-3xl font-medium text-db-text tracking-tight">
+        Часті запитання
+      </h2>
+    </div>
+
+    {% if faq_groups %}
+      <div class="space-y-8">
+        {% for group in faq_groups %}
+          <div class="space-y-3">
+            <h3 class="font-display text-lg font-medium text-db-text">
+              {{ group.category }}
+            </h3>
+            <div class="space-y-2.5">
+              {% for item in group.items %}
+                <details class="group/edit bg-white border border-db-linen rounded-xl overflow-hidden shadow-sm">
+                  <summary class="flex items-center justify-between gap-4 px-5 py-4 cursor-pointer select-none list-none font-sans text-sm sm:text-base font-medium text-db-text hover:bg-db-paper transition-colors">
+                    <span>{{ item.question }}</span>
+                    <svg class="w-5 h-5 text-db-subtle shrink-0 transition-transform duration-200 group-open/edit:rotate-180" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24" aria-hidden="true">
+                      <path stroke-linecap="round" stroke-linejoin="round" d="M19 9l-7 7-7-7"/>
+                    </svg>
+                  </summary>
+                  <div class="px-5 pb-4 pt-3 text-sm font-sans text-db-muted leading-relaxed border-t border-db-linen">
+                    {{ item.answer|linebreaksbr }}
+                  </div>
+                </details>
+              {% endfor %}
+            </div>
+          </div>
+        {% endfor %}
+      </div>
+    {% else %}
+      <div class="bg-white border border-db-linen rounded-2xl p-6 sm:p-8 text-center space-y-4">
+        <p class="font-display text-xl font-medium text-db-text">
+          Маєте запитання щодо доставки, складу страв або оплати?
+        </p>
+        <p class="font-sans text-sm text-db-muted max-w-xl mx-auto">
+          Наш AI-консьєрж відповідає 24/7 та допомагає уточнити час доставки, підібрати страви або перевірити статус вашого замовлення.
+        </p>
+        <div class="pt-1">
+          <button
+            type="button"
+            x-data
+            @click="$dispatch('open-ai-chat', { query: 'Підкажи умови доставки та оплати' })"
+            class="db-btn-primary"
+          >
+            Запитати AI-консьєржа
+          </button>
+        </div>
+      </div>
+    {% endif %}
+  </section>
+
+  <section class="bg-db-noir text-white rounded-2xl p-6 sm:p-10 shadow-sm">
+    <div class="grid grid-cols-1 lg:grid-cols-12 gap-8 items-center">
+      <div class="lg:col-span-7 space-y-4">
+        <span class="font-mono text-[11px] uppercase tracking-wider text-db-crust-soft block">
+          Підтримка та контакти
+        </span>
+        <h2 class="font-display text-2xl sm:text-3xl font-medium tracking-tight">
+          Потрібна допомога із замовленням?
+        </h2>
+        <p class="font-sans text-sm text-white/70 leading-relaxed max-w-xl">
+          Звʼяжіться з нашою гарячою лінією або напишіть у чат AI-консьєржа — ми підкажемо щодо зон доставки, алергенів, акцій і поточного статусу приготування.
+        </p>
+
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-2">
+          <div class="rounded-xl bg-white/[0.04] border border-white/10 p-4">
+            <span class="block font-mono text-[10px] uppercase tracking-wider text-white/60">Адреса кухні</span>
+            <p class="mt-1 font-sans text-sm font-medium text-white">{{ restaurant_address }}</p>
+          </div>
+          <div class="rounded-xl bg-white/[0.04] border border-white/10 p-4">
+            <span class="block font-mono text-[10px] uppercase tracking-wider text-white/60">Гаряча лінія</span>
+            <p class="mt-1 font-mono text-sm font-medium text-white db-tabular">{{ restaurant_hotline }}</p>
+          </div>
+        </div>
+      </div>
+
+      <div class="lg:col-span-5 flex flex-col gap-3">
+        <button
+          type="button"
+          x-data
+          @click="$dispatch('open-ai-chat', { query: 'Підкажи умови доставки та оплати' })"
+          class="min-h-[48px] px-5 py-3 rounded-xl bg-white text-db-noir hover:bg-db-boucle font-sans text-sm font-semibold inline-flex items-center justify-center gap-2 transition-colors cursor-pointer"
+        >
+          <span>Відкрити чат з AI-консьєржем</span>
+        </button>
+        <a
+          href="{% url 'orders:order_lookup' %}"
+          class="min-h-[48px] px-5 py-3 rounded-xl bg-white/15 border border-white/10 text-white hover:bg-white/10 font-sans text-sm font-medium inline-flex items-center justify-center gap-2 transition-colors"
+        >
+          <span>Перевірити статус замовлення</span>
+        </a>
+      </div>
+    </div>
+  </section>
+</div>
+{% endblock %}

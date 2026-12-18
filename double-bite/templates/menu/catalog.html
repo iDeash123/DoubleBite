@@ -350,13 +350,24 @@
                 <p class="font-sans text-xs text-db-muted leading-relaxed">{{ promo.description }}</p>
               {% endif %}
             </div>
-            <div class="flex flex-wrap items-center gap-2 pt-2 border-t border-db-linen text-[11px] font-sans text-db-subtle">
-              <span class="px-2 py-0.5 rounded-md bg-white border border-db-linen text-db-text">{{ promo.scope_label }}</span>
-              {% if promo.min_order_label %}
-                <span class="px-2 py-0.5 rounded-md bg-white border border-db-linen font-mono db-tabular">{{ promo.min_order_label }}</span>
-              {% endif %}
-              {% if promo.ends_at %}
-                <span class="font-mono db-tabular">До {{ promo.ends_at|date:"d.m.Y" }}</span>
+            <div class="space-y-3 pt-2 border-t border-db-linen">
+              <div class="flex flex-wrap items-center gap-2 text-[11px] font-sans text-db-subtle">
+                <span class="px-2 py-0.5 rounded-md bg-white border border-db-linen text-db-text">{{ promo.scope_label }}</span>
+                {% if promo.min_order_label %}
+                  <span class="px-2 py-0.5 rounded-md bg-white border border-db-linen font-mono db-tabular">{{ promo.min_order_label }}</span>
+                {% endif %}
+                {% if promo.ends_at %}
+                  <span class="font-mono db-tabular">До {{ promo.ends_at|date:"d.m.Y" }}</span>
+                {% endif %}
+              </div>
+              {% if promo.cta_url %}
+                <a
+                  href="{{ promo.cta_url }}"
+                  class="inline-flex items-center gap-1.5 text-xs font-sans font-medium text-db-crust-dark hover:text-db-noir transition-colors"
+                >
+                  <span>{{ promo.cta_label|default:"Дивитися акційні страви" }}</span>
+                  <span aria-hidden="true">→</span>
+                </a>
               {% endif %}
             </div>
           </div>
