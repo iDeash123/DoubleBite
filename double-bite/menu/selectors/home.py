@@ -214,19 +214,34 @@ def get_home_page_context(
 def get_delivery_page_context() -> dict[str, Any]:
     from support.selectors import get_grouped_active_faqs
 
-    min_order_amount = getattr(settings, 'MIN_ORDER_AMOUNT', DEFAULT_MIN_ORDER_AMOUNT)
-    free_delivery_threshold = getattr(
+    min_order_raw = getattr(settings, 'MIN_ORDER_AMOUNT', DEFAULT_MIN_ORDER_AMOUNT)
+    free_threshold_raw = getattr(
         settings, 'FREE_DELIVERY_THRESHOLD', DEFAULT_FREE_DELIVERY_THRESHOLD
     )
-    delivery_fee = getattr(settings, 'DELIVERY_FEE', DEFAULT_DELIVERY_FEE)
-    restaurant_address = getattr(settings, 'RESTAURANT_ADDRESS', '') or DEFAULT_RESTAURANT_ADDRESS
-    restaurant_hotline = getattr(settings, 'RESTAURANT_HOTLINE', '') or DEFAULT_RESTAURANT_HOTLINE
+    delivery_fee_raw = getattr(settings, 'DELIVERY_FEE', DEFAULT_DELIVERY_FEE)
 
-    fee_label = format_price(delivery_fee) or format_price(DEFAULT_DELIVERY_FEE)
-    free_from_label = (
-        format_price(free_delivery_threshold)
-        or format_price(DEFAULT_FREE_DELIVERY_THRESHOLD)
+    min_order_amount = (
+        min_order_raw if format_price(min_order_raw) else DEFAULT_MIN_ORDER_AMOUNT
     )
+    free_delivery_threshold = (
+        free_threshold_raw
+        if format_price(free_threshold_raw)
+        else DEFAULT_FREE_DELIVERY_THRESHOLD
+    )
+    delivery_fee = (
+        delivery_fee_raw if format_price(delivery_fee_raw) else DEFAULT_DELIVERY_FEE
+    )
+    restaurant_address = (
+        str(getattr(settings, 'RESTAURANT_ADDRESS', '') or '').strip()
+        or DEFAULT_RESTAURANT_ADDRESS
+    )
+    restaurant_hotline = (
+        str(getattr(settings, 'RESTAURANT_HOTLINE', '') or '').strip()
+        or DEFAULT_RESTAURANT_HOTLINE
+    )
+
+    fee_label = format_price(delivery_fee)
+    free_from_label = format_price(free_delivery_threshold)
     delivery_districts = [
         {
             'name': item['name'],

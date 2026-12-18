@@ -109,6 +109,11 @@ def catalog_view(request: HttpRequest, category_slug: str | None = None) -> Http
         prefetch_options=True,
     )
     categories = [] if is_htmx_partial else get_active_categories()
+    selected_category_obj = (
+        next((cat for cat in categories if cat.slug == category_slug), None)
+        if category_slug and not is_promotions_tab
+        else None
+    )
 
     paginator = Paginator(dishes_qs, DISHES_PER_PAGE)
     page_obj = paginator.get_page(page_number)
@@ -119,6 +124,7 @@ def catalog_view(request: HttpRequest, category_slug: str | None = None) -> Http
         'paginator': paginator,
         'categories': categories,
         'selected_category': category_slug,
+        'selected_category_obj': selected_category_obj,
         'is_promotions_tab': is_promotions_tab,
         'promotions_slug': PROMOTIONS_CATEGORY_SLUG,
         'active_promotions': (

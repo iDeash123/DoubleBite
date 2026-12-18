@@ -46,6 +46,13 @@ function deliveryZones() {
       if (index >= 0 && index < this.districts.length) {
         this.selectedDistrictIndex = index;
       }
+    },
+    moveDistrict(delta) {
+      if (!this.districts.length) return;
+      var next = (this.selectedDistrictIndex + delta + this.districts.length) % this.districts.length;
+      this.selectDistrict(next);
+      var btn = document.getElementById('district-tab-' + next);
+      if (btn) btn.focus();
     }
   };
 }
@@ -174,7 +181,14 @@ function deliveryZones() {
           <button
             type="button"
             role="tab"
+            id="district-tab-{{ forloop.counter0 }}"
+            aria-controls="delivery-district-panel"
+            :tabindex="selectedDistrictIndex === {{ forloop.counter0 }} ? 0 : -1"
             @click="selectDistrict({{ forloop.counter0 }})"
+            @keydown.arrow-down.prevent="moveDistrict(1)"
+            @keydown.arrow-up.prevent="moveDistrict(-1)"
+            @keydown.home.prevent="selectDistrict(0); document.getElementById('district-tab-0')?.focus()"
+            @keydown.end.prevent="selectDistrict(districts.length - 1); document.getElementById('district-tab-' + (districts.length - 1))?.focus()"
             :aria-selected="selectedDistrictIndex === {{ forloop.counter0 }} ? 'true' : 'false'"
             :class="selectedDistrictIndex === {{ forloop.counter0 }} ? 'bg-db-noir text-white border-db-noir shadow-sm' : 'bg-db-paper text-db-text border-db-linen hover:border-db-noir/40'"
             class="w-full min-h-[48px] px-4 py-3 rounded-xl border flex items-center justify-between gap-3 text-left transition-colors"
@@ -188,7 +202,13 @@ function deliveryZones() {
         {% endfor %}
       </div>
 
-      <div class="lg:col-span-7 bg-db-paper border border-db-linen rounded-2xl p-6 sm:p-8 flex flex-col justify-between gap-6" aria-live="polite">
+      <div
+        id="delivery-district-panel"
+        role="tabpanel"
+        :aria-labelledby="'district-tab-' + selectedDistrictIndex"
+        class="lg:col-span-7 bg-db-paper border border-db-linen rounded-2xl p-6 sm:p-8 flex flex-col justify-between gap-6"
+        aria-live="polite"
+      >
         <div class="space-y-4">
           <div class="flex flex-wrap items-center justify-between gap-2">
             <span
@@ -309,7 +329,7 @@ function deliveryZones() {
             <div class="space-y-2.5">
               {% for item in group.items %}
                 <details class="group/edit bg-white border border-db-linen rounded-xl overflow-hidden shadow-sm">
-                  <summary class="flex items-center justify-between gap-4 px-5 py-4 cursor-pointer select-none list-none font-sans text-sm sm:text-base font-medium text-db-text hover:bg-db-paper transition-colors">
+                  <summary class="flex items-center justify-between gap-4 px-5 py-4 cursor-pointer select-none list-none [&::-webkit-details-marker]:hidden font-sans text-sm sm:text-base font-medium text-db-text hover:bg-db-paper transition-colors">
                     <span>{{ item.question }}</span>
                     <svg class="w-5 h-5 text-db-subtle shrink-0 transition-transform duration-200 group-open/edit:rotate-180" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24" aria-hidden="true">
                       <path stroke-linecap="round" stroke-linejoin="round" d="M19 9l-7 7-7-7"/>
@@ -366,7 +386,7 @@ function deliveryZones() {
           </div>
           <div class="rounded-xl bg-white/[0.04] border border-white/10 p-4">
             <span class="block font-mono text-[10px] uppercase tracking-wider text-white/60">Гаряча лінія</span>
-            <p class="mt-1 font-mono text-sm font-medium text-white db-tabular">{{ restaurant_hotline }}</p>
+            <a href="tel:{{ restaurant_hotline|cut:' ' }}" class="mt-1 inline-block font-mono text-sm font-medium text-white hover:underline db-tabular">{{ restaurant_hotline }}</a>
           </div>
         </div>
       </div>
@@ -382,7 +402,7 @@ function deliveryZones() {
         </button>
         <a
           href="{% url 'orders:order_lookup' %}"
-          class="min-h-[48px] px-5 py-3 rounded-xl bg-white/15 border border-white/10 text-white hover:bg-white/10 font-sans text-sm font-medium inline-flex items-center justify-center gap-2 transition-colors"
+          class="min-h-[48px] px-5 py-3 rounded-xl bg-white/[0.04] border border-white/10 text-white hover:bg-white/10 font-sans text-sm font-medium inline-flex items-center justify-center gap-2 transition-colors"
         >
           <span>Перевірити статус замовлення</span>
         </a>

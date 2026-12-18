@@ -1,11 +1,11 @@
 {% extends "base.html" %}
 {% load menu_extras %}
 
-{% block title %}{% if selected_category %}{% for cat in categories %}{% if cat.slug == selected_category %}{{ cat.name }} з доставкою — Double Bite | Меню ресторану{% endif %}{% endfor %}{% else %}Меню страв — Double Bite™ | Авторська ресторанна доставка в Києві{% endif %}{% endblock %}
-{% block meta_title %}{% if selected_category %}{% for cat in categories %}{% if cat.slug == selected_category %}{{ cat.name }} з доставкою — Double Bite | Меню ресторану{% endif %}{% endfor %}{% else %}Меню страв — Double Bite™ | Авторська ресторанна доставка в Києві{% endif %}{% endblock %}
-{% block meta_description %}{% if selected_category %}{% for cat in categories %}{% if cat.slug == selected_category %}Замовляйте {{ cat.name|lower }} з авторського меню ресторану Double Bite у Києві. Швидка доставка та преміальна якість.{% endif %}{% endfor %}{% else %}Ознайомтеся з повним авторським меню Double Bite: неаполітанська піца, сети преміальних суші, мармурові бургери, свіжі салати та вишукані десерти.{% endif %}{% endblock %}
-{% block og_title %}{% if selected_category %}{% for cat in categories %}{% if cat.slug == selected_category %}{{ cat.name }} з доставкою — Double Bite | Меню ресторану{% endif %}{% endfor %}{% else %}Меню страв — Double Bite™ | Авторська ресторанна доставка в Києві{% endif %}{% endblock %}
-{% block og_description %}{% if selected_category %}{% for cat in categories %}{% if cat.slug == selected_category %}Замовляйте {{ cat.name|lower }} з авторського меню ресторану Double Bite у Києві. Швидка доставка та преміальна якість.{% endif %}{% endfor %}{% else %}Ознайомтеся з повним авторським меню Double Bite: неаполітанська піца, сети преміальних суші, мармурові бургери, свіжі салати та вишукані десерти.{% endif %}{% endblock %}
+{% block title %}{% if is_promotions_tab %}Акції та спецпропозиції — Double Bite™ | Ресторанна доставка в Києві{% elif selected_category_obj %}{{ selected_category_obj.name }} з доставкою — Double Bite | Меню ресторану{% else %}Меню страв — Double Bite™ | Авторська ресторанна доставка в Києві{% endif %}{% endblock %}
+{% block meta_title %}{% if is_promotions_tab %}Акції та спецпропозиції — Double Bite™ | Ресторанна доставка в Києві{% elif selected_category_obj %}{{ selected_category_obj.name }} з доставкою — Double Bite | Меню ресторану{% else %}Меню страв — Double Bite™ | Авторська ресторанна доставка в Києві{% endif %}{% endblock %}
+{% block meta_description %}{% if is_promotions_tab %}Актуальні акції та спеціальні пропозиції Double Bite у Києві: вигідні знижки на авторську піцу, суші, бургери, сети та десерти з доставкою.{% elif selected_category_obj %}Замовляйте {{ selected_category_obj.name|lower }} з авторського меню ресторану Double Bite у Києві. Швидка доставка та преміальна якість.{% else %}Ознайомтеся з повним авторським меню Double Bite: неаполітанська піца, сети преміальних суші, мармурові бургери, свіжі салати та вишукані десерти.{% endif %}{% endblock %}
+{% block og_title %}{% if is_promotions_tab %}Акції та спецпропозиції — Double Bite™ | Меню ресторану{% elif selected_category_obj %}{{ selected_category_obj.name }} з доставкою — Double Bite | Меню ресторану{% else %}Меню страв — Double Bite™ | Авторська ресторанна доставка в Києві{% endif %}{% endblock %}
+{% block og_description %}{% if is_promotions_tab %}Актуальні акції та спеціальні пропозиції Double Bite у Києві: вигідні знижки на авторську піцу, суші, бургери, сети та десерти з доставкою.{% elif selected_category_obj %}Замовляйте {{ selected_category_obj.name|lower }} з авторського меню ресторану Double Bite у Києві. Швидка доставка та преміальна якість.{% else %}Ознайомтеся з повним авторським меню Double Bite: неаполітанська піца, сети преміальних суші, мармурові бургери, свіжі салати та вишукані десерти.{% endif %}{% endblock %}
 
 {% block content %}
 <div class="max-w-[1440px] mx-auto px-4 sm:px-8 py-8 sm:py-12" x-data="{
@@ -363,7 +363,7 @@
               {% if promo.cta_url %}
                 <a
                   href="{{ promo.cta_url }}"
-                  class="inline-flex items-center gap-1.5 text-xs font-sans font-medium text-db-crust-dark hover:text-db-noir transition-colors"
+                  class="inline-flex items-center gap-1.5 py-1.5 text-xs font-sans font-medium text-db-crust-dark hover:text-db-noir transition-colors"
                 >
                   <span>{{ promo.cta_label|default:"Дивитися акційні страви" }}</span>
                   <span aria-hidden="true">→</span>

@@ -66,7 +66,16 @@ function transparencyMap() {
       return this.suppliers[this.selectedSupplierIndex] || this.suppliers[0];
     },
     selectSupplier(index) {
-      this.selectedSupplierIndex = index;
+      if (index >= 0 && index < this.suppliers.length) {
+        this.selectedSupplierIndex = index;
+      }
+    },
+    moveSupplier(delta) {
+      if (!this.suppliers.length) return;
+      var next = (this.selectedSupplierIndex + delta + this.suppliers.length) % this.suppliers.length;
+      this.selectSupplier(next);
+      var btn = document.getElementById('supplier-tab-' + next);
+      if (btn) btn.focus();
     }
   };
 }
@@ -144,10 +153,17 @@ function transparencyMap() {
           <button
             type="button"
             role="tab"
+            :id="'supplier-tab-' + idx"
+            aria-controls="supplier-origin-panel"
+            :tabindex="selectedSupplierIndex === idx ? 0 : -1"
             class="db-origin__tab"
             :class="{ 'is-active': selectedSupplierIndex === idx }"
             :aria-selected="selectedSupplierIndex === idx ? 'true' : 'false'"
             @click="selectSupplier(idx)"
+            @keydown.arrow-right.prevent="moveSupplier(1)"
+            @keydown.arrow-left.prevent="moveSupplier(-1)"
+            @keydown.home.prevent="selectSupplier(0); document.getElementById('supplier-tab-0')?.focus()"
+            @keydown.end.prevent="selectSupplier(suppliers.length - 1); document.getElementById('supplier-tab-' + (suppliers.length - 1))?.focus()"
           >
             <small x-text="sup.tag"></small>
             <span x-text="sup.title"></span>
@@ -155,7 +171,12 @@ function transparencyMap() {
         </template>
       </div>
 
-      <div class="db-origin__panel">
+      <div
+        id="supplier-origin-panel"
+        role="tabpanel"
+        :aria-labelledby="'supplier-tab-' + selectedSupplierIndex"
+        class="db-origin__panel"
+      >
         <div class="db-origin__media">
           <template x-for="sup in [currentSupplier]" :key="'img-' + selectedSupplierIndex">
             <img :src="sup.image" :alt="sup.title" class="db-swap-img" width="900" height="900" loading="lazy">

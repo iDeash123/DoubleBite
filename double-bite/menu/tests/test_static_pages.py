@@ -5,12 +5,22 @@ from decimal import Decimal
 from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
+from asgiref.sync import sync_to_async
+from config.constants import (
+    DEFAULT_DELIVERY_FEE,
+    DEFAULT_FREE_DELIVERY_THRESHOLD,
+    DEFAULT_MIN_ORDER_AMOUNT,
+    DEFAULT_RESTAURANT_ADDRESS,
+    DEFAULT_RESTAURANT_HOTLINE,
+)
+from django.core.exceptions import SynchronousOnlyOperation
 from django.db import DatabaseError
 from django.test import AsyncClient, Client, TestCase, override_settings
 from django.urls import resolve, reverse
 from support.models import FAQKnowledge
 
 from menu.models import Category, Dish, Promotion, PromoType
+from menu.selectors import get_delivery_page_context
 from menu.views import AboutPageView, DeliveryPageView
 
 _FORBIDDEN_PROVIDER_RE = re.compile(r'\b(?:gemini|mistral|llm|gpt)\b', re.IGNORECASE)
@@ -60,6 +70,9 @@ class StaticPagesAndPromotionsCTATest(TestCase):
         self.assertIn('Відкрито', html)
         self.assertIn('вул. Рейтарська, 15, Київ', html)
         self.assertIn('+380 44 555 12 34', html)
+        self.assertIn('href="tel:+380445551234"', html)
+        self.assertIn('role="tabpanel"', html)
+        self.assertIn('aria-controls="delivery-district-panel"', html)
 
         for district_name in (
             'Печерський',
@@ -142,6 +155,7 @@ class StaticPagesAndPromotionsCTATest(TestCase):
 
         self.assertIn('<details', html)
         self.assertIn('<summary', html)
+        self.assertIn('[&::-webkit-details-marker]:hidden', html)
         self.assertIn('Чи доставляєте ви на Лівий берег?', html)
         self.assertIn('Загальні питання', html)
         self.assertNotIn('Приховане службове питання', html)
@@ -178,7 +192,7 @@ class StaticPagesAndPromotionsCTATest(TestCase):
         self.assertNotIn('Неактивне питання', html)
         self.assertIn('Запитати AI-консьєржа', html)
 
-    def test_delivery_page_handles_faq_database_error_gracefully(self) -> None:
+    def test_delivery_page_handles_faq_database_and_async_errors_and_settings_fallbacks(self) -> None:
         with patch(
             'support.selectors.get_grouped_active_faqs',
             side_effect=DatabaseError('simulated db failure'),
@@ -189,6 +203,28 @@ class StaticPagesAndPromotionsCTATest(TestCase):
         html = response.content.decode('utf-8')
         self.assertNotIn('id="faq-ld-json"', html)
         self.assertIn('Запитати AI-консьєржа', html)
+
+        with patch(
+            'support.selectors.get_grouped_active_faqs',
+            side_effect=SynchronousOnlyOperation('simulated async orm access'),
+        ):
+            ctx_async_err = get_delivery_page_context()
+        self.assertEqual(ctx_async_err['faq_groups'], [])
+        self.assertIsNone(ctx_async_err['faq_json_ld'])
+
+        with override_settings(
+            MIN_ORDER_AMOUNT=None,
+            FREE_DELIVERY_THRESHOLD='invalid',
+            DELIVERY_FEE=None,
+            RESTAURANT_ADDRESS='   ',
+            RESTAURANT_HOTLINE='  ',
+        ):
+            ctx_defaults = get_delivery_page_context()
+        self.assertEqual(ctx_defaults['min_order_amount'], DEFAULT_MIN_ORDER_AMOUNT)
+        self.assertEqual(ctx_defaults['free_delivery_threshold'], DEFAULT_FREE_DELIVERY_THRESHOLD)
+        self.assertEqual(ctx_defaults['delivery_fee'], DEFAULT_DELIVERY_FEE)
+        self.assertEqual(ctx_defaults['restaurant_address'], DEFAULT_RESTAURANT_ADDRESS)
+        self.assertEqual(ctx_defaults['restaurant_hotline'], DEFAULT_RESTAURANT_HOTLINE)
 
     def test_about_page_renders_all_seven_images_map_manifesto_and_ctas(self) -> None:
         response = self.client.get(reverse('about'))
@@ -224,6 +260,8 @@ class StaticPagesAndPromotionsCTATest(TestCase):
         self.assertIn(f'href="{reverse("menu:catalog")}"', html)
         self.assertIn(f'href="{reverse("delivery")}"', html)
         self.assertIn('open-ai-chat', html)
+        self.assertIn('role="tabpanel"', html)
+        self.assertIn('aria-controls="supplier-origin-panel"', html)
 
         self.assertIsNone(_FORBIDDEN_PROVIDER_RE.search(html))
         self.assertNotIn('onclick=', html.lower())
@@ -236,10 +274,18 @@ class StaticPagesAndPromotionsCTATest(TestCase):
             )
 
     async def test_delivery_and_about_pages_async_client_safety(self) -> None:
+        await sync_to_async(FAQKnowledge.objects.create)(
+            question='Чи працює доставка ввечері?',
+            answer='Так, до 22:00 щодня.',
+            category='Доставка',
+            is_active=True,
+        )
         async_client = AsyncClient()
         delivery_resp = await async_client.get(reverse('delivery'))
         self.assertEqual(delivery_resp.status_code, 200)
-        self.assertIn('Доставка, оплата та відповіді на питання', delivery_resp.content.decode('utf-8'))
+        delivery_html = delivery_resp.content.decode('utf-8')
+        self.assertIn('Доставка, оплата та відповіді на питання', delivery_html)
+        self.assertIn('Чи працює доставка ввечері?', delivery_html)
 
         about_resp = await async_client.get(reverse('about'))
         self.assertEqual(about_resp.status_code, 200)

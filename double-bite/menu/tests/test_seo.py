@@ -143,6 +143,28 @@ class SeoEndpointTests(TestCase):
         self.assertIn(category_url, locations)
         self.assertIn(dish_url, locations)
 
+        xml = response.content.decode('utf-8')
+        self.assertIn(
+            f'<loc>{home_url}</loc><changefreq>daily</changefreq><priority>1.0</priority>',
+            xml,
+        )
+        self.assertIn(
+            f'<loc>{catalog_url}</loc><changefreq>daily</changefreq><priority>1.0</priority>',
+            xml,
+        )
+        self.assertIn(
+            f'<loc>{promotions_url}</loc><changefreq>daily</changefreq><priority>0.8</priority>',
+            xml,
+        )
+        self.assertIn(
+            f'<loc>{delivery_url}</loc><changefreq>daily</changefreq><priority>0.8</priority>',
+            xml,
+        )
+        self.assertIn(
+            f'<loc>{about_url}</loc><changefreq>daily</changefreq><priority>0.6</priority>',
+            xml,
+        )
+
     def test_sitemap_xml_excludes_inactive_and_unavailable(self):
         response = self.client.get('/sitemap.xml')
         self.assertEqual(response.status_code, 200)
@@ -357,6 +379,28 @@ class SeoEndpointTests(TestCase):
         )
         self.assertIn('<meta property="og:url" content="http://testserver/about/">', about_html)
         self.assertIn('<meta name="description" content="Історія та принципи', about_html)
+
+        promotions_resp = self.client.get('/menu/promotions/')
+        self.assertEqual(promotions_resp.status_code, 200)
+        promotions_html = promotions_resp.content.decode('utf-8')
+        self.assertIn(
+            '<title>Акції та спецпропозиції — Double Bite™ | Ресторанна доставка в Києві</title>',
+            promotions_html,
+        )
+        self.assertIn(
+            '<meta property="og:title" content="Акції та спецпропозиції — Double Bite™ | Меню ресторану">',
+            promotions_html,
+        )
+        self.assertIn('<meta name="description" content="Актуальні акції та спеціальні пропозиції', promotions_html)
+        self.assertIn('<link rel="canonical" href="http://testserver/menu/promotions/">', promotions_html)
+
+        unknown_cat_resp = self.client.get('/menu/?category=nonexistent-slug')
+        self.assertEqual(unknown_cat_resp.status_code, 200)
+        unknown_cat_html = unknown_cat_resp.content.decode('utf-8')
+        self.assertIn(
+            '<title>Меню страв — Double Bite™ | Авторська ресторанна доставка в Києві</title>',
+            unknown_cat_html,
+        )
 
     def test_accessibility_and_semantic_html(self):
         dish_url = self.available_dish.get_absolute_url()
