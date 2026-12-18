@@ -318,6 +318,7 @@ TEMPLATES = [
                 'django.contrib.messages.context_processors.messages',
                 'orders.context_processors.cart_context',
                 'support.context_processors.support_context',
+                'menu.context_processors.navigation_context',
             ],
         },
     },

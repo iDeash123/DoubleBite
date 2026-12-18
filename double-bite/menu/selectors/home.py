@@ -5,7 +5,11 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from config.constants import (
+    DEFAULT_DELIVERY_FEE,
     DEFAULT_FREE_DELIVERY_THRESHOLD,
+    DEFAULT_MIN_ORDER_AMOUNT,
+    DEFAULT_RESTAURANT_ADDRESS,
+    DEFAULT_RESTAURANT_HOTLINE,
     DEFAULT_SUPPORT_WORK_END_HOUR,
     DEFAULT_SUPPORT_WORK_START_HOUR,
     calculate_free_delivery_progress,
@@ -16,10 +20,50 @@ from django.db import DatabaseError
 from django.utils import timezone
 
 from menu.models import Category, Dish
+from menu.templatetags.menu_extras import format_price
 
 from .showcase_data import DEFAULT_COLLECTIONS_DATA, DEFAULT_HERO_DISHES
 
 logger = logging.getLogger('menu')
+
+_DELIVERY_DISTRICTS_TEMPLATE: tuple[dict[str, str], ...] = (
+    {
+        'name': 'Печерський',
+        'eta': '20–25 хв',
+        'zone_label': 'Пріоритетна зона',
+        'areas': 'Липки, Арсенальна, Кловська, Палац Україна',
+    },
+    {
+        'name': 'Шевченківський',
+        'eta': '25–30 хв',
+        'zone_label': 'Центральна зона',
+        'areas': 'Центр, Золоті Ворота, Лукʼянівка, КПІ',
+    },
+    {
+        'name': 'Подільський',
+        'eta': '25–30 хв',
+        'zone_label': 'Центральна зона',
+        'areas': 'Контрактова площа, Поштова, Воздвиженка, Виноградар',
+    },
+    {
+        'name': 'Оболонський',
+        'eta': '35–40 хв',
+        'zone_label': 'Північна зона',
+        'areas': 'Оболонська набережна, Героїв Дніпра, Мінська',
+    },
+    {
+        'name': 'Голосіївський',
+        'eta': '35–45 хв',
+        'zone_label': 'Південна зона',
+        'areas': 'Деміївка, Голосіївський парк, ВДНГ, Теремки',
+    },
+    {
+        'name': 'Лівий берег',
+        'eta': '40–50 хв',
+        'zone_label': 'Східна зона',
+        'areas': 'Дніпровський та Дарницький райони, Позняки, Осокорки',
+    },
+)
 
 
 def _get_kitchen_working_hours() -> tuple[int, int]:
@@ -33,6 +77,19 @@ def _get_kitchen_working_hours() -> tuple[int, int]:
     if not (0 <= start_hour < end_hour <= 24):
         return DEFAULT_SUPPORT_WORK_START_HOUR, DEFAULT_SUPPORT_WORK_END_HOUR
     return start_hour, end_hour
+
+
+def get_kitchen_status() -> dict[str, Any]:
+    start_hour, end_hour = _get_kitchen_working_hours()
+    kyiv_now = timezone.localtime(timezone=ZoneInfo('Europe/Kyiv'))
+    is_open = start_hour <= kyiv_now.hour < end_hour
+    return {
+        'is_open': is_open,
+        'start_hour': start_hour,
+        'end_hour': end_hour,
+        'working_hours_label': f'{start_hour:02d}:00 — {end_hour:02d}:00',
+        'open_hour_label': f'{start_hour:02d}:00',
+    }
 
 
 def _match_hero_dishes(hero_dishes: list[dict[str, Any]], db_dishes: list[Dish]) -> None:
@@ -122,9 +179,8 @@ def get_home_page_context(
     except (SynchronousOnlyOperation, DatabaseError) as exc:
         logger.warning('Failed to load showcase data from database: %s', exc)
 
-    start_hour, end_hour = _get_kitchen_working_hours()
-    kyiv_now = timezone.localtime(timezone=ZoneInfo('Europe/Kyiv'))
-    kitchen_is_open = start_hour <= kyiv_now.hour < end_hour
+    kitchen_status = get_kitchen_status()
+    kitchen_is_open = kitchen_status['is_open']
 
     context: dict[str, Any] = {
         'hero_dishes': hero_dishes,
@@ -151,3 +207,51 @@ def get_home_page_context(
         })
 
     return context
+
+
+def get_delivery_page_context() -> dict[str, Any]:
+    from support.selectors import get_grouped_active_faqs
+
+    min_order_amount = getattr(settings, 'MIN_ORDER_AMOUNT', DEFAULT_MIN_ORDER_AMOUNT)
+    free_delivery_threshold = getattr(
+        settings, 'FREE_DELIVERY_THRESHOLD', DEFAULT_FREE_DELIVERY_THRESHOLD
+    )
+    delivery_fee = getattr(settings, 'DELIVERY_FEE', DEFAULT_DELIVERY_FEE)
+    restaurant_address = getattr(settings, 'RESTAURANT_ADDRESS', '') or DEFAULT_RESTAURANT_ADDRESS
+    restaurant_hotline = getattr(settings, 'RESTAURANT_HOTLINE', '') or DEFAULT_RESTAURANT_HOTLINE
+
+    fee_label = format_price(delivery_fee) or format_price(DEFAULT_DELIVERY_FEE)
+    free_from_label = (
+        format_price(free_delivery_threshold)
+        or format_price(DEFAULT_FREE_DELIVERY_THRESHOLD)
+    )
+    delivery_districts = [
+        {
+            'name': item['name'],
+            'eta': item['eta'],
+            'zone_label': item['zone_label'],
+            'areas': item['areas'],
+            'fee': fee_label,
+            'free_from': free_from_label,
+        }
+        for item in _DELIVERY_DISTRICTS_TEMPLATE
+    ]
+
+    try:
+        faq_groups = get_grouped_active_faqs()
+    except (SynchronousOnlyOperation, DatabaseError) as exc:
+        logger.warning('Failed to load active FAQ groups from database: %s', exc)
+        faq_groups = []
+
+    kitchen_status = get_kitchen_status()
+    return {
+        'delivery_districts': delivery_districts,
+        'delivery_districts_json': json.dumps(delivery_districts, ensure_ascii=False),
+        'faq_groups': faq_groups,
+        'kitchen_status': kitchen_status,
+        'min_order_amount': min_order_amount,
+        'free_delivery_threshold': free_delivery_threshold,
+        'delivery_fee': delivery_fee,
+        'restaurant_address': restaurant_address,
+        'restaurant_hotline': restaurant_hotline,
+    }

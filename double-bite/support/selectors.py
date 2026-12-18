@@ -1758,3 +1758,23 @@ def get_desk_session_messages_payload(
         'last_message_id': last_message_id,
         'messages': serialized,
     }
+
+
+def get_grouped_active_faqs() -> list[dict[str, Any]]:
+    faqs = (
+        FAQKnowledge.objects.filter(is_active=True)
+        .defer('embedding')
+        .order_by('category', 'id')
+    )
+    grouped: dict[str, list[dict[str, Any]]] = {}
+    for faq in faqs:
+        category_name = (faq.category or '').strip() or 'Загальні питання'
+        grouped.setdefault(category_name, []).append({
+            'id': faq.id,
+            'question': faq.question,
+            'answer': faq.answer,
+        })
+    return [
+        {'category': category_name, 'items': items}
+        for category_name, items in grouped.items()
+    ]

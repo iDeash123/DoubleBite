@@ -28,7 +28,9 @@ from .catalog import (
 from .home import (
     _match_collection_dishes,
     _match_hero_dishes,
+    get_delivery_page_context,
     get_home_page_context,
+    get_kitchen_status,
 )
 from .promotions import (
     PROMOTIONS_CATEGORY_SLUG,
@@ -74,9 +76,11 @@ __all__ = [
     'get_active_promotions_for_agent',
     'get_available_dish_by_slug',
     'get_available_dishes',
+    'get_delivery_page_context',
     'get_dish_by_id',
     'get_dish_by_slug',
     'get_home_page_context',
+    'get_kitchen_status',
     'resolve_allergen_code',
     'resolve_allergen_exclusion_filters',
     'search_dishes_for_agent',

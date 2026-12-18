@@ -18,6 +18,27 @@ from .permissions import (
 
 _INT32_MAX = 2**31 - 1
 
+ACTIVE_TRACKING_ORDER_STATUSES: tuple[str, ...] = (
+    OrderStatus.PENDING,
+    OrderStatus.PAID,
+    OrderStatus.PREPARING,
+    OrderStatus.ON_WAY,
+)
+
+
+def get_active_order_for_user(user: Any) -> Order | None:
+    if user is None or not getattr(user, 'is_authenticated', False):
+        return None
+    return (
+        Order.objects.filter(
+            user=user,
+            status__in=ACTIVE_TRACKING_ORDER_STATUSES,
+        )
+        .only('id', 'order_number', 'status', 'created_at')
+        .order_by('-created_at', '-id')
+        .first()
+    )
+
 
 def find_order_by_code(
     raw_code: str,
