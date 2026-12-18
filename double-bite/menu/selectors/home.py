@@ -69,6 +69,8 @@ _DELIVERY_DISTRICTS_TEMPLATE: tuple[dict[str, str], ...] = (
 def _get_kitchen_working_hours() -> tuple[int, int]:
     start_raw = getattr(settings, 'SUPPORT_WORK_START_HOUR', DEFAULT_SUPPORT_WORK_START_HOUR)
     end_raw = getattr(settings, 'SUPPORT_WORK_END_HOUR', DEFAULT_SUPPORT_WORK_END_HOUR)
+    if isinstance(start_raw, bool) or isinstance(end_raw, bool):
+        return DEFAULT_SUPPORT_WORK_START_HOUR, DEFAULT_SUPPORT_WORK_END_HOUR
     try:
         start_hour = int(start_raw)
         end_hour = int(end_raw)

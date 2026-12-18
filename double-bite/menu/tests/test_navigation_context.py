@@ -5,15 +5,18 @@ from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
 from accounts.models import Role
+from asgiref.sync import sync_to_async
 from django.contrib.auth import get_user_model
 from django.contrib.auth.models import AnonymousUser
 from django.core.cache import cache
 from django.core.exceptions import SynchronousOnlyOperation
-from django.db import DatabaseError, connection
+from django.db import DatabaseError, connection, transaction
+from django.template import Context, Template
 from django.test import AsyncClient, Client, RequestFactory, TestCase, override_settings
 from django.test.utils import CaptureQueriesContext
 from django.urls import reverse
 from django.utils import timezone
+from django.utils.functional import SimpleLazyObject
 from orders.context_processors import LazyValue
 from orders.models import Order, OrderStatus
 from orders.selectors import ACTIVE_TRACKING_ORDER_STATUSES, get_active_order_for_user
@@ -36,6 +39,7 @@ from menu.selectors import (
     get_kitchen_status,
     serialize_catalog_promotions,
 )
+from menu.signals import _schedule_nav_cache_invalidation_m2m
 
 User = get_user_model()
 
@@ -295,6 +299,51 @@ class NavigationContextAndSelectorsTest(TestCase):
         self.assertEqual(payload_after_m2m_dish['active_promotions_count'], 2)
 
         with self.captureOnCommitCallbacks(execute=True):
+            promo_scoped.applicable_dishes.remove(self.sushi_dish)
+        self.assertIsNone(cache.get(NAV_CACHE_KEY))
+
+        _warm_cache()
+        with self.captureOnCommitCallbacks(execute=True):
+            promo_scoped.applicable_categories.clear()
+        self.assertIsNone(cache.get(NAV_CACHE_KEY))
+
+        _warm_cache()
+        with self.captureOnCommitCallbacks(execute=True):
+            _schedule_nav_cache_invalidation_m2m(action='pre_add')
+        self.assertIsNotNone(cache.get(NAV_CACHE_KEY))
+
+        with self.captureOnCommitCallbacks(execute=True):
+            created_dish = Dish.objects.create(
+                category=self.cat_sushi,
+                title='Каліфорнія',
+                slug='california-nav',
+                price=Decimal('320.00'),
+                weight_grams=260,
+                is_available=True,
+            )
+        self.assertIsNone(cache.get(NAV_CACHE_KEY))
+
+        _warm_cache()
+        with self.captureOnCommitCallbacks(execute=True):
+            created_dish.delete()
+        self.assertIsNone(cache.get(NAV_CACHE_KEY))
+
+        _warm_cache()
+        with (
+            self.assertRaises(RuntimeError),
+            self.captureOnCommitCallbacks(execute=True),
+            transaction.atomic(),
+        ):
+            Category.objects.create(
+                name='Відкочена категорія',
+                slug='rolled-back-cat',
+                display_order=9,
+                is_active=True,
+            )
+            raise RuntimeError('rollback test')
+        self.assertIsNotNone(cache.get(NAV_CACHE_KEY))
+
+        with self.captureOnCommitCallbacks(execute=True):
             promo_scoped.delete()
         self.assertIsNone(cache.get(NAV_CACHE_KEY))
 
@@ -311,6 +360,21 @@ class NavigationContextAndSelectorsTest(TestCase):
             side_effect=RedisConnectionError('redis down'),
         ):
             invalidate_navigation_cache()
+
+        with patch(
+            'menu.context_processors.cache.delete',
+            side_effect=SynchronousOnlyOperation('async cache'),
+        ):
+            invalidate_navigation_cache()
+
+        cache.set(
+            NAV_CACHE_KEY,
+            {'categories': ['corrupted'], 'active_promotions_count': -5},
+        )
+        req_corrupted = self._make_request()
+        ctx_corrupted = navigation_context(req_corrupted)
+        self.assertEqual(len(ctx_corrupted['nav_categories']), 2)
+        self.assertEqual(int(ctx_corrupted['nav_active_promotions_count']), 1)
 
         with (
             patch('menu.context_processors.cache.get', side_effect=RuntimeError('read err')),
@@ -354,6 +418,7 @@ class NavigationContextAndSelectorsTest(TestCase):
         )
         self.assertIsNone(get_active_order_for_user(None))
         self.assertIsNone(get_active_order_for_user(AnonymousUser()))
+        self.assertIsNone(get_active_order_for_user(User(email='unsaved_nav@example.com')))
 
         self._create_order(user=self.customer, status=OrderStatus.DELIVERED)
         self._create_order(user=self.customer, status=OrderStatus.CANCELLED)
@@ -404,6 +469,27 @@ class NavigationContextAndSelectorsTest(TestCase):
         ):
             ctx_async_err = navigation_context(self._make_request(self.customer))
             self.assertEqual(ctx_async_err['nav_active_order'], None)
+
+        bad_code_order = Order(
+            id=999999,
+            order_number='BAD/SLASH',
+            status=OrderStatus.PREPARING,
+        )
+        with patch(
+            'menu.context_processors.get_active_order_for_user',
+            return_value=bad_code_order,
+        ):
+            ctx_bad_code = navigation_context(self._make_request(self.customer))
+            self.assertEqual(ctx_bad_code['nav_active_order'], None)
+
+        superuser = User.objects.create_superuser(
+            email='superuser_nav@example.com',
+            password='password123',
+        )
+        super_order = self._create_order(user=superuser, status=OrderStatus.PAID)
+        ctx_super = navigation_context(self._make_request(superuser))
+        self.assertTrue(bool(ctx_super['nav_can_view_order_list']))
+        self.assertEqual(dict(ctx_super['nav_active_order'])['order_number'], super_order.order_number)
 
     def test_kitchen_status_and_delivery_page_context_respect_settings_and_timezone(self) -> None:
         kyiv_tz = ZoneInfo('Europe/Kyiv')
@@ -458,6 +544,18 @@ class NavigationContextAndSelectorsTest(TestCase):
             parsed_districts = json.loads(delivery_ctx['delivery_districts_json'])
             self.assertEqual(len(parsed_districts), 6)
 
+        with (
+            override_settings(
+                SUPPORT_WORK_START_HOUR=False,
+                SUPPORT_WORK_END_HOUR=True,
+            ),
+            patch('menu.selectors.timezone.localtime', return_value=open_dt),
+        ):
+            status_bool_guard = get_kitchen_status()
+            self.assertEqual(status_bool_guard['start_hour'], 10)
+            self.assertEqual(status_bool_guard['end_hour'], 22)
+            self.assertEqual(status_bool_guard['working_hours_label'], '10:00 — 22:00')
+
         with patch(
             'support.selectors.get_grouped_active_faqs',
             side_effect=DatabaseError('faq db error'),
@@ -466,6 +564,12 @@ class NavigationContextAndSelectorsTest(TestCase):
             self.assertEqual(delivery_ctx_fallback['faq_groups'], [])
 
     def test_get_grouped_active_faqs_groups_excludes_inactive_and_defers_embedding(self) -> None:
+        faq_general_explicit = FAQKnowledge.objects.create(
+            question='Чи є програма лояльності?',
+            answer='Так, накопичувальні бонуси.',
+            category='Загальні питання',
+            is_active=True,
+        )
         faq_deliv_1 = FAQKnowledge.objects.create(
             question='Скільки триває доставка?',
             answer='25–45 хвилин.',
@@ -475,7 +579,7 @@ class NavigationContextAndSelectorsTest(TestCase):
         faq_deliv_2 = FAQKnowledge.objects.create(
             question='Чи є безкоштовна доставка?',
             answer='Так, від 500 грн.',
-            category='Доставка',
+            category=' Доставка ',
             is_active=True,
         )
         faq_uncat = FAQKnowledge.objects.create(
@@ -503,15 +607,15 @@ class NavigationContextAndSelectorsTest(TestCase):
         self.assertEqual(len(captured), 1)
         self.assertNotIn('embedding', captured[0]['sql'].lower())
 
+        self.assertEqual([g['category'] for g in groups], ['Доставка', 'Загальні питання'])
         by_cat = {g['category']: g['items'] for g in groups}
-        self.assertEqual(set(by_cat.keys()), {'Доставка', 'Загальні питання'})
         self.assertEqual(
             [item['id'] for item in by_cat['Доставка']],
             [faq_deliv_1.id, faq_deliv_2.id],
         )
         self.assertEqual(
             [item['id'] for item in by_cat['Загальні питання']],
-            [faq_uncat.id, faq_whitespace.id],
+            [faq_general_explicit.id, faq_uncat.id, faq_whitespace.id],
         )
 
     def test_serialize_catalog_promotions_generates_cta_url_and_cta_label(self) -> None:
@@ -552,7 +656,12 @@ class NavigationContextAndSelectorsTest(TestCase):
         promo_mixed.applicable_categories.set([self.cat_pizza])
         promo_mixed.applicable_dishes.set([self.sushi_dish])
 
-        serialized = serialize_catalog_promotions(get_active_promotions())
+        with CaptureQueriesContext(connection) as promo_queries:
+            active_promos = get_active_promotions()
+        for q in promo_queries:
+            self.assertNotIn('embedding', q['sql'].lower())
+
+        serialized = serialize_catalog_promotions(active_promos)
         by_id = {card['id']: card for card in serialized}
 
         self.assertEqual(by_id[self.active_promo.id]['cta_url'], f'/menu/{PROMOTIONS_CATEGORY_SLUG}/')
@@ -570,6 +679,32 @@ class NavigationContextAndSelectorsTest(TestCase):
         self.assertEqual(by_id[promo_mixed.id]['cta_url'], f'/menu/{PROMOTIONS_CATEGORY_SLUG}/')
         self.assertEqual(by_id[promo_mixed.id]['cta_label'], 'Дивитися акційні страви')
 
+    def test_lazy_values_render_cleanly_in_django_templates(self) -> None:
+        template = Template(
+            '{% if nav_active_order %}ORDER:{{ nav_active_order.url }}|{{ nav_active_order.order_number }}'
+            '{% else %}NO_ORDER{% endif %};'
+            '{% if nav_can_view_order_list %}CAN_VIEW{% else %}NO_VIEW{% endif %};'
+            '{% if nav_active_promotions_count > 0 %}PROMOS:{{ nav_active_promotions_count }}'
+            '{% else %}NO_PROMOS{% endif %};'
+            '{% for c in nav_categories %}[{{ c.slug }}:{{ c.dish_count }}]{% endfor %}'
+        )
+
+        guest_ctx = navigation_context(self._make_request(AnonymousUser()))
+        rendered_guest = template.render(Context(guest_ctx))
+        self.assertEqual(
+            rendered_guest,
+            'NO_ORDER;NO_VIEW;PROMOS:1;[pizza:1][sushi-rolls:1]',
+        )
+
+        active_order = self._create_order(user=self.customer, status=OrderStatus.PREPARING)
+        customer_ctx = navigation_context(self._make_request(self.customer))
+        rendered_customer = template.render(Context(customer_ctx))
+        expected_url = reverse('orders:tracking', kwargs={'order_number': active_order.order_number})
+        self.assertEqual(
+            rendered_customer,
+            f'ORDER:{expected_url}|{active_order.order_number};CAN_VIEW;PROMOS:1;[pizza:1][sushi-rolls:1]',
+        )
+
     async def test_async_client_renders_home_and_menu_without_synchronous_only_error(self) -> None:
         cache.clear()
         async_client = AsyncClient()
@@ -583,7 +718,43 @@ class NavigationContextAndSelectorsTest(TestCase):
             self.assertIn('nav_open_hour_label', response.context)
             self.assertIn('nav_active_order', response.context)
             self.assertIn('nav_can_view_order_list', response.context)
-            self.assertIsInstance(list(response.context['nav_categories']), list)
-            self.assertIsInstance(int(response.context['nav_active_promotions_count']), int)
+            self.assertEqual(list(response.context['nav_categories']), [])
+            self.assertEqual(int(response.context['nav_active_promotions_count']), 0)
             self.assertIs(bool(response.context['nav_can_view_order_list']), False)
             self.assertEqual(response.context['nav_active_order'], None)
+        self.assertIsNone(cache.get(NAV_CACHE_KEY))
+
+        active_order = await sync_to_async(self._create_order)(
+            user=self.customer,
+            status=OrderStatus.ON_WAY,
+        )
+        await async_client.aforce_login(self.customer)
+        auth_resp = await async_client.get(reverse('home'))
+        self.assertEqual(auth_resp.status_code, 200)
+
+        def _evaluate_in_sync_render(ctx: object) -> tuple[list[dict], int, bool, dict | None]:
+            active = ctx['nav_active_order']
+            return (
+                list(ctx['nav_categories']),
+                int(ctx['nav_active_promotions_count']),
+                bool(ctx['nav_can_view_order_list']),
+                dict(active) if active else None,
+            )
+
+        cats, promos, can_view, active_data = await sync_to_async(_evaluate_in_sync_render)(
+            auth_resp.context
+        )
+        self.assertEqual([c['slug'] for c in cats], ['pizza', 'sushi-rolls'])
+        self.assertEqual(promos, 1)
+        self.assertTrue(can_view)
+        self.assertIsNotNone(active_data)
+        self.assertEqual(active_data['order_number'], active_order.order_number)
+
+        def _raise_sync_only() -> object:
+            raise SynchronousOnlyOperation('lazy user load in async context')
+
+        lazy_req = self.factory.get('/')
+        lazy_req.user = SimpleLazyObject(_raise_sync_only)
+        lazy_ctx = navigation_context(lazy_req)
+        self.assertIs(bool(lazy_ctx['nav_can_view_order_list']), False)
+        self.assertEqual(lazy_ctx['nav_active_order'], None)

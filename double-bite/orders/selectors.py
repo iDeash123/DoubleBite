@@ -27,13 +27,18 @@ ACTIVE_TRACKING_ORDER_STATUSES: tuple[str, ...] = (
 
 
 def get_active_order_for_user(user: Any) -> Order | None:
-    if user is None or not getattr(user, 'is_authenticated', False):
+    if (
+        user is None
+        or not getattr(user, 'is_authenticated', False)
+        or getattr(user, 'pk', None) is None
+    ):
         return None
     return (
         Order.objects.filter(
             user=user,
             status__in=ACTIVE_TRACKING_ORDER_STATUSES,
         )
+        .exclude(order_number='')
         .only('id', 'order_number', 'status', 'created_at')
         .order_by('-created_at', '-id')
         .first()

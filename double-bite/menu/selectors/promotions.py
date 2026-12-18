@@ -112,7 +112,7 @@ def get_active_promotions(*, now: datetime | None = None) -> list[Promotion]:
             ),
             Prefetch(
                 'applicable_dishes',
-                queryset=Dish.objects.select_related('category').order_by('id'),
+                queryset=Dish.objects.select_related('category').defer('embedding').order_by('id'),
             ),
         )
         .order_by('id')

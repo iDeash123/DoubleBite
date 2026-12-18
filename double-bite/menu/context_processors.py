@@ -6,7 +6,7 @@ from django.core.exceptions import SynchronousOnlyOperation
 from django.db import DatabaseError
 from django.db.models import Count, Q
 from django.http import HttpRequest
-from django.urls import reverse
+from django.urls import NoReverseMatch, reverse
 from orders.context_processors import LazyValue
 from orders.permissions import can_view_order_list
 from orders.selectors import get_active_order_for_user
@@ -21,12 +21,14 @@ logger = logging.getLogger('menu')
 NAV_CACHE_KEY = 'menu:nav_payload:v1'
 NAV_CACHE_TTL_SEC = 300
 _CACHE_ERRORS = (RedisError, OSError, RuntimeError)
+_CACHE_IO_ERRORS = (*_CACHE_ERRORS, SynchronousOnlyOperation, DatabaseError)
+_NAV_CATEGORY_KEYS = frozenset({'id', 'name', 'slug', 'url', 'dish_count'})
 
 
 def invalidate_navigation_cache() -> None:
     try:
         cache.delete(NAV_CACHE_KEY)
-    except _CACHE_ERRORS as exc:
+    except _CACHE_IO_ERRORS as exc:
         logger.warning(
             'Failed to invalidate navigation cache (%s): %s',
             NAV_CACHE_KEY,
@@ -41,17 +43,30 @@ def _empty_nav_payload() -> dict[str, Any]:
     }
 
 
+def _is_valid_nav_payload(cached: Any) -> bool:
+    if not isinstance(cached, dict):
+        return False
+    categories = cached.get('categories')
+    promo_count = cached.get('active_promotions_count')
+    if (
+        not isinstance(categories, list)
+        or not isinstance(promo_count, int)
+        or isinstance(promo_count, bool)
+        or promo_count < 0
+    ):
+        return False
+    return all(
+        isinstance(item, dict) and _NAV_CATEGORY_KEYS.issubset(item.keys())
+        for item in categories
+    )
+
+
 def _load_shared_nav_payload() -> dict[str, Any]:
     try:
         cached = cache.get(NAV_CACHE_KEY)
-        if (
-            isinstance(cached, dict)
-            and isinstance(cached.get('categories'), list)
-            and isinstance(cached.get('active_promotions_count'), int)
-            and not isinstance(cached.get('active_promotions_count'), bool)
-        ):
+        if _is_valid_nav_payload(cached):
             return cached
-    except (*_CACHE_ERRORS, SynchronousOnlyOperation, DatabaseError) as exc:
+    except _CACHE_IO_ERRORS as exc:
         logger.warning(
             'Failed to read navigation cache (%s), falling back to DB: %s',
             NAV_CACHE_KEY,
@@ -90,7 +105,7 @@ def _load_shared_nav_payload() -> dict[str, Any]:
     }
     try:
         cache.set(NAV_CACHE_KEY, payload, timeout=NAV_CACHE_TTL_SEC)
-    except (*_CACHE_ERRORS, SynchronousOnlyOperation, DatabaseError) as exc:
+    except _CACHE_IO_ERRORS as exc:
         logger.warning(
             'Failed to store navigation cache (%s): %s',
             NAV_CACHE_KEY,
@@ -129,18 +144,25 @@ def navigation_context(request: HttpRequest) -> dict[str, Any]:
             order = get_active_order_for_user(user)
         except (SynchronousOnlyOperation, DatabaseError, AttributeError):
             order = None
-        if order is None:
-            result: dict[str, str] | None = None
-        else:
-            result = {
-                'order_number': order.order_number,
-                'status': order.status,
-                'status_display': order.get_status_display(),
-                'url': reverse(
+        result: dict[str, str] | None = None
+        if order is not None and order.order_number:
+            try:
+                tracking_url = reverse(
                     'orders:tracking',
                     kwargs={'order_number': order.order_number},
-                ),
-            }
+                )
+            except NoReverseMatch:
+                logger.warning(
+                    'Failed to reverse tracking URL for order_number=%r',
+                    order.order_number,
+                )
+            else:
+                result = {
+                    'order_number': order.order_number,
+                    'status': order.status,
+                    'status_display': order.get_status_display(),
+                    'url': tracking_url,
+                }
         request._cached_nav_active_order = result
         return result
 

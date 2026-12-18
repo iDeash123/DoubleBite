@@ -1775,6 +1775,9 @@ def get_grouped_active_faqs() -> list[dict[str, Any]]:
             'answer': faq.answer,
         })
     return [
-        {'category': category_name, 'items': items}
-        for category_name, items in grouped.items()
+        {
+            'category': category_name,
+            'items': sorted(items, key=lambda item: item['id']),
+        }
+        for category_name, items in sorted(grouped.items(), key=lambda pair: pair[0])
     ]
