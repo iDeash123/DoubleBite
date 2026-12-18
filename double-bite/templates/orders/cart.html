@@ -264,6 +264,11 @@
     <span id="cart-badge-mobile" hx-swap-oob="true" class="inline-flex items-center justify-center min-w-[18px] h-[18px] px-1.5 text-[10px] font-mono font-semibold tabular-nums bg-db-crust-dark text-white rounded-full leading-none select-none">
       {{ total_quantity|default:0 }}
     </span>
+    {% if total_quantity and total_quantity > 0 %}
+    <span id="cart-total-header" hx-swap-oob="true" class="hidden xl:inline font-mono tabular-nums text-xs text-white/80">{{ total_amount|format_price }}</span>
+    {% else %}
+    <span id="cart-total-header" hx-swap-oob="true" class="hidden"></span>
+    {% endif %}
     {% endif %}
   </div>
   {% endpartialdef %}

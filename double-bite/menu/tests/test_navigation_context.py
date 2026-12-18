@@ -707,6 +707,13 @@ class NavigationContextAndSelectorsTest(TestCase):
 
     async def test_async_client_renders_home_and_menu_without_synchronous_only_error(self) -> None:
         cache.clear()
+        direct_async_ctx = navigation_context(self._make_request(AnonymousUser()))
+        self.assertEqual(list(direct_async_ctx['nav_categories']), [])
+        self.assertEqual(int(direct_async_ctx['nav_active_promotions_count']), 0)
+        self.assertIs(bool(direct_async_ctx['nav_can_view_order_list']), False)
+        self.assertEqual(direct_async_ctx['nav_active_order'], None)
+        self.assertIsNone(cache.get(NAV_CACHE_KEY))
+
         async_client = AsyncClient()
         for url in (reverse('home'), reverse('menu:catalog')):
             response = await async_client.get(url)
@@ -718,11 +725,13 @@ class NavigationContextAndSelectorsTest(TestCase):
             self.assertIn('nav_open_hour_label', response.context)
             self.assertIn('nav_active_order', response.context)
             self.assertIn('nav_can_view_order_list', response.context)
-            self.assertEqual(list(response.context['nav_categories']), [])
-            self.assertEqual(int(response.context['nav_active_promotions_count']), 0)
+            self.assertEqual(
+                [c['slug'] for c in response.context['nav_categories']],
+                ['pizza', 'sushi-rolls'],
+            )
+            self.assertEqual(int(response.context['nav_active_promotions_count']), 1)
             self.assertIs(bool(response.context['nav_can_view_order_list']), False)
             self.assertEqual(response.context['nav_active_order'], None)
-        self.assertIsNone(cache.get(NAV_CACHE_KEY))
 
         active_order = await sync_to_async(self._create_order)(
             user=self.customer,

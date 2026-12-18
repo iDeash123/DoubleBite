@@ -165,8 +165,16 @@ def cart_drawer_view(request: HttpRequest) -> HttpResponse:
 
 @require_GET
 def cart_badge_view(request: HttpRequest) -> HttpResponse:
-    count = CartService.get_items_count(request)
-    return render(request, 'partials/cart_badge.html', {'cart_items_count': count})
+    summary = CartService.summary(CartService.get_cart(request))
+    request._cached_cart_summary_obj = summary
+    return render(
+        request,
+        'partials/cart_badge.html',
+        {
+            'cart_items_count': summary.total_quantity,
+            'total_amount': summary.total_amount,
+        },
+    )
 
 
 @require_POST
@@ -222,8 +230,16 @@ def cart_add_view(request: HttpRequest, dish_id: int) -> HttpResponse:
         return _safe_referer_redirect(request, fallback='menu:catalog')
 
     if request.headers.get('HX-Request'):
-        count = CartService.get_items_count(request)
-        response = render(request, 'partials/cart_badge.html', {'cart_items_count': count})
+        summary = CartService.summary(CartService.get_cart(request))
+        request._cached_cart_summary_obj = summary
+        response = render(
+            request,
+            'partials/cart_badge.html',
+            {
+                'cart_items_count': summary.total_quantity,
+                'total_amount': summary.total_amount,
+            },
+        )
         response['HX-Trigger'] = 'open-cart-drawer'
         return response
 

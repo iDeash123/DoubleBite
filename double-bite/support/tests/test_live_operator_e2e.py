@@ -128,7 +128,6 @@ class LiveOperatorFullLifecycleE2ETest(TransactionTestCase):
         self.cart = Cart.objects.create(user=self.customer)
         CartItem.objects.create(cart=self.cart, dish=self.dish, quantity=2)
 
-        # Past resolved conversation for the same customer
         self.past_session = ChatSession.objects.create(
             user=self.customer,
             status=ChatSessionStatus.RESOLVED,
@@ -155,7 +154,6 @@ class LiveOperatorFullLifecycleE2ETest(TransactionTestCase):
             content='Ми компенсували соус промокодом.',
         )
 
-        # Unrelated customer's past session (must never leak via context or history partial)
         self.other_past_session = ChatSession.objects.create(
             user=self.other_customer,
             status=ChatSessionStatus.RESOLVED,
@@ -212,7 +210,6 @@ class LiveOperatorFullLifecycleE2ETest(TransactionTestCase):
             patch('support.agent.client.GeminiSupportAgent.stream_chat_response', new=fake_ai_stream),
             patch('support.services.timezone.now', return_value=working_now),
         ):
-            # 1. Customer chats with AI
             res_ai_1 = customer_client.post(
                 reverse('support:chat_stream'),
                 data=json.dumps({'message': 'Підкажіть по замовленню DB-9042'}),
@@ -226,7 +223,6 @@ class LiveOperatorFullLifecycleE2ETest(TransactionTestCase):
             session = ChatSession.objects.get(user=self.customer, status=ChatSessionStatus.ACTIVE)
             session_uuid = str(session.session_uuid)
 
-            # 2. Customer manually escalates to live operator
             res_esc = customer_client.post(
                 reverse('support:chat_escalate'),
                 data=json.dumps({
@@ -244,16 +240,13 @@ class LiveOperatorFullLifecycleE2ETest(TransactionTestCase):
             self.assertEqual(ticket_1.telegram_thread_id, 5001)
             self.assertEqual(ticket_1.telegram_control_message_id, 8001)
 
-            # Email alert points directly to /support/desk/<uuid>/
             self.assertEqual(len(mail.outbox), 1)
             self.assertIn(f'/support/desk/{session_uuid}/', mail.outbox[0].body)
 
-            # Telegram topic created with AI chat excerpt and inline buttons
             tg_methods_after_esc = [m for m, _ in tg_calls]
             self.assertEqual(tg_methods_after_esc, ['createForumTopic', 'sendMessage', 'pinChatMessage'])
             self.assertIn('Бачу ваше замовлення DB-9042', tg_calls[1][1]['text'])
 
-            # AI stream is locked (409) during escalation
             res_ai_locked = customer_client.post(
                 reverse('support:chat_stream'),
                 data=json.dumps({'message': 'Гей, AI?'}),
@@ -262,7 +255,6 @@ class LiveOperatorFullLifecycleE2ETest(TransactionTestCase):
             self.assertEqual(res_ai_locked.status_code, 409)
             self.assertTrue(res_ai_locked.json()['is_escalated'])
 
-            # 3. Operator inspects desk queue, full context panel, and past history
             res_desk = operator_client.get(reverse('support:desk_session', args=[session_uuid]))
             self.assertEqual(res_desk.status_code, 200)
             desk_html = res_desk.content.decode('utf-8')
@@ -274,7 +266,6 @@ class LiveOperatorFullLifecycleE2ETest(TransactionTestCase):
             self.assertNotIn('ai-chat-widget', desk_html)
             self.assertNotIn('ПРИВАТНЕ ПОВІДОМЛЕННЯ ІНШОГО КЛІЄНТА', desk_html)
 
-            # Operator opens customer's past session history partial
             res_past = operator_client.get(
                 reverse('support:desk_past_history_partial', args=[self.past_session.session_uuid])
                 + f'?session_uuid={session_uuid}'
@@ -284,14 +275,12 @@ class LiveOperatorFullLifecycleE2ETest(TransactionTestCase):
             self.assertIn('Минулого разу не поклали трюфельний соус.', past_html)
             self.assertIn('Ми компенсували соус промокодом.', past_html)
 
-            # IDOR guard: unrelated customer's past session returns 404
             res_other_past = operator_client.get(
                 reverse('support:desk_past_history_partial', args=[self.other_past_session.session_uuid])
                 + f'?session_uuid={session_uuid}'
             )
             self.assertEqual(res_other_past.status_code, 404)
 
-            # 4. Operator claims the ticket; colleague gets 409 conflict
             tg_calls.clear()
             res_claim = operator_client.post(
                 reverse('support:desk_claim', args=[session_uuid]),
@@ -310,7 +299,6 @@ class LiveOperatorFullLifecycleE2ETest(TransactionTestCase):
             )
             self.assertEqual(res_claim_conflict.status_code, 409)
 
-            # 5. Two-way live messaging: customer web -> desk + TG; operator web -> client + TG; TG -> client + desk
             tg_calls.clear()
             res_cust_msg = customer_client.post(
                 reverse('support:chat_message'),
@@ -324,7 +312,6 @@ class LiveOperatorFullLifecycleE2ETest(TransactionTestCase):
             self.assertEqual(tg_calls[0][1]['message_thread_id'], 5001)
             self.assertIn('вул. Рейтарська 25', tg_calls[0][1]['text'])
 
-            # Operator replies from web desk
             tg_calls.clear()
             res_op_reply = operator_client.post(
                 reverse('support:desk_reply', args=[session_uuid]),
@@ -338,7 +325,6 @@ class LiveOperatorFullLifecycleE2ETest(TransactionTestCase):
             self.assertIn('Веб-пульт', tg_calls[0][1]['text'])
             self.assertIn('Олена Коваль', tg_calls[0][1]['text'])
 
-            # Operator sends a follow-up from Telegram Forum Topic
             res_tg_webhook = webhook_client.post(
                 reverse('support:telegram_webhook'),
                 data=json.dumps({
@@ -361,7 +347,6 @@ class LiveOperatorFullLifecycleE2ETest(TransactionTestCase):
             )
             self.assertEqual(res_tg_webhook.status_code, 200)
 
-            # Customer incremental history sees BOTH web and Telegram operator replies without leaking operator_name
             res_cust_hist = customer_client.get(
                 reverse('support:chat_history') + f'?after_id={cust_msg_id}'
             )
@@ -379,7 +364,6 @@ class LiveOperatorFullLifecycleE2ETest(TransactionTestCase):
             for m in cust_hist['messages']:
                 self.assertNotIn('operator_name', m)
 
-            # Operator desk incremental messages sees the Telegram reply with TELEGRAM source
             res_desk_msgs = operator_client.get(
                 reverse('support:desk_messages_api', args=[session_uuid]) + f'?after_id={op_web_msg_id}'
             )
@@ -389,7 +373,6 @@ class LiveOperatorFullLifecycleE2ETest(TransactionTestCase):
             self.assertEqual(desk_new[0]['source'], MessageSource.TELEGRAM)
             self.assertEqual(desk_new[0]['source_badge'], 'TG')
 
-            # 6. Operator returns conversation to AI
             tg_calls.clear()
             res_return_ai = operator_client.post(
                 reverse('support:desk_return_ai', args=[session_uuid]),
@@ -406,7 +389,6 @@ class LiveOperatorFullLifecycleE2ETest(TransactionTestCase):
             tg_return_methods = [m for m, _ in tg_calls]
             self.assertIn('closeForumTopic', tg_return_methods)
 
-            # 7. Customer talks to AI again — AI receives operator's web + TG messages in history!
             res_ai_2 = customer_client.post(
                 reverse('support:chat_stream'),
                 data=json.dumps({'message': 'Що саме обіцяв адміністратор?'}),
@@ -428,7 +410,6 @@ class LiveOperatorFullLifecycleE2ETest(TransactionTestCase):
             self.assertIn('Рейтарська 25', operator_history_entries[0]['content'])
             self.assertIn('компенсацію 100 грн', operator_history_entries[1]['content'])
 
-            # 8. Session is visible in Active AI tab; operator performs proactive takeover
             res_ai_queue = operator_client.get(reverse('support:desk_queue_partial') + '?tab=ai')
             self.assertEqual(res_ai_queue.status_code, 200)
             self.assertIn(session_uuid, res_ai_queue.content.decode('utf-8'))
@@ -451,7 +432,6 @@ class LiveOperatorFullLifecycleE2ETest(TransactionTestCase):
             self.assertEqual(ticket_2.telegram_thread_id, 5002)
             self.assertIn('createForumTopic', [m for m, _ in tg_calls])
 
-            # Customer hitting /stream/ after proactive takeover gets 409, then can send via /message/
             res_race_stream = customer_client.post(
                 reverse('support:chat_stream'),
                 data=json.dumps({'message': 'Додайте ще тирамісу'}),
@@ -465,7 +445,6 @@ class LiveOperatorFullLifecycleE2ETest(TransactionTestCase):
             )
             self.assertEqual(res_race_fallback.status_code, 201)
 
-            # 9. Operator resolves session — closes ticket, closes TG topic, moves to Resolved tab
             tg_calls.clear()
             res_resolve = operator_client.post(
                 reverse('support:desk_resolve', args=[session_uuid]),
@@ -487,7 +466,6 @@ class LiveOperatorFullLifecycleE2ETest(TransactionTestCase):
             self.assertEqual(res_resolved_queue.status_code, 200)
             self.assertIn(session_uuid, res_resolved_queue.content.decode('utf-8'))
 
-            # Customer can no longer post to resolved session via /message/
             res_after_resolve = customer_client.post(
                 reverse('support:chat_message'),
                 data=json.dumps({'message': 'Ще одне питання'}),
@@ -546,7 +524,6 @@ class LiveOperatorFullLifecycleE2ETest(TransactionTestCase):
             patch('support.agent.client.GeminiSupportAgent.stream_chat_response', new=fake_ai_escalating_stream),
             patch('support.services.timezone.now', return_value=off_hours_now),
         ):
-            # 1. Guest triggers AI-tool escalation outside working hours (23:15 Europe/Kyiv)
             res_stream = guest_client.post(
                 reverse('support:chat_stream'),
                 data=json.dumps({'message': 'Упаковка порвана, покличте менеджера!'}),
@@ -574,7 +551,6 @@ class LiveOperatorFullLifecycleE2ETest(TransactionTestCase):
             self.assertEqual(ticket.reason, TicketReason.COMPLAINT)
             self.assertEqual(ticket.telegram_thread_id, 6001)
 
-            # 2. Operator clicks inline button [Взяти в роботу] in Telegram
             res_cb_claim = webhook_client.post(
                 reverse('support:telegram_webhook'),
                 data=json.dumps({
@@ -603,7 +579,6 @@ class LiveOperatorFullLifecycleE2ETest(TransactionTestCase):
             self.assertEqual(ticket.status, TicketStatus.IN_PROGRESS)
             self.assertEqual(session.assigned_operator_id, self.operator.id)
 
-            # 3. Guest clicks "Новий діалог" (/reset/) -> closes active ticket & closes Telegram topic
             tg_calls.clear()
             res_reset = guest_client.post(reverse('support:chat_reset'))
             self.assertEqual(res_reset.status_code, 200)
@@ -669,12 +644,10 @@ class SupportDeskResponsiveAndAssetAuditTest(TestCase):
         self.assertEqual(res.status_code, 200)
         html = res.content.decode('utf-8')
 
-        # Dynamic viewport height & safe-area insets
         self.assertIn('desk-shell-height', html)
         self.assertIn('desk-safe-bottom', html)
         self.assertIn('overscroll-contain', html)
 
-        # Mobile Queue <-> Chat toggle & Context slide-over drawer accessibility attributes
         self.assertIn('@keydown.escape.window="if (contextDrawerOpen) closeContextDrawer()"', html)
         self.assertIn('id="desk-queue-panel"', html)
         self.assertIn('id="desk-thread-main"', html)
@@ -685,18 +658,14 @@ class SupportDeskResponsiveAndAssetAuditTest(TestCase):
         self.assertIn('lg:static lg:inset-auto', html)
         self.assertIn('z-[45]', html)
 
-        # Header action bar must wrap cleanly inside narrow mobile viewports (no shrink-0 overflow)
         self.assertIn('flex flex-wrap items-center gap-2 min-w-0 max-w-full', html)
         self.assertNotIn('flex flex-wrap items-center gap-2 shrink-0', html)
-        # Operator navbar label hides below lg to prevent tablet (768px) horizontal overflow
-        self.assertIn('<span class="hidden lg:inline">Підтримка</span>', html)
+        self.assertIn('<span class="hidden xl:inline">Підтримка</span>', html)
 
-        # Touch targets >= 44px & iOS anti-zoom text-base sm:text-sm on inputs
         self.assertIn('min-h-[44px]', html)
         self.assertIn('min-w-[44px]', html)
         self.assertIn('text-base sm:text-sm', html)
 
-        # Dynamic working hours label from settings
         with override_settings(SUPPORT_WORK_START_HOUR=9, SUPPORT_WORK_END_HOUR=21):
             res_hours = self.client.get(reverse('support:desk_index'))
             self.assertEqual(res_hours.status_code, 200)
