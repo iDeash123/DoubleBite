@@ -49,6 +49,13 @@
         evt.detail.headers['X-CSRFToken'] = token;
       }
     });
+    document.addEventListener('htmx:beforeSwap', function(evt) {
+      const detail = evt && evt.detail;
+      if (detail && detail.xhr && detail.xhr.status === 429 && detail.target && detail.target.id === 'header-search-results') {
+        detail.shouldSwap = true;
+        detail.isError = false;
+      }
+    });
   </script>
   {% block extra_head %}{% endblock %}
   {% block structured_data %}{% endblock %}
@@ -104,6 +111,7 @@
       searchOpen: false,
       closeAll() {
         this.mobileOpen = false;
+        this.mobileCategoriesOpen = false;
         this.menuOpen = false;
         this.accountOpen = false;
         this.searchOpen = false;
@@ -125,13 +133,13 @@
   >
     <div class="max-w-[1440px] mx-auto px-3 sm:px-5 xl:px-8 relative">
 
-      <nav aria-label="Основна навігація" class="hidden md:flex items-center justify-between h-[72px] gap-2 lg:gap-4 xl:gap-6">
-        <a href="/" class="flex items-center gap-2.5 group shrink-0 rounded-lg py-1 pr-1">
+      <nav aria-label="Основна навігація" class="hidden md:flex items-center justify-between h-[72px] gap-2 lg:gap-3 xl:gap-4">
+        <a href="/" class="flex items-center gap-1.5 lg:gap-2.5 group shrink-0 rounded-lg py-1 pr-1">
           <svg class="w-5 h-5 text-db-crust-dark group-hover:text-db-crust transition-colors shrink-0" viewBox="0 0 20 20" fill="currentColor" aria-hidden="true">
             <path d="M18.28 13.53 A9 9 0 1 1 13.38 1.66 A4.2 4.2 0 0 0 17.72 7.57 A3.4 3.4 0 0 0 18.28 13.53 Z"/>
           </svg>
           <span class="flex flex-col leading-none">
-            <span class="font-semibold text-base lg:text-lg font-display tracking-tight text-db-noir">double bite<span class="text-[10px] font-mono align-top ml-0.5 text-db-crust-dark">™</span></span>
+            <span class="font-semibold text-sm lg:text-base xl:text-lg font-display tracking-tight text-db-noir">double bite<span class="text-[10px] font-mono align-top ml-0.5 text-db-crust-dark">™</span></span>
             <span class="inline-flex items-center gap-1.5 text-[10px] font-sans tracking-wide text-db-subtle mt-1 whitespace-nowrap">
               {% if nav_kitchen_is_open %}
                 <span class="w-1.5 h-1.5 rounded-full bg-emerald-600 shrink-0" aria-hidden="true"></span>
@@ -144,28 +152,28 @@
           </span>
         </a>
 
-        <div class="flex items-center gap-0.5 lg:gap-1 xl:gap-2">
+        <div class="flex items-center gap-0.5 lg:gap-1 xl:gap-1.5 min-w-0">
           <div
             class="relative flex items-center h-[72px]"
-            @mouseenter="menuOpen = true"
+            @mouseenter="accountOpen = false; menuOpen = true"
             @mouseleave="menuOpen = false"
             @click.away="menuOpen = false"
           >
             <a
               href="{% url 'menu:catalog' %}"
-              {% if request and '/menu/' in request.path and '/menu/promotions/' not in request.path and request.GET.category != 'promotions' %}aria-current="page"{% endif %}
-              class="relative h-[72px] inline-flex items-center pl-2 pr-1 lg:pl-2.5 xl:pl-3.5 text-sm font-sans font-medium whitespace-nowrap transition-colors {% if request and '/menu/' in request.path and '/menu/promotions/' not in request.path and request.GET.category != 'promotions' %}text-db-crust-dark{% else %}text-db-text hover:text-db-crust-dark{% endif %}"
+              {% if request and request.path|slice:":6" == '/menu/' and request.path != '/menu/promotions/' and request.path != '/menu/' or request and request.path == '/menu/' and request.GET.category != 'promotions' %}aria-current="page"{% endif %}
+              class="relative h-[72px] inline-flex items-center pl-1.5 pr-0.5 lg:pl-2 lg:pr-1 xl:pl-3 text-[13px] lg:text-sm font-sans font-medium whitespace-nowrap transition-colors {% if request and request.path|slice:":6" == '/menu/' and request.path != '/menu/promotions/' and request.path != '/menu/' or request and request.path == '/menu/' and request.GET.category != 'promotions' %}text-db-crust-dark{% else %}text-db-text hover:text-db-crust-dark{% endif %}"
             >
               <span>Меню</span>
-              <span class="absolute left-2 right-0 lg:left-2.5 xl:left-3.5 bottom-0 h-[2px] rounded-full bg-db-crust transition-opacity duration-200 {% if request and '/menu/' in request.path and '/menu/promotions/' not in request.path and request.GET.category != 'promotions' %}opacity-100{% else %}opacity-0{% endif %}" aria-hidden="true"></span>
+              <span class="absolute left-1.5 right-0 lg:left-2 xl:left-3 bottom-0 h-[2px] rounded-full bg-db-crust transition-opacity duration-200 {% if request and request.path|slice:":6" == '/menu/' and request.path != '/menu/promotions/' and request.path != '/menu/' or request and request.path == '/menu/' and request.GET.category != 'promotions' %}opacity-100{% else %}opacity-0{% endif %}" aria-hidden="true"></span>
             </a>
             <button
               type="button"
-              @click="menuOpen = !menuOpen"
+              @click="accountOpen = false; searchOpen = false; menuOpen = !menuOpen"
               :aria-expanded="menuOpen.toString()"
               aria-controls="header-menu-dropdown"
               aria-label="Категорії меню"
-              class="h-8 w-7 inline-flex items-center justify-center rounded-md text-db-muted hover:text-db-crust-dark hover:bg-db-boucle/70 transition-colors cursor-pointer"
+              class="h-8 w-6 lg:w-7 inline-flex items-center justify-center rounded-md text-db-muted hover:text-db-crust-dark hover:bg-db-boucle/70 transition-colors cursor-pointer"
             >
               <svg class="w-3.5 h-3.5 transition-transform duration-150" :class="menuOpen ? 'rotate-180' : ''" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <polyline points="6 9 12 15 18 9"></polyline>
@@ -183,14 +191,14 @@
               x-transition:leave-end="opacity-0 -translate-y-1"
               class="absolute left-0 top-full pt-1 z-50"
             >
-              <div class="bg-white border border-db-linen rounded-xl shadow-xl overflow-hidden {% if nav_categories|length >= 6 %}min-w-[340px]{% else %}min-w-[260px]{% endif %}">
+              <div class="bg-white border border-db-linen rounded-xl shadow-xl overflow-hidden {% if nav_categories|length >= 6 %} min-w-[340px] {% else %} min-w-[260px] {% endif %}">
                 {% if nav_categories %}
                   <div class="p-2 grid {% if nav_categories|length >= 6 %}grid-cols-2 gap-1{% else %}grid-cols-1 gap-0.5{% endif %}">
                     {% for cat in nav_categories %}
                       <a
                         href="{{ cat.url }}"
                         @click="menuOpen = false"
-                        class="flex items-center justify-between gap-3 px-3 py-2 rounded-lg text-sm font-sans transition-colors {% if request and request.path == cat.url %}bg-db-boucle text-db-crust-dark font-medium{% else %}text-db-text hover:bg-db-paper hover:text-db-crust-dark{% endif %}"
+                        class="flex items-center justify-between gap-3 px-3 py-2 rounded-lg text-sm font-sans transition-colors {% if request and request.path == cat.url or request and request.path == '/menu/' and request.GET.category == cat.slug %}bg-db-boucle text-db-crust-dark font-medium{% else %}text-db-text hover:bg-db-paper hover:text-db-crust-dark{% endif %}"
                       >
                         <span class="truncate">{{ cat.name }}</span>
                         <span class="font-mono tabular-nums text-xs text-db-subtle shrink-0">{{ cat.dish_count }}</span>
@@ -218,8 +226,8 @@
 
           <a
             href="/menu/promotions/"
-            {% if request and '/menu/promotions/' in request.path or request and request.GET.category == 'promotions' %}aria-current="page"{% endif %}
-            class="relative h-[72px] inline-flex items-center gap-1.5 px-2 lg:px-2.5 xl:px-3.5 text-sm font-sans font-medium whitespace-nowrap transition-colors {% if request and '/menu/promotions/' in request.path or request and request.GET.category == 'promotions' %}text-db-crust-dark{% else %}text-db-text hover:text-db-crust-dark{% endif %}"
+            {% if request and request.path == '/menu/promotions/' or request and request.path == '/menu/' and request.GET.category == 'promotions' %}aria-current="page"{% endif %}
+            class="relative h-[72px] inline-flex items-center gap-1 lg:gap-1.5 px-1.5 lg:px-2 xl:px-3 text-[13px] lg:text-sm font-sans font-medium whitespace-nowrap transition-colors {% if request and request.path == '/menu/promotions/' or request and request.path == '/menu/' and request.GET.category == 'promotions' %}text-db-crust-dark{% else %}text-db-text hover:text-db-crust-dark{% endif %}"
           >
             <span>Акції</span>
             {% if nav_active_promotions_count and nav_active_promotions_count > 0 %}
@@ -227,16 +235,16 @@
                 {{ nav_active_promotions_count }}
               </span>
             {% endif %}
-            <span class="absolute left-2 right-2 lg:left-2.5 lg:right-2.5 xl:left-3.5 xl:right-3.5 bottom-0 h-[2px] rounded-full bg-db-crust transition-opacity duration-200 {% if request and '/menu/promotions/' in request.path or request and request.GET.category == 'promotions' %}opacity-100{% else %}opacity-0{% endif %}" aria-hidden="true"></span>
+            <span class="absolute left-1.5 right-1.5 lg:left-2 lg:right-2 xl:left-3 xl:right-3 bottom-0 h-[2px] rounded-full bg-db-crust transition-opacity duration-200 {% if request and request.path == '/menu/promotions/' or request and request.path == '/menu/' and request.GET.category == 'promotions' %}opacity-100{% else %}opacity-0{% endif %}" aria-hidden="true"></span>
           </a>
 
           <a
             href="{% url 'delivery' %}"
             {% if request and request.path == '/delivery/' %}aria-current="page"{% endif %}
-            class="relative h-[72px] inline-flex items-center px-2 lg:px-2.5 xl:px-3.5 text-sm font-sans font-medium whitespace-nowrap transition-colors {% if request and request.path == '/delivery/' %}text-db-crust-dark{% else %}text-db-text hover:text-db-crust-dark{% endif %}"
+            class="relative h-[72px] inline-flex items-center px-1.5 lg:px-2 xl:px-3 text-[13px] lg:text-sm font-sans font-medium whitespace-nowrap transition-colors {% if request and request.path == '/delivery/' %}text-db-crust-dark{% else %}text-db-text hover:text-db-crust-dark{% endif %}"
           >
-            <span>Доставка і оплата</span>
-            <span class="absolute left-2 right-2 lg:left-2.5 lg:right-2.5 xl:left-3.5 xl:right-3.5 bottom-0 h-[2px] rounded-full bg-db-crust transition-opacity duration-200 {% if request and request.path == '/delivery/' %}opacity-100{% else %}opacity-0{% endif %}" aria-hidden="true"></span>
+            <span>Доставка<span class="hidden lg:inline"> і оплата</span></span>
+            <span class="absolute left-1.5 right-1.5 lg:left-2 lg:right-2 xl:left-3 xl:right-3 bottom-0 h-[2px] rounded-full bg-db-crust transition-opacity duration-200 {% if request and request.path == '/delivery/' %}opacity-100{% else %}opacity-0{% endif %}" aria-hidden="true"></span>
           </a>
 
           {% if nav_active_order %}
@@ -244,31 +252,31 @@
               href="{{ nav_active_order.url }}"
               title="Активне замовлення {{ nav_active_order.order_number }} — {{ nav_active_order.status_display }}"
               {% if request and '/orders/track/' in request.path or request and '/orders/tracking/' in request.path or request and '/orders/history/' in request.path %}aria-current="page"{% endif %}
-              class="relative h-[72px] inline-flex items-center gap-1.5 px-2 lg:px-2.5 xl:px-3.5 text-sm font-sans font-medium whitespace-nowrap transition-colors {% if request and '/orders/track/' in request.path or request and '/orders/tracking/' in request.path or request and '/orders/history/' in request.path %}text-db-crust-dark{% else %}text-db-text hover:text-db-crust-dark{% endif %}"
+              class="relative h-[72px] inline-flex items-center gap-1 lg:gap-1.5 px-1.5 lg:px-2 xl:px-3 text-[13px] lg:text-sm font-sans font-medium whitespace-nowrap transition-colors {% if request and '/orders/track/' in request.path or request and '/orders/tracking/' in request.path or request and '/orders/history/' in request.path %}text-db-crust-dark{% else %}text-db-text hover:text-db-crust-dark{% endif %}"
             >
               <span class="w-1.5 h-1.5 rounded-full bg-db-crust shrink-0" aria-hidden="true"></span>
               <span>Відстежити</span>
-              <span class="absolute left-2 right-2 lg:left-2.5 lg:right-2.5 xl:left-3.5 xl:right-3.5 bottom-0 h-[2px] rounded-full bg-db-crust transition-opacity duration-200 {% if request and '/orders/track/' in request.path or request and '/orders/tracking/' in request.path or request and '/orders/history/' in request.path %}opacity-100{% else %}opacity-0{% endif %}" aria-hidden="true"></span>
+              <span class="absolute left-1.5 right-1.5 lg:left-2 lg:right-2 xl:left-3 xl:right-3 bottom-0 h-[2px] rounded-full bg-db-crust transition-opacity duration-200 {% if request and '/orders/track/' in request.path or request and '/orders/tracking/' in request.path or request and '/orders/history/' in request.path %}opacity-100{% else %}opacity-0{% endif %}" aria-hidden="true"></span>
             </a>
           {% else %}
             <a
               href="{% url 'orders:order_lookup' %}"
               {% if request and '/orders/track/' in request.path or request and '/orders/tracking/' in request.path or request and '/orders/history/' in request.path %}aria-current="page"{% endif %}
-              class="relative h-[72px] inline-flex items-center px-2 lg:px-2.5 xl:px-3.5 text-sm font-sans font-medium whitespace-nowrap transition-colors {% if request and '/orders/track/' in request.path or request and '/orders/tracking/' in request.path or request and '/orders/history/' in request.path %}text-db-crust-dark{% else %}text-db-text hover:text-db-crust-dark{% endif %}"
+              class="relative h-[72px] inline-flex items-center px-1.5 lg:px-2 xl:px-3 text-[13px] lg:text-sm font-sans font-medium whitespace-nowrap transition-colors {% if request and '/orders/track/' in request.path or request and '/orders/tracking/' in request.path or request and '/orders/history/' in request.path %}text-db-crust-dark{% else %}text-db-text hover:text-db-crust-dark{% endif %}"
             >
               <span>Відстежити</span>
-              <span class="absolute left-2 right-2 lg:left-2.5 lg:right-2.5 xl:left-3.5 xl:right-3.5 bottom-0 h-[2px] rounded-full bg-db-crust transition-opacity duration-200 {% if request and '/orders/track/' in request.path or request and '/orders/tracking/' in request.path or request and '/orders/history/' in request.path %}opacity-100{% else %}opacity-0{% endif %}" aria-hidden="true"></span>
+              <span class="absolute left-1.5 right-1.5 lg:left-2 lg:right-2 xl:left-3 xl:right-3 bottom-0 h-[2px] rounded-full bg-db-crust transition-opacity duration-200 {% if request and '/orders/track/' in request.path or request and '/orders/tracking/' in request.path or request and '/orders/history/' in request.path %}opacity-100{% else %}opacity-0{% endif %}" aria-hidden="true"></span>
             </a>
           {% endif %}
         </div>
 
-        <div class="flex items-center gap-1.5 xl:gap-2 shrink-0">
+        <div class="flex items-center gap-1 lg:gap-1.5 shrink-0">
           <button
             type="button"
-            @click.stop="openSearch()"
+            @click.stop="searchOpen ? (searchOpen = false) : openSearch()"
             :aria-expanded="searchOpen.toString()"
             aria-controls="header-search-panel"
-            class="w-10 h-10 rounded-lg border border-db-linen bg-white text-db-muted hover:text-db-text hover:border-db-noir/30 inline-flex items-center justify-center transition-colors cursor-pointer shrink-0"
+            class="w-9 h-9 lg:w-10 lg:h-10 rounded-lg border border-db-linen bg-white text-db-muted hover:text-db-text hover:border-db-noir/30 inline-flex items-center justify-center transition-colors cursor-pointer shrink-0"
             title="Пошук страв"
             aria-label="Пошук страв"
           >
@@ -281,7 +289,7 @@
           {% if is_support_operator %}
             <a
               href="{% url 'support:desk_index' %}"
-              class="h-10 px-2.5 xl:px-3 rounded-lg border {% if request and '/support/desk/' in request.path and '/support/desk/logs/' not in request.path %}border-db-crust bg-db-boucle text-db-crust-dark{% else %}border-db-linen bg-white text-db-text hover:border-db-noir/30{% endif %} inline-flex items-center gap-2 text-sm font-sans font-medium transition-colors shrink-0"
+              class="h-9 px-2 lg:h-10 lg:px-2.5 xl:px-3 rounded-lg border {% if request and '/support/desk/' in request.path and '/support/desk/logs/' not in request.path %}border-db-crust bg-db-boucle text-db-crust-dark{% else %}border-db-linen bg-white text-db-text hover:border-db-noir/30{% endif %} inline-flex items-center gap-1.5 xl:gap-2 text-sm font-sans font-medium whitespace-nowrap transition-colors shrink-0"
               title="Пульт підтримки"
               aria-label="Пульт підтримки"
             >
@@ -297,7 +305,7 @@
             </a>
             <a
               href="{% url 'support:desk_logs' %}"
-              class="h-10 px-2.5 xl:px-3 rounded-lg border {% if request and '/support/desk/logs/' in request.path %}border-db-crust bg-db-boucle text-db-crust-dark{% else %}border-db-linen bg-white text-db-text hover:border-db-noir/30{% endif %} inline-flex items-center gap-2 text-sm font-sans font-medium transition-colors shrink-0"
+              class="h-9 px-2 lg:h-10 lg:px-2.5 xl:px-3 rounded-lg border {% if request and '/support/desk/logs/' in request.path %}border-db-crust bg-db-boucle text-db-crust-dark{% else %}border-db-linen bg-white text-db-text hover:border-db-noir/30{% endif %} inline-flex items-center gap-1.5 xl:gap-2 text-sm font-sans font-medium whitespace-nowrap transition-colors shrink-0"
               title="Логи та дії"
               aria-label="Логи та дії"
             >
@@ -315,10 +323,10 @@
             <div class="relative shrink-0" @click.away="accountOpen = false">
               <button
                 type="button"
-                @click="accountOpen = !accountOpen"
+                @click="menuOpen = false; searchOpen = false; accountOpen = !accountOpen"
                 :aria-expanded="accountOpen.toString()"
                 aria-controls="header-account-dropdown"
-                class="h-10 px-2.5 xl:px-3 rounded-lg border border-db-linen bg-white text-db-text hover:border-db-noir/30 inline-flex items-center gap-1.5 text-sm font-sans font-medium transition-colors cursor-pointer"
+                class="h-9 px-2 lg:h-10 lg:px-2.5 xl:px-3 rounded-lg border border-db-linen bg-white text-db-text hover:border-db-noir/30 inline-flex items-center gap-1 lg:gap-1.5 text-sm font-sans font-medium whitespace-nowrap transition-colors cursor-pointer"
                 title="Особистий кабінет"
                 aria-label="Особистий кабінет"
               >
@@ -326,7 +334,7 @@
                   <path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"></path>
                   <circle cx="12" cy="7" r="4"></circle>
                 </svg>
-                <span class="hidden {% if is_support_operator %}xl:inline{% else %}lg:inline{% endif %}">Кабінет</span>
+                <span class="hidden {% if is_support_operator %} 2xl:inline {% else %} lg:inline {% endif %}">Кабінет</span>
                 <span class="w-1.5 h-1.5 rounded-full bg-emerald-600 shrink-0" aria-hidden="true"></span>
                 <svg class="w-3.5 h-3.5 text-db-subtle shrink-0 transition-transform duration-150" :class="accountOpen ? 'rotate-180' : ''" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                   <polyline points="6 9 12 15 18 9"></polyline>
@@ -409,7 +417,7 @@
           {% else %}
             <a
               href="{% url 'accounts:login' %}"
-              class="h-10 px-3 xl:px-3.5 rounded-lg border border-db-linen bg-white text-db-text hover:border-db-noir/30 inline-flex items-center gap-2 text-sm font-sans font-medium transition-colors shrink-0"
+              class="h-9 px-2.5 lg:h-10 lg:px-3 xl:px-3.5 rounded-lg border border-db-linen bg-white text-db-text hover:border-db-noir/30 inline-flex items-center gap-1.5 lg:gap-2 text-[13px] lg:text-sm font-sans font-medium whitespace-nowrap transition-colors shrink-0"
               title="Увійти"
               aria-label="Увійти"
             >
@@ -425,7 +433,7 @@
           <button
             type="button"
             @click="$dispatch('open-cart-drawer')"
-            class="h-10 px-3 xl:px-3.5 rounded-lg bg-db-noir text-white hover:bg-db-ink inline-flex items-center gap-2 text-sm font-sans font-medium transition-colors cursor-pointer shrink-0"
+            class="h-9 px-2.5 lg:h-10 lg:px-3 xl:px-3.5 rounded-lg bg-db-noir text-white hover:bg-db-ink inline-flex items-center gap-1.5 lg:gap-2 text-sm font-sans font-medium whitespace-nowrap transition-colors cursor-pointer shrink-0"
             title="Кошик"
             aria-label="Кошик"
           >
@@ -436,7 +444,7 @@
             </svg>
             <span class="hidden lg:inline">Кошик</span>
             {% if cart_items_count and cart_items_count > 0 %}
-              <span id="cart-total-header" class="hidden xl:inline font-mono tabular-nums text-xs text-white/80">{{ total_amount|format_price }}</span>
+              <span id="cart-total-header" class="hidden xl:inline font-mono tabular-nums text-xs text-white/80 whitespace-nowrap">{{ total_amount|format_price }}</span>
             {% else %}
               <span id="cart-total-header" class="hidden"></span>
             {% endif %}
@@ -458,7 +466,7 @@
         <div class="flex items-center gap-1.5 shrink-0">
           <button
             type="button"
-            @click.stop="openSearch()"
+            @click.stop="searchOpen ? (searchOpen = false) : openSearch()"
             :aria-expanded="searchOpen.toString()"
             aria-controls="header-search-panel"
             class="min-w-[44px] min-h-[44px] rounded-lg border border-db-linen bg-white text-db-text hover:bg-db-boucle inline-flex items-center justify-center transition-colors cursor-pointer"
@@ -492,7 +500,7 @@
 
           <button
             type="button"
-            @click.stop="mobileOpen = !mobileOpen"
+            @click.stop="searchOpen = false; mobileOpen = !mobileOpen"
             :aria-expanded="mobileOpen.toString()"
             aria-controls="mobile-nav-drawer"
             class="min-w-[44px] min-h-[44px] rounded-lg border border-db-linen bg-white text-db-text hover:bg-db-boucle inline-flex items-center justify-center transition-colors cursor-pointer"
@@ -535,12 +543,12 @@
 
           <nav aria-label="Мобільна навігація" class="divide-y divide-db-linen/70 text-sm font-sans">
             <div>
-              <div class="flex items-center justify-between {% if request and '/menu/' in request.path and '/menu/promotions/' not in request.path and request.GET.category != 'promotions' %}bg-db-boucle/50{% endif %}">
+              <div class="flex items-center justify-between {% if request and request.path|slice:":6" == '/menu/' and request.path != '/menu/promotions/' and request.path != '/menu/' or request and request.path == '/menu/' and request.GET.category != 'promotions' %}bg-db-boucle/50{% endif %}">
                 <a
                   href="{% url 'menu:catalog' %}"
                   @click="mobileOpen = false"
-                  {% if request and '/menu/' in request.path and '/menu/promotions/' not in request.path and request.GET.category != 'promotions' %}aria-current="page"{% endif %}
-                  class="flex-1 flex items-center min-h-[44px] px-4 py-2.5 font-medium {% if request and '/menu/' in request.path and '/menu/promotions/' not in request.path and request.GET.category != 'promotions' %}text-db-crust-dark{% else %}text-db-text hover:bg-db-paper{% endif %} transition-colors"
+                  {% if request and request.path|slice:":6" == '/menu/' and request.path != '/menu/promotions/' and request.path != '/menu/' or request and request.path == '/menu/' and request.GET.category != 'promotions' %}aria-current="page"{% endif %}
+                  class="flex-1 flex items-center min-h-[44px] px-4 py-2.5 font-medium {% if request and request.path|slice:":6" == '/menu/' and request.path != '/menu/promotions/' and request.path != '/menu/' or request and request.path == '/menu/' and request.GET.category != 'promotions' %}text-db-crust-dark{% else %}text-db-text hover:bg-db-paper{% endif %} transition-colors"
                 >
                   <span>Меню</span>
                 </a>
@@ -565,7 +573,7 @@
                     <a
                       href="{{ cat.url }}"
                       @click="mobileOpen = false"
-                      class="flex items-center justify-between min-h-[44px] pl-6 pr-4 py-2 text-sm {% if request and request.path == cat.url %}text-db-crust-dark font-medium{% else %}text-db-muted hover:text-db-text{% endif %} transition-colors"
+                      class="flex items-center justify-between min-h-[44px] pl-6 pr-4 py-2 text-sm {% if request and request.path == cat.url or request and request.path == '/menu/' and request.GET.category == cat.slug %}text-db-crust-dark font-medium{% else %}text-db-muted hover:text-db-text{% endif %} transition-colors"
                     >
                       <span class="truncate">{{ cat.name }}</span>
                       <span class="font-mono tabular-nums text-xs text-db-subtle shrink-0">{{ cat.dish_count }}</span>
@@ -578,8 +586,8 @@
             <a
               href="/menu/promotions/"
               @click="mobileOpen = false"
-              {% if request and '/menu/promotions/' in request.path or request and request.GET.category == 'promotions' %}aria-current="page"{% endif %}
-              class="flex items-center justify-between min-h-[44px] px-4 py-2.5 font-medium {% if request and '/menu/promotions/' in request.path or request and request.GET.category == 'promotions' %}text-db-crust-dark bg-db-boucle/50{% else %}text-db-text hover:bg-db-paper{% endif %} transition-colors"
+              {% if request and request.path == '/menu/promotions/' or request and request.path == '/menu/' and request.GET.category == 'promotions' %}aria-current="page"{% endif %}
+              class="flex items-center justify-between min-h-[44px] px-4 py-2.5 font-medium {% if request and request.path == '/menu/promotions/' or request and request.path == '/menu/' and request.GET.category == 'promotions' %}text-db-crust-dark bg-db-boucle/50{% else %}text-db-text hover:bg-db-paper{% endif %} transition-colors"
             >
               <span>Акції</span>
               {% if nav_active_promotions_count and nav_active_promotions_count > 0 %}
@@ -900,10 +908,12 @@
       document.addEventListener('keydown', function(e) {
         if (!e.shiftKey || e.ctrlKey || e.metaKey || e.altKey) return;
         if (e.key !== 'G' && e.key !== 'g' && e.code !== 'KeyG') return;
-        var active = document.activeElement;
-        if (active) {
-          var tag = (active.tagName || '').toUpperCase();
-          if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || active.isContentEditable) {
+        var nodes = [document.activeElement, e.target];
+        for (var i = 0; i < nodes.length; i++) {
+          var node = nodes[i];
+          if (!node) continue;
+          var tag = (node.tagName || '').toUpperCase();
+          if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || node.isContentEditable) {
             return;
           }
         }

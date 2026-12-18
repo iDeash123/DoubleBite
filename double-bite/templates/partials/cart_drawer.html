@@ -231,7 +231,7 @@
         </div>
       {% endif %}
 
-      {% if request.META.HTTP_HX_REQUEST or request.headers.hx_request %}
+      {% if render_cart_oob %}
       <span id="cart-drawer-count" hx-swap-oob="true" class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-mono db-tabular font-medium bg-db-boucle text-db-muted border border-db-linen shrink-0">
         {{ total_quantity|default:0 }} од.
       </span>
@@ -242,7 +242,7 @@
         {{ total_quantity|default:0 }}
       </span>
       {% if total_quantity and total_quantity > 0 %}
-      <span id="cart-total-header" hx-swap-oob="true" class="hidden xl:inline font-mono tabular-nums text-xs text-white/80">{{ total_amount|format_price }}</span>
+      <span id="cart-total-header" hx-swap-oob="true" class="hidden xl:inline font-mono tabular-nums text-xs text-white/80 whitespace-nowrap">{{ total_amount|format_price }}</span>
       {% else %}
       <span id="cart-total-header" hx-swap-oob="true" class="hidden"></span>
       {% endif %}

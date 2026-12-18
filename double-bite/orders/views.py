@@ -148,6 +148,7 @@ def _redirect_to_recent_order(request: HttpRequest, recent_order: Order) -> Http
 def cart_view(request: HttpRequest) -> HttpResponse:
     context = _build_cart_context(request, include_min_diff=True)
     if request.headers.get('HX-Request') and not request.headers.get('HX-History-Restore-Request'):
+        context['render_cart_oob'] = True
         return render_partial_or_full(request, 'orders/cart.html#cart-content', context)
     return render_partial_or_full(request, 'orders/cart.html', context)
 
@@ -155,6 +156,7 @@ def cart_view(request: HttpRequest) -> HttpResponse:
 def cart_drawer_view(request: HttpRequest) -> HttpResponse:
     context = _build_cart_context(request, include_min_diff=False)
     if request.headers.get('HX-Request') and not request.headers.get('HX-History-Restore-Request'):
+        context['render_cart_oob'] = True
         return render_partial_or_full(
             request,
             'partials/cart_drawer.html#cart-drawer-content',

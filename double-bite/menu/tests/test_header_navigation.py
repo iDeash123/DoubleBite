@@ -244,6 +244,35 @@ class HeaderAndFooterNavigationTest(TestCase):
         self.assertIn('/menu/promotions/', promo_qs_current)
         self.assertNotIn('/menu/', promo_qs_current)
 
+        delivery_promo_qs_resp = self.client.get('/delivery/?category=promotions')
+        delivery_promo_qs_anchors = _extract_anchors(
+            _extract_block(delivery_promo_qs_resp.content.decode('utf-8'), _HEADER_RE)
+        )
+        delivery_promo_qs_current = [
+            a['href'] for a in delivery_promo_qs_anchors if a['aria-current'] == 'page'
+        ]
+        self.assertIn('/delivery/', delivery_promo_qs_current)
+        self.assertNotIn('/menu/promotions/', delivery_promo_qs_current)
+        self.assertNotIn('/menu/', delivery_promo_qs_current)
+
+        cat_promo_qs_resp = self.client.get('/menu/pizza/?category=promotions')
+        cat_promo_qs_anchors = _extract_anchors(
+            _extract_block(cat_promo_qs_resp.content.decode('utf-8'), _HEADER_RE)
+        )
+        cat_promo_qs_current = [
+            a['href'] for a in cat_promo_qs_anchors if a['aria-current'] == 'page'
+        ]
+        self.assertIn('/menu/', cat_promo_qs_current)
+        self.assertNotIn('/menu/promotions/', cat_promo_qs_current)
+
+        cat_qs_resp = self.client.get('/menu/?category=pizza')
+        cat_qs_header = _extract_block(cat_qs_resp.content.decode('utf-8'), _HEADER_RE)
+        dropdown_match = re.search(
+            r'id="header-menu-dropdown"[\s\S]*?Усі страви каталогу', cat_qs_header
+        )
+        self.assertIsNotNone(dropdown_match)
+        self.assertIn('bg-db-boucle text-db-crust-dark font-medium', dropdown_match.group(0))
+
         delivery_resp = self.client.get(reverse('delivery'))
         delivery_anchors = _extract_anchors(
             _extract_block(delivery_resp.content.decode('utf-8'), _HEADER_RE)
@@ -404,7 +433,27 @@ class HeaderAndFooterNavigationTest(TestCase):
         filled_page = self.client.get(reverse('menu:catalog'))
         filled_header = _extract_block(filled_page.content.decode('utf-8'), _HEADER_RE)
         self.assertIn('id="cart-total-header"', filled_header)
+        self.assertIn('whitespace-nowrap', filled_header)
         self.assertIn('500 ₴', filled_header)
+
+        history_restore_resp = self.client.get(
+            reverse('orders:cart'),
+            HTTP_HX_REQUEST='true',
+            HTTP_HX_HISTORY_RESTORE_REQUEST='true',
+        )
+        self.assertEqual(history_restore_resp.status_code, 200)
+        history_html = history_restore_resp.content.decode('utf-8')
+        self.assertEqual(history_html.count('id="cart-total-header"'), 1)
+        self.assertEqual(history_html.count('id="cart-badge"'), 1)
+        self.assertEqual(history_html.count('id="cart-drawer-count"'), 1)
+        self.assertNotIn('hx-swap-oob="true"', history_html)
+
+        delivery_hx_resp = self.client.get(reverse('delivery'), HTTP_HX_REQUEST='true')
+        self.assertEqual(delivery_hx_resp.status_code, 200)
+        delivery_hx_html = delivery_hx_resp.content.decode('utf-8')
+        self.assertEqual(delivery_hx_html.count('id="cart-total-header"'), 1)
+        self.assertEqual(delivery_hx_html.count('id="cart-drawer-count"'), 1)
+        self.assertNotIn('hx-swap-oob="true"', delivery_hx_html)
 
         guest_token = self.client.session.get('guest_token')
         cart = Cart.objects.get(guest_token=guest_token, user__isnull=True)
@@ -489,6 +538,10 @@ class HeaderAndFooterNavigationTest(TestCase):
         self.assertIn('hx-target="#header-search-results"', header_html)
         self.assertIn('hx-indicator="#header-search-spinner"', header_html)
         self.assertIn('aria-label="Пошук страв"', header_html)
+        self.assertIn('searchOpen ? (searchOpen = false) : openSearch()', header_html)
+        self.assertIn('searchOpen = false; mobileOpen = !mobileOpen', header_html)
+        self.assertIn('htmx:beforeSwap', html)
+        self.assertIn("detail.target.id === 'header-search-results'", html)
 
         self.assertIn('id="mobile-nav-drawer"', header_html)
         self.assertIn('id="mobile-menu-categories"', header_html)
