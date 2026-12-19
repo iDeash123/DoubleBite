@@ -575,3 +575,31 @@ class HeaderAndFooterNavigationTest(TestCase):
         self.assertIn('href="/orders/cart/"', footer_html)
         self.assertIn('href="/accounts/profile/"', footer_html)
         self.assertIn('href="/about/"', footer_html)
+
+    def test_mobile_header_touch_targets_search_panel_scroll_and_chat_toggle_stacking(self) -> None:
+        response = self.client.get(reverse('home'))
+        self.assertEqual(response.status_code, 200)
+        html = response.content.decode('utf-8')
+        header_html = _extract_block(html, _HEADER_RE)
+
+        mobile_bar_match = re.search(
+            r'<div class="flex md:hidden items-center justify-between h-16 gap-2 relative">'
+            r'[\s\S]*?<div\s+id="mobile-nav-drawer"',
+            header_html,
+        )
+        self.assertIsNotNone(mobile_bar_match)
+        mobile_logo_match = re.search(r'<a\s+href="/"[^>]*>', mobile_bar_match.group(0))
+        self.assertIsNotNone(mobile_logo_match)
+        self.assertIn('min-h-[44px]', mobile_logo_match.group(0))
+
+        search_panel_match = re.search(r'<div\s+id="header-search-panel"[\s\S]*?>', header_html)
+        self.assertIsNotNone(search_panel_match)
+        search_panel_tag = search_panel_match.group(0)
+        self.assertIn('overflow-y-auto', search_panel_tag)
+        self.assertIn('max-h-[calc(100vh-5rem)]', search_panel_tag)
+
+        chat_toggle_match = re.search(r'<button\s+id="ai-chat-toggle-btn"[\s\S]*?>', html)
+        self.assertIsNotNone(chat_toggle_match)
+        chat_toggle_tag = chat_toggle_match.group(0)
+        self.assertIn('z-30', chat_toggle_tag)
+        self.assertNotIn('z-40', chat_toggle_tag)

@@ -456,7 +456,7 @@
       </nav>
 
       <div class="flex md:hidden items-center justify-between h-16 gap-2 relative">
-        <a href="/" class="flex items-center gap-1.5 min-w-0 shrink rounded-lg py-1">
+        <a href="/" class="flex items-center gap-1.5 min-h-[44px] min-w-0 shrink rounded-lg py-1">
           <svg class="w-[18px] h-[18px] text-db-crust-dark shrink-0" viewBox="0 0 20 20" fill="currentColor" aria-hidden="true">
             <path d="M18.28 13.53 A9 9 0 1 1 13.38 1.66 A4.2 4.2 0 0 0 17.72 7.57 A3.4 3.4 0 0 0 18.28 13.53 Z"/>
           </svg>
@@ -710,7 +710,7 @@
       x-transition:leave-start="opacity-100 translate-y-0"
       x-transition:leave-end="opacity-0 -translate-y-1"
       @click.away="searchOpen = false"
-      class="absolute left-0 right-0 top-full bg-white border-b border-db-linen shadow-2xl z-50"
+      class="absolute left-0 right-0 top-full bg-white border-b border-db-linen shadow-2xl overflow-y-auto max-h-[calc(100vh-5rem)] z-50"
     >
       <div class="max-w-[720px] mx-auto px-4 py-4 space-y-3">
         <form method="get" action="{% url 'menu:catalog' %}" class="flex items-center gap-2">
