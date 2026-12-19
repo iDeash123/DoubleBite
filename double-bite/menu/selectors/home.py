@@ -22,9 +22,17 @@ from django.utils import timezone
 from menu.models import Category, Dish
 from menu.templatetags.menu_extras import format_price
 
+from .promotions import get_active_promotions, serialize_catalog_promotions
 from .showcase_data import DEFAULT_COLLECTIONS_DATA, DEFAULT_HERO_DISHES
 
 logger = logging.getLogger('menu')
+
+HOME_AI_PROMPTS: tuple[str, ...] = (
+    'Підбери вечерю на двох до 800 ₴',
+    'Що є вегетаріанського або без глютену?',
+    'Порадь сет ролів або піцу на компанію',
+    'Які зараз діють акції та знижки?',
+)
 
 _DELIVERY_DISTRICTS_TEMPLATE: tuple[dict[str, str], ...] = (
     {
@@ -148,6 +156,50 @@ def _match_collection_dishes(collections_data: list[dict[str, Any]], db_dishes: 
                 item['image'] = real_d.image.url
 
 
+def _format_dish_count_uk(count: int) -> str:
+    n = max(0, int(count))
+    mod100 = n % 100
+    mod10 = n % 10
+    if 11 <= mod100 <= 14:
+        word = 'страв'
+    elif mod10 == 1:
+        word = 'страва'
+    elif 2 <= mod10 <= 4:
+        word = 'страви'
+    else:
+        word = 'страв'
+    return f'{n} {word}'
+
+
+def _select_round_robin_dishes(
+    categories: list[Category],
+    dishes_by_category: dict[int, list[Dish]],
+    *,
+    limit: int = 8,
+) -> list[Dish]:
+    if limit <= 0:
+        return []
+    buckets: list[list[Dish]] = [
+        dishes_by_category[cat.id]
+        for cat in categories
+        if dishes_by_category.get(cat.id)
+    ]
+    selected: list[Dish] = []
+    round_idx = 0
+    while len(selected) < limit and buckets:
+        next_buckets: list[list[Dish]] = []
+        for bucket in buckets:
+            if len(selected) >= limit:
+                break
+            if round_idx < len(bucket):
+                selected.append(bucket[round_idx])
+                if round_idx + 1 < len(bucket):
+                    next_buckets.append(bucket)
+        buckets = next_buckets
+        round_idx += 1
+    return selected
+
+
 def get_home_page_context(
     total_amount: Decimal | None = None,
     *,
@@ -168,16 +220,53 @@ def get_home_page_context(
     ]
     featured_dishes: list[Dish] = []
     categories: list[Category] = []
+    home_categories: list[dict[str, Any]] = []
+    home_promotions: list[dict[str, Any]] = []
+    home_featured_dishes: list[Dish] = []
     try:
         db_dishes = list(
-            Dish.objects.filter(is_available=True, category__is_active=True).select_related('category')
+            Dish.objects.filter(is_available=True, category__is_active=True)
+            .select_related('category')
+            .prefetch_related('options')
+            .defer('embedding')
         )
+        categories = list(Category.objects.filter(is_active=True).order_by('display_order', 'name'))
+
+        dishes_by_category: dict[int, list[Dish]] = {}
+        for dish in db_dishes:
+            dishes_by_category.setdefault(dish.category_id, []).append(dish)
+
         if db_dishes:
             featured_dishes = db_dishes[:8]
             _match_hero_dishes(hero_dishes, db_dishes)
             _match_collection_dishes(collections_data, db_dishes)
+            home_featured_dishes = _select_round_robin_dishes(
+                categories,
+                dishes_by_category,
+                limit=8,
+            )
 
-        categories = list(Category.objects.filter(is_active=True).order_by('display_order', 'name'))
+        for cat in categories:
+            cat_dishes = dishes_by_category.get(cat.id, [])
+            preview_image = ''
+            for dish in cat_dishes:
+                if dish.image:
+                    img_url = dish.image.url
+                    if img_url:
+                        preview_image = img_url
+                        break
+            dish_count = len(cat_dishes)
+            home_categories.append({
+                'id': cat.id,
+                'name': cat.name,
+                'slug': cat.slug,
+                'url': f'/menu/{cat.slug}/',
+                'dish_count': dish_count,
+                'dish_count_label': _format_dish_count_uk(dish_count),
+                'preview_image': preview_image,
+            })
+
+        home_promotions = serialize_catalog_promotions(get_active_promotions())
     except (SynchronousOnlyOperation, DatabaseError) as exc:
         logger.warning('Failed to load showcase data from database: %s', exc)
 
@@ -192,6 +281,11 @@ def get_home_page_context(
         'featured_dishes': featured_dishes,
         'categories': categories,
         'kitchen_is_open': kitchen_is_open,
+        'kitchen_status': kitchen_status,
+        'home_categories': home_categories,
+        'home_promotions': home_promotions,
+        'home_featured_dishes': home_featured_dishes,
+        'home_ai_prompts': list(HOME_AI_PROMPTS),
     }
 
     if include_delivery_progress:

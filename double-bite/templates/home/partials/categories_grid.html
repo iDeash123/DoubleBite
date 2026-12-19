@@ -1,0 +1,57 @@
+<section class="py-10 sm:py-14 bg-db-paper border-b border-db-linen" aria-labelledby="home-categories-heading">
+  <div class="max-w-[1440px] mx-auto px-4 sm:px-8">
+    <div class="flex flex-wrap items-end justify-between gap-4">
+      <div>
+        <span class="font-mono text-[11px] uppercase tracking-wider text-db-crust-dark block mb-1.5">
+          Категорії кухні
+        </span>
+        <h2 id="home-categories-heading" class="font-display text-2xl sm:text-3xl font-medium text-db-text tracking-tight">
+          Меню за категоріями
+        </h2>
+      </div>
+      <a
+        href="{% url 'menu:catalog' %}"
+        class="inline-flex items-center gap-1.5 min-h-[44px] text-sm font-sans font-medium text-db-crust-dark hover:text-db-noir transition-colors whitespace-nowrap"
+      >
+        <span>Усе меню</span>
+        <span aria-hidden="true">→</span>
+      </a>
+    </div>
+
+    {% if home_categories %}
+      <div class="mt-6 sm:mt-8 grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-7 gap-3 sm:gap-4">
+        {% for cat in home_categories %}
+          <a
+            href="{{ cat.url }}"
+            class="group bg-white border border-db-linen rounded-xl overflow-hidden flex flex-col hover:border-db-noir/35 hover:shadow-md transition-[border-color,box-shadow] duration-200"
+          >
+            <div class="aspect-[4/3] bg-db-boucle overflow-hidden relative">
+              {% if cat.preview_image %}
+                <img
+                  src="{{ cat.preview_image }}"
+                  alt="{{ cat.name }}"
+                  loading="lazy"
+                  decoding="async"
+                  class="w-full h-full object-cover group-hover:scale-105 transition-transform duration-500 motion-reduce:transform-none"
+                >
+              {% else %}
+                <div class="w-full h-full flex flex-col items-center justify-center bg-db-boucle text-db-subtle">
+                  <span class="font-display text-lg font-semibold text-db-crust-dark">{{ cat.name|slice:":1" }}</span>
+                  <span class="font-mono text-[10px] uppercase tracking-wider text-db-subtle mt-1">Double Bite</span>
+                </div>
+              {% endif %}
+            </div>
+            <div class="p-3 sm:p-3.5 flex flex-col justify-between gap-1 flex-1">
+              <span class="font-display text-sm font-medium text-db-text group-hover:text-db-crust-dark transition-colors leading-snug">
+                {{ cat.name }}
+              </span>
+              <span class="font-mono text-[11px] db-tabular text-db-subtle">
+                {{ cat.dish_count_label }}
+              </span>
+            </div>
+          </a>
+        {% endfor %}
+      </div>
+    {% endif %}
+  </div>
+</section>

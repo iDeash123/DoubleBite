@@ -1,0 +1,38 @@
+<section class="py-12 sm:py-16 bg-db-paper border-b border-db-linen" aria-labelledby="home-featured-heading">
+  <div class="max-w-[1440px] mx-auto px-4 sm:px-8">
+    <div class="flex flex-wrap items-end justify-between gap-4">
+      <div>
+        <span class="font-mono text-[11px] uppercase tracking-wider text-db-crust-dark block mb-1.5">
+          Авторська кухня · Свіжі страви
+        </span>
+        <h2 id="home-featured-heading" class="font-display text-2xl sm:text-3xl font-medium text-db-text tracking-tight">
+          Обрані страви з меню
+        </h2>
+      </div>
+      <a
+        href="{% url 'menu:catalog' %}"
+        class="inline-flex items-center gap-1.5 min-h-[44px] text-sm font-sans font-medium text-db-crust-dark hover:text-db-noir transition-colors whitespace-nowrap"
+      >
+        <span>Дивитися весь каталог</span>
+        <span aria-hidden="true">→</span>
+      </a>
+    </div>
+
+    {% if home_featured_dishes %}
+      <div class="mt-6 sm:mt-8 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-6">
+        {% for dish in home_featured_dishes %}
+          {% include "menu/_dish_card.html" %}
+        {% endfor %}
+      </div>
+    {% else %}
+      <div class="mt-6 rounded-2xl border border-dashed border-db-linen bg-white p-8 text-center">
+        <p class="font-sans text-sm text-db-muted mb-4">
+          Ознайомтеся з повним меню у нашому каталозі.
+        </p>
+        <a href="{% url 'menu:catalog' %}" class="db-btn-primary">
+          Відкрити каталог
+        </a>
+      </div>
+    {% endif %}
+  </div>
+</section>

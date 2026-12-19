@@ -27,6 +27,7 @@ from .catalog import (
     suggest_dishes,
 )
 from .home import (
+    HOME_AI_PROMPTS,
     _match_collection_dishes,
     _match_hero_dishes,
     get_delivery_page_context,
@@ -52,6 +53,7 @@ from .showcase_data import (
 __all__ = [
     'DEFAULT_COLLECTIONS_DATA',
     'DEFAULT_HERO_DISHES',
+    'HOME_AI_PROMPTS',
     'PROMOTIONS_CATEGORY_SLUG',
     'SORT_OPTIONS',
     'ParsedDishQueryConstraints',
