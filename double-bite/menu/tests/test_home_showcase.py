@@ -2,6 +2,7 @@ import json
 import os
 from datetime import datetime
 from decimal import Decimal
+from html.parser import HTMLParser
 from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
@@ -24,6 +25,49 @@ from menu.selectors import (
 from menu.views import HomeView
 
 User = get_user_model()
+
+
+class _AlpineDirectiveScopeParser(HTMLParser):
+    VOID_TAGS = frozenset({
+        'area',
+        'base',
+        'br',
+        'col',
+        'embed',
+        'hr',
+        'img',
+        'input',
+        'link',
+        'meta',
+        'param',
+        'source',
+        'track',
+        'wbr',
+    })
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._stack: list[tuple[str, bool]] = []
+        self.orphan_directives: list[tuple[int, str, list[str]]] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        attr_names = {name for name, _ in attrs}
+        in_scope = 'x-data' in attr_names or any(scoped for _, scoped in self._stack)
+        directives = [
+            name
+            for name, _ in attrs
+            if name.startswith(('x-', '@', ':')) and name != 'x-data'
+        ]
+        if directives and not in_scope:
+            self.orphan_directives.append((self.getpos()[0], tag, directives))
+        if tag not in self.VOID_TAGS:
+            self._stack.append((tag, in_scope))
+
+    def handle_endtag(self, tag: str) -> None:
+        while self._stack:
+            popped_tag, _ = self._stack.pop()
+            if popped_tag == tag:
+                break
 
 
 class HomeShowcaseTest(TestCase):
@@ -613,3 +657,111 @@ class HomeShowcaseTest(TestCase):
 
         for legacy_marker in ('#collections', '#delivery', '#about', '+68.4°C', '68.4'):
             self.assertNotIn(legacy_marker, content)
+
+    def test_all_alpine_directives_on_home_and_catalog_are_inside_x_data_scope(self):
+        DishOption.objects.create(
+            dish=self.dish,
+            name='Трюфельний соус',
+            price_delta=Decimal('45.00'),
+        )
+        promo = Promotion.objects.create(
+            title='Акція на бургери',
+            slug='alpine-scope-promo',
+            promo_type=PromoType.PERCENT,
+            discount_value=Decimal('15.00'),
+            is_active=True,
+        )
+        promo.applicable_categories.add(self.category)
+
+        for route_name in ('home', 'menu:catalog'):
+            response = self.client.get(reverse(route_name))
+            self.assertEqual(response.status_code, 200)
+            parser = _AlpineDirectiveScopeParser()
+            parser.feed(response.content.decode('utf-8'))
+            self.assertEqual(
+                parser.orphan_directives,
+                [],
+                f'Found Alpine directives outside x-data on {route_name}: {parser.orphan_directives}',
+            )
+
+    def test_featured_dish_cards_on_home_use_lazy_images_without_competing_with_hero(self):
+        Dish.objects.filter(pk=self.dish.pk).update(
+            image='/static/images/showcase/photo-1568901346375-23c9450c58cd.webp',
+        )
+        home_resp = self.client.get(reverse('home'))
+        self.assertEqual(home_resp.status_code, 200)
+        home_html = home_resp.content.decode('utf-8')
+        featured_idx = home_html.index('id="home-featured-heading"')
+        featured_section_end = home_html.index('</section>', featured_idx)
+        featured_html = home_html[featured_idx:featured_section_end]
+        self.assertIn('loading="lazy"', featured_html)
+        self.assertNotIn('fetchpriority="high"', featured_html)
+
+        catalog_resp = self.client.get(reverse('menu:catalog'))
+        self.assertEqual(catalog_resp.status_code, 200)
+        catalog_html = catalog_resp.content.decode('utf-8')
+        self.assertIn('loading="eager" fetchpriority="high"', catalog_html)
+
+    def test_home_view_render_has_constant_queries_with_scaled_categories_dishes_and_promotions(self):
+        base_promo = Promotion.objects.create(
+            title='Базова акція',
+            slug='base-n1-promo',
+            promo_type=PromoType.PERCENT,
+            discount_value=Decimal('10.00'),
+            is_active=True,
+        )
+        base_promo.applicable_categories.add(self.category)
+        self.client.get(reverse('home'))
+
+        with CaptureQueriesContext(connection) as base_queries:
+            base_resp = self.client.get(reverse('home'))
+        self.assertEqual(base_resp.status_code, 200)
+        base_count = len(base_queries)
+
+        for cat_idx in range(6):
+            cat = Category.objects.create(
+                name=f'Вітрина {cat_idx}',
+                slug=f'view-n1-cat-{cat_idx}',
+                display_order=20 + cat_idx,
+                is_active=True,
+            )
+            for dish_idx in range(4):
+                dish = Dish.objects.create(
+                    category=cat,
+                    title=f'Вітрина страва {cat_idx}-{dish_idx}',
+                    slug=f'view-n1-dish-{cat_idx}-{dish_idx}',
+                    price=Decimal('215.00'),
+                    weight_grams=290,
+                    image='/static/images/showcase/photo-1546069901-ba9599a7e63c.webp',
+                    is_available=True,
+                )
+                DishOption.objects.create(
+                    dish=dish,
+                    name=f'Додаток {dish_idx}',
+                    price_delta=Decimal('35.00'),
+                )
+            if cat_idx < 3:
+                promo = Promotion.objects.create(
+                    title=f'Акція {cat_idx}',
+                    slug=f'view-n1-promo-{cat_idx}',
+                    promo_type=PromoType.FIXED_AMOUNT,
+                    discount_value=Decimal('50.00'),
+                    is_active=True,
+                )
+                promo.applicable_categories.add(cat)
+
+        self.client.get(reverse('home'))
+        with CaptureQueriesContext(connection) as scaled_queries:
+            scaled_resp = self.client.get(reverse('home'))
+        self.assertEqual(scaled_resp.status_code, 200)
+        self.assertEqual(len(scaled_queries), base_count)
+        self.assertEqual(len(scaled_resp.context['home_featured_dishes']), 8)
+        self.assertEqual(len(scaled_resp.context['home_categories']), 7)
+        self.assertEqual(len(scaled_resp.context['home_promotions']), 4)
+
+    def test_home_categories_grid_renders_fallback_when_no_active_categories(self):
+        Category.objects.all().update(is_active=False)
+        response = self.client.get(reverse('home'))
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.context['home_categories'], [])
+        self.assertContains(response, 'Категорії меню наразі оновлюються')

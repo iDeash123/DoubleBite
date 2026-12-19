@@ -1,4 +1,4 @@
-<section class="py-12 sm:py-16 bg-db-paper border-b border-db-linen" aria-labelledby="home-featured-heading">
+<section x-data class="py-12 sm:py-16 bg-db-paper border-b border-db-linen" aria-labelledby="home-featured-heading">
   <div class="max-w-[1440px] mx-auto px-4 sm:px-8">
     <div class="flex flex-wrap items-end justify-between gap-4">
       <div>
@@ -21,7 +21,7 @@
     {% if home_featured_dishes %}
       <div class="mt-6 sm:mt-8 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-6">
         {% for dish in home_featured_dishes %}
-          {% include "menu/_dish_card.html" %}
+          {% include "menu/_dish_card.html" with lazy_images=True %}
         {% endfor %}
       </div>
     {% else %}

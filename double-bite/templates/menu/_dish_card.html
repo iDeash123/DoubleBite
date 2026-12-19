@@ -8,7 +8,7 @@
           <img
             src="{{ img_url }}"
             alt="{{ dish.title }}"
-            {% if forloop.counter <= 4 %}loading="eager" fetchpriority="high"{% else %}loading="lazy"{% endif %}
+            {% if not lazy_images and forloop.counter <= 4 %}loading="eager" fetchpriority="high"{% else %}loading="lazy"{% endif %}
             decoding="async"
             class="w-full h-full object-cover group-hover:scale-105 transition-transform duration-500 motion-reduce:transform-none"
           >
