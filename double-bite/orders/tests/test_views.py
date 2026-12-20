@@ -53,6 +53,10 @@ class CartViewsTest(TestCase):
         self.assertEqual(response.status_code, 200)
         content = response.content.decode('utf-8')
         self.assertIn('id="cart-badge"', content)
+        self.assertIn('id="cart-badge-mobile"', content)
+        self.assertIn('id="cart-total-header"', content)
+        self.assertIn('hx-swap-oob="true"', content)
+        self.assertIn('500 ₴', content)
         self.assertIn('2', content)
         self.assertNotIn('<!DOCTYPE html>', content)
 
@@ -341,7 +345,9 @@ class CartViewsTest(TestCase):
         badge_url = reverse('orders:cart_badge')
         empty_resp = self.client.get(badge_url)
         self.assertEqual(empty_resp.status_code, 200)
-        self.assertIn('id="cart-badge"', empty_resp.content.decode('utf-8'))
+        empty_html = empty_resp.content.decode('utf-8')
+        self.assertIn('id="cart-badge"', empty_html)
+        self.assertIn('<span id="cart-total-header" hx-swap-oob="true" class="hidden"></span>', empty_html)
 
         self.client.post(
             reverse('orders:cart_add', kwargs={'dish_id': self.dish1.id}),
@@ -351,6 +357,8 @@ class CartViewsTest(TestCase):
         self.assertEqual(filled_resp.status_code, 200)
         content = filled_resp.content.decode('utf-8')
         self.assertIn('id="cart-badge"', content)
+        self.assertIn('id="cart-total-header"', content)
+        self.assertIn('500 ₴', content)
         self.assertIn('2', content)
 
     def test_order_list_view_paginates_15_per_page(self):

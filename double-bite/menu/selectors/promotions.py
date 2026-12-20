@@ -48,21 +48,33 @@ def format_promotion_badge(promo: Promotion) -> str:
 def serialize_catalog_promotions(promotions: Sequence[Promotion]) -> list[dict[str, Any]]:
     cards: list[dict[str, Any]] = []
     for promo in promotions:
-        cats = [c.name for c in promo.applicable_categories.all() if c.is_active]
-        dishes = [
-            d.title
+        cats_objs = [c for c in promo.applicable_categories.all() if c.is_active]
+        avail_dishes = [
+            d
             for d in promo.applicable_dishes.all()
             if d.is_available and d.category.is_active
         ]
-        if not cats and not dishes:
+        cats = [c.name for c in cats_objs]
+        if not cats and not avail_dishes:
             scope_label = 'На все меню'
         else:
             parts: list[str] = []
             if cats:
                 parts.append(', '.join(cats[:3]))
-            if dishes:
-                parts.append(f'Обрані страви ({len(dishes)})')
+            if avail_dishes:
+                parts.append(f'Обрані страви ({len(avail_dishes)})')
             scope_label = ' · '.join(parts)
+
+        if len(cats_objs) == 1 and not avail_dishes:
+            cta_url = f'/menu/{cats_objs[0].slug}/'
+            cta_label = f'Перейти до «{cats_objs[0].name}»'
+        elif len(avail_dishes) == 1 and not cats_objs:
+            cta_url = avail_dishes[0].get_absolute_url()
+            cta_label = 'Перейти до страви'
+        else:
+            cta_url = f'/menu/{PROMOTIONS_CATEGORY_SLUG}/'
+            cta_label = 'Дивитися акційні страви'
+
         cards.append({
             'id': promo.id,
             'title': promo.title,
@@ -76,6 +88,8 @@ def serialize_catalog_promotions(promotions: Sequence[Promotion]) -> list[dict[s
             ),
             'scope_label': scope_label,
             'ends_at': promo.ends_at,
+            'cta_url': cta_url,
+            'cta_label': cta_label,
         })
     return cards
 
@@ -98,7 +112,7 @@ def get_active_promotions(*, now: datetime | None = None) -> list[Promotion]:
             ),
             Prefetch(
                 'applicable_dishes',
-                queryset=Dish.objects.select_related('category').order_by('id'),
+                queryset=Dish.objects.select_related('category').defer('embedding').order_by('id'),
             ),
         )
         .order_by('id')

@@ -2,11 +2,14 @@ from decimal import Decimal, InvalidOperation
 from typing import Any
 
 from config.partials import render_partial_or_full
+from config.security import consume_rate_limit, get_client_ip, rate_limit_429_response
 from django.conf import settings
 from django.core.paginator import Paginator
 from django.http import Http404, HttpRequest, HttpResponse
 from django.shortcuts import render
 from django.templatetags.static import static
+from django.utils.cache import patch_vary_headers
+from django.views.decorators.http import require_GET
 from django.views.generic import TemplateView
 
 from .models import Dish
@@ -18,8 +21,10 @@ from .selectors import (
     get_active_category_by_slug,
     get_active_promotions,
     get_available_dish_by_slug,
+    get_delivery_page_context,
     get_home_page_context,
     serialize_catalog_promotions,
+    suggest_dishes,
 )
 
 DISHES_PER_PAGE = 12
@@ -32,6 +37,19 @@ class HomeView(TemplateView):
         context = super().get_context_data(**kwargs)
         context.update(get_home_page_context(include_delivery_progress=False))
         return context
+
+
+class DeliveryPageView(TemplateView):
+    template_name = 'pages/delivery.html'
+
+    def get_context_data(self, **kwargs: Any) -> dict[str, Any]:
+        context = super().get_context_data(**kwargs)
+        context.update(get_delivery_page_context())
+        return context
+
+
+class AboutPageView(TemplateView):
+    template_name = 'pages/about.html'
 
 
 def catalog_view(request: HttpRequest, category_slug: str | None = None) -> HttpResponse:
@@ -95,6 +113,11 @@ def catalog_view(request: HttpRequest, category_slug: str | None = None) -> Http
         prefetch_options=True,
     )
     categories = [] if is_htmx_partial else get_active_categories()
+    selected_category_obj = (
+        next((cat for cat in categories if cat.slug == category_slug), None)
+        if category_slug and not is_promotions_tab
+        else None
+    )
 
     paginator = Paginator(dishes_qs, DISHES_PER_PAGE)
     page_obj = paginator.get_page(page_number)
@@ -105,6 +128,7 @@ def catalog_view(request: HttpRequest, category_slug: str | None = None) -> Http
         'paginator': paginator,
         'categories': categories,
         'selected_category': category_slug,
+        'selected_category_obj': selected_category_obj,
         'is_promotions_tab': is_promotions_tab,
         'promotions_slug': PROMOTIONS_CATEGORY_SLUG,
         'active_promotions': (
@@ -122,6 +146,52 @@ def catalog_view(request: HttpRequest, category_slug: str | None = None) -> Http
     template_name = 'menu/catalog.html#dish-grid' if is_htmx_partial else 'menu/catalog.html'
     response = render_partial_or_full(request, template_name, context)
     response['Vary'] = 'HX-Request'
+    return response
+
+
+@require_GET
+def menu_suggest_view(request: HttpRequest) -> HttpResponse:
+    limited, retry_after = consume_rate_limit(
+        'menu_suggest_ip',
+        get_client_ip(request) or 'unknown',
+        limit=60,
+        period=60,
+    )
+    if limited:
+        response = rate_limit_429_response(
+            request,
+            retry_after,
+            'Забагато пошукових запитів. Будь ласка, зачекайте кілька секунд і спробуйте ще раз.',
+            template_name='menu/_search_suggest.html',
+            context={
+                'query': '',
+                'dishes': [],
+                'too_short': False,
+                'rate_limited': True,
+            },
+        )
+        response['Cache-Control'] = 'no-store'
+        patch_vary_headers(response, ('HX-Request',))
+        return response
+
+    query = (request.GET.get('q') or '').replace('\x00', '').strip()[:100].strip()
+    if len(query) < 2:
+        context: dict[str, Any] = {
+            'query': query,
+            'dishes': [],
+            'too_short': True,
+            'rate_limited': False,
+        }
+    else:
+        context = {
+            'query': query,
+            'dishes': suggest_dishes(query, limit=6),
+            'too_short': False,
+            'rate_limited': False,
+        }
+    response = render(request, 'menu/_search_suggest.html', context)
+    response['Cache-Control'] = 'no-store'
+    patch_vary_headers(response, ('HX-Request',))
     return response
 
 

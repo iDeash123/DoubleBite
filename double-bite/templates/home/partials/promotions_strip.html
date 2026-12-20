@@ -1,0 +1,73 @@
+{% if home_promotions %}
+<section class="py-10 sm:py-14 bg-db-boucle border-b border-db-linen" aria-labelledby="home-promotions-heading">
+  <div class="max-w-[1440px] mx-auto px-4 sm:px-8">
+    <div class="flex flex-wrap items-end justify-between gap-4">
+      <div>
+        <span class="font-mono text-[11px] uppercase tracking-wider text-db-crust-dark block mb-1.5">
+          Спеціальні пропозиції
+        </span>
+        <h2 id="home-promotions-heading" class="font-display text-2xl sm:text-3xl font-medium text-db-text tracking-tight">
+          Актуальні акції
+        </h2>
+      </div>
+      <a
+        href="/menu/promotions/"
+        class="inline-flex items-center gap-1.5 min-h-[44px] text-sm font-sans font-medium text-db-crust-dark hover:text-db-noir transition-colors whitespace-nowrap"
+      >
+        <span>Усі акції</span>
+        <span aria-hidden="true">→</span>
+      </a>
+    </div>
+
+    <div class="mt-6 sm:mt-8 grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4 sm:gap-5">
+      {% for promo in home_promotions %}
+        <article class="bg-white border border-db-linen rounded-2xl p-5 sm:p-6 shadow-sm flex flex-col justify-between gap-4">
+          <div class="space-y-2.5">
+            <div class="flex items-start justify-between gap-3">
+              <h3 class="font-display text-lg font-medium text-db-text leading-snug">
+                {{ promo.title }}
+              </h3>
+              <span class="px-2.5 py-1 rounded-full bg-db-noir text-white font-mono db-tabular text-xs font-semibold whitespace-nowrap shrink-0">
+                {{ promo.badge }}
+              </span>
+            </div>
+            {% if promo.description %}
+              <p class="font-sans text-sm text-db-muted leading-relaxed">
+                {{ promo.description }}
+              </p>
+            {% endif %}
+          </div>
+
+          <div class="space-y-3 pt-3 border-t border-db-linen">
+            <div class="flex flex-wrap items-center gap-2 text-[11px] font-sans text-db-subtle">
+              <span class="px-2 py-0.5 rounded-md bg-db-paper border border-db-linen text-db-text">
+                {{ promo.scope_label }}
+              </span>
+              {% if promo.min_order_label %}
+                <span class="px-2 py-0.5 rounded-md bg-db-paper border border-db-linen font-mono db-tabular">
+                  {{ promo.min_order_label }}
+                </span>
+              {% endif %}
+              {% if promo.ends_at %}
+                <span class="font-mono db-tabular">
+                  До {{ promo.ends_at|date:"d.m.Y" }}
+                </span>
+              {% endif %}
+            </div>
+
+            {% if promo.cta_url %}
+              <a
+                href="{{ promo.cta_url }}"
+                class="inline-flex items-center gap-1.5 min-h-[40px] text-sm font-sans font-medium text-db-crust-dark hover:text-db-noir transition-colors"
+              >
+                <span>{{ promo.cta_label|default:"Дивитися акційні страви" }}</span>
+                <span aria-hidden="true">→</span>
+              </a>
+            {% endif %}
+          </div>
+        </article>
+      {% endfor %}
+    </div>
+  </div>
+</section>
+{% endif %}

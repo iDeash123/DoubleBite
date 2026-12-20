@@ -3,16 +3,29 @@ from django.db.models import QuerySet
 from django.urls import reverse
 
 from .models import Category, Dish
+from .selectors.promotions import PROMOTIONS_CATEGORY_SLUG
+
+_STATIC_PRIORITIES: dict[str, float] = {
+    'home': 1.0,
+    'menu:catalog': 1.0,
+    'menu:promotions': 0.8,
+    'delivery': 0.8,
+    'about': 0.6,
+}
 
 
 class StaticViewSitemap(Sitemap):
-    priority = 1.0
     changefreq = 'daily'
 
     def items(self) -> list[str]:
-        return ['home', 'menu:catalog']
+        return ['home', 'menu:catalog', 'menu:promotions', 'delivery', 'about']
+
+    def priority(self, item: str) -> float:
+        return _STATIC_PRIORITIES.get(item, 0.8)
 
     def location(self, item: str) -> str:
+        if item == 'menu:promotions':
+            return reverse('menu:dish_detail', kwargs={'dish_slug': PROMOTIONS_CATEGORY_SLUG})
         return reverse(item)
 
 

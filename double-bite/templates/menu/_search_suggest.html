@@ -1,0 +1,80 @@
+{% load menu_extras %}
+{% if rate_limited %}
+  <div role="alert" class="px-4 py-4 text-sm font-sans text-amber-800 bg-amber-50 border border-amber-200 rounded-xl">
+    {{ rate_limit_message|default:"Забагато пошукових запитів. Будь ласка, зачекайте кілька секунд і спробуйте ще раз." }}
+  </div>
+{% elif too_short %}
+  <div role="status" class="px-4 py-4 text-sm font-sans text-db-muted">
+    Введіть щонайменше 2 символи для пошуку.
+  </div>
+{% elif dishes %}
+  <div class="bg-white rounded-xl overflow-hidden">
+    <ul aria-label="Результати швидкого пошуку" class="divide-y divide-db-linen">
+      {% for dish in dishes %}
+        <li>
+          {% with img_url=dish.image.url %}
+            <a
+              href="{{ dish.get_absolute_url }}"
+              @click="searchOpen = false"
+              class="flex items-center gap-3 px-4 py-2.5 min-h-[44px] hover:bg-db-paper transition-colors group"
+            >
+              <div class="w-11 h-11 rounded-lg overflow-hidden bg-db-boucle border border-db-linen shrink-0 flex items-center justify-center">
+                {% if dish.image and img_url %}
+                  <img
+                    src="{{ img_url }}"
+                    alt="{{ dish.title }}"
+                    width="44"
+                    height="44"
+                    loading="lazy"
+                    decoding="async"
+                    class="w-full h-full object-cover"
+                  >
+                {% else %}
+                  <svg class="w-5 h-5 text-db-subtle" fill="none" stroke="currentColor" stroke-width="1.5" viewBox="0 0 24 24" aria-hidden="true">
+                    <path stroke-linecap="round" stroke-linejoin="round" d="M12 6v6m0 0v6m0-6h6m-6 0H6"/>
+                  </svg>
+                {% endif %}
+              </div>
+              <div class="flex-1 min-w-0">
+                <p class="text-sm font-sans font-medium text-db-text group-hover:text-db-crust-dark truncate transition-colors">
+                  {{ dish.title }}
+                </p>
+                <p class="text-xs font-sans text-db-subtle truncate mt-0.5">
+                  {{ dish.category.name }}
+                </p>
+              </div>
+              <span class="text-sm font-mono font-semibold tabular-nums db-tabular text-db-text whitespace-nowrap shrink-0">
+                {{ dish.price|format_price }}
+              </span>
+            </a>
+          {% endwith %}
+        </li>
+      {% endfor %}
+    </ul>
+    <div class="border-t border-db-linen bg-db-paper px-4 py-2.5">
+      <a
+        href="{% url 'menu:catalog' %}?q={{ query|urlencode:'' }}"
+        @click="searchOpen = false"
+        class="inline-flex items-center justify-between gap-2 w-full text-sm font-sans font-medium text-db-crust-dark hover:text-db-text transition-colors"
+      >
+        <span class="truncate">Усі результати за запитом «{{ query }}»</span>
+        <span class="shrink-0" aria-hidden="true">→</span>
+      </a>
+    </div>
+  </div>
+{% else %}
+  <div role="status" class="px-4 py-6 text-center space-y-3">
+    <p class="text-sm font-sans text-db-muted">
+      Нічого не знайдено за запитом «{{ query }}»
+    </p>
+    <div>
+      <button
+        type="button"
+        @click="searchOpen = false; $dispatch('open-ai-chat', { query: 'Підбери страву за запитом: {{ query|escapejs }}' })"
+        class="db-btn-primary text-sm"
+      >
+        Запитати AI-консьєржа
+      </button>
+    </div>
+  </div>
+{% endif %}

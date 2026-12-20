@@ -219,10 +219,10 @@ function heroShowcase(initialDishes) {
           <span class="db-hero__status{% if not kitchen_is_open %} is-closed{% endif %}">
             {% if kitchen_is_open %}
               <span class="db-pulse" aria-hidden="true"></span>
-              <span>Кухня відкрита · 10:00 — 22:00</span>
+              <span>Кухня відкрита · {{ kitchen_status.working_hours_label|default:"10:00 — 22:00" }}</span>
             {% else %}
               <span class="db-status-dot" aria-hidden="true"></span>
-              <span>Передзамовлення · відкриваємось о 10:00</span>
+              <span>Передзамовлення · відкриваємось о {{ kitchen_status.open_hour_label|default:"10:00" }}</span>
             {% endif %}
           </span>
           <span class="db-hero__counter" aria-label="Номер страви у вітрині">

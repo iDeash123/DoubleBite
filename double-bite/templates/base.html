@@ -1,4 +1,4 @@
-{% load static %}
+{% load static menu_extras %}
 <!DOCTYPE html>
 <html lang="uk">
 <head>
@@ -33,7 +33,7 @@
   <link rel="preload" as="font" type="font/woff2" href="{% static 'fonts/AlloVariable.woff2' %}" crossorigin>
   <link rel="preload" as="font" type="font/woff2" href="{% static 'fonts/unbounded-normal-200-900-cyrillic.woff2' %}" crossorigin>
   <link rel="stylesheet" href="{% static 'css/fonts.css' %}?v=20261204-fonts">
-  <link rel="stylesheet" href="{% static 'css/tailwind.css' %}?v=20261204-fonts">
+  <link rel="stylesheet" href="{% static 'css/tailwind.css' %}?v=20261218-nav">
 
   <script src="{% static 'js/htmx.min.js' %}"></script>
   <script defer src="{% static 'js/alpine.min.js' %}"></script>
@@ -47,6 +47,13 @@
       }
       if (token) {
         evt.detail.headers['X-CSRFToken'] = token;
+      }
+    });
+    document.addEventListener('htmx:beforeSwap', function(evt) {
+      const detail = evt && evt.detail;
+      if (detail && detail.xhr && detail.xhr.status === 429 && detail.target && detail.target.id === 'header-search-results') {
+        detail.shouldSwap = true;
+        detail.isError = false;
       }
     });
   </script>
@@ -78,86 +85,218 @@
       </div>
     </div>
   </div>
+  <button
+    type="button"
+    data-toggle-grid
+    class="fixed bottom-4 left-4 z-40 h-9 px-2.5 rounded-lg border border-db-linen bg-white/95 backdrop-blur-sm shadow-md text-db-muted hover:text-db-text hover:border-db-noir/40 inline-flex items-center gap-1.5 text-xs font-mono transition-colors cursor-pointer no-print"
+    title="12-колонкова сітка (Shift+G)"
+    aria-label="12-колонкова сітка (Shift+G)"
+  >
+    <svg class="w-3.5 h-3.5 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+      <rect x="3" y="3" width="7" height="7"></rect>
+      <rect x="14" y="3" width="7" height="7"></rect>
+      <rect x="14" y="14" width="7" height="7"></rect>
+      <rect x="3" y="14" width="7" height="7"></rect>
+    </svg>
+    <span>Grid</span>
+  </button>
   {% endif %}
 
-  <header x-data="{ mobileOpen: false }" @keydown.escape.window="mobileOpen = false" class="sticky top-0 z-40 bg-db-paper/95 backdrop-blur-md border-b border-db-linen select-none">
-    <div class="max-w-[1440px] mx-auto px-3 sm:px-5 xl:px-8">
+  <header
+    x-data="{
+      mobileOpen: false,
+      mobileCategoriesOpen: false,
+      menuOpen: false,
+      accountOpen: false,
+      searchOpen: false,
+      closeAll() {
+        this.mobileOpen = false;
+        this.mobileCategoriesOpen = false;
+        this.menuOpen = false;
+        this.accountOpen = false;
+        this.searchOpen = false;
+      },
+      openSearch() {
+        this.menuOpen = false;
+        this.accountOpen = false;
+        this.mobileOpen = false;
+        this.searchOpen = true;
+        this.$nextTick(() => {
+          if (this.$refs.headerSearchInput) {
+            this.$refs.headerSearchInput.focus();
+          }
+        });
+      }
+    }"
+    @keydown.escape.window="closeAll()"
+    class="sticky top-0 z-40 bg-db-paper/95 backdrop-blur-md border-b border-db-linen select-none"
+  >
+    <div class="max-w-[1440px] mx-auto px-3 sm:px-5 xl:px-8 relative">
 
-      <nav aria-label="Основна навігація" class="hidden md:flex items-center justify-between h-[72px] gap-2 lg:gap-4 xl:gap-6">
-        <a href="/" class="flex items-center gap-2.5 group shrink-0 rounded-lg py-1 pr-1">
+      <nav aria-label="Основна навігація" class="hidden md:flex items-center justify-between h-[72px] gap-2 lg:gap-3 xl:gap-4">
+        <a href="/" class="flex items-center gap-1.5 lg:gap-2.5 group shrink-0 rounded-lg py-1 pr-1">
           <svg class="w-5 h-5 text-db-crust-dark group-hover:text-db-crust transition-colors shrink-0" viewBox="0 0 20 20" fill="currentColor" aria-hidden="true">
             <path d="M18.28 13.53 A9 9 0 1 1 13.38 1.66 A4.2 4.2 0 0 0 17.72 7.57 A3.4 3.4 0 0 0 18.28 13.53 Z"/>
           </svg>
           <span class="flex flex-col leading-none">
-            <span class="font-semibold text-base lg:text-lg font-display tracking-tight text-db-noir">double bite<span class="text-[10px] font-mono align-top ml-0.5 text-db-crust-dark">™</span></span>
-            <span class="text-[10px] font-sans tracking-wide text-db-subtle mt-0.5">Kyiv</span>
+            <span class="font-semibold text-sm lg:text-base xl:text-lg font-display tracking-tight text-db-noir">double bite<span class="text-[10px] font-mono align-top ml-0.5 text-db-crust-dark">™</span></span>
+            <span class="inline-flex items-center gap-1.5 text-[10px] font-sans tracking-wide text-db-subtle mt-1 whitespace-nowrap">
+              {% if nav_kitchen_is_open %}
+                <span class="w-1.5 h-1.5 rounded-full bg-emerald-600 shrink-0" aria-hidden="true"></span>
+                <span>Київ · до {{ nav_working_hours_label|default:"10:00 — 22:00"|slice:"-5:" }}</span>
+              {% else %}
+                <span class="w-1.5 h-1.5 rounded-full bg-db-subtle/60 shrink-0" aria-hidden="true"></span>
+                <span>Київ · з {{ nav_open_hour_label|default:"10:00" }}</span>
+              {% endif %}
+            </span>
           </span>
         </a>
 
-        <div class="flex items-center gap-0.5 lg:gap-1 xl:gap-2">
-          <a
-            href="/menu/"
-            class="relative h-[72px] inline-flex items-center px-2 lg:px-2.5 xl:px-3.5 text-sm font-sans font-medium whitespace-nowrap transition-colors {% if request and '/menu/' in request.path %}text-db-crust-dark{% else %}text-db-text hover:text-db-crust-dark{% endif %}"
+        <div class="flex items-center gap-0.5 lg:gap-1 xl:gap-1.5 min-w-0">
+          <div
+            class="relative flex items-center h-[72px]"
+            @mouseenter="accountOpen = false; menuOpen = true"
+            @mouseleave="menuOpen = false"
+            @click.away="menuOpen = false"
           >
-            <span>Меню страв</span>
-            <span class="nav-accent-bar absolute left-2 right-2 lg:left-2.5 lg:right-2.5 xl:left-3.5 xl:right-3.5 bottom-0 h-[2px] rounded-full bg-db-crust transition-opacity duration-200 {% if request and '/menu/' in request.path %}opacity-100{% else %}opacity-0{% endif %}" aria-hidden="true"></span>
+            <a
+              href="{% url 'menu:catalog' %}"
+              {% if request and request.path|slice:":6" == '/menu/' and request.path != '/menu/promotions/' and request.path != '/menu/' or request and request.path == '/menu/' and request.GET.category != 'promotions' %}aria-current="page"{% endif %}
+              class="relative h-[72px] inline-flex items-center pl-1.5 pr-0.5 lg:pl-2 lg:pr-1 xl:pl-3 text-[13px] lg:text-sm font-sans font-medium whitespace-nowrap transition-colors {% if request and request.path|slice:":6" == '/menu/' and request.path != '/menu/promotions/' and request.path != '/menu/' or request and request.path == '/menu/' and request.GET.category != 'promotions' %}text-db-crust-dark{% else %}text-db-text hover:text-db-crust-dark{% endif %}"
+            >
+              <span>Меню</span>
+              <span class="absolute left-1.5 right-0 lg:left-2 xl:left-3 bottom-0 h-[2px] rounded-full bg-db-crust transition-opacity duration-200 {% if request and request.path|slice:":6" == '/menu/' and request.path != '/menu/promotions/' and request.path != '/menu/' or request and request.path == '/menu/' and request.GET.category != 'promotions' %}opacity-100{% else %}opacity-0{% endif %}" aria-hidden="true"></span>
+            </a>
+            <button
+              type="button"
+              @click="accountOpen = false; searchOpen = false; menuOpen = !menuOpen"
+              :aria-expanded="menuOpen.toString()"
+              aria-controls="header-menu-dropdown"
+              aria-label="Категорії меню"
+              class="h-8 w-6 lg:w-7 inline-flex items-center justify-center rounded-md text-db-muted hover:text-db-crust-dark hover:bg-db-boucle/70 transition-colors cursor-pointer"
+            >
+              <svg class="w-3.5 h-3.5 transition-transform duration-150" :class="menuOpen ? 'rotate-180' : ''" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <polyline points="6 9 12 15 18 9"></polyline>
+              </svg>
+            </button>
+            <div
+              id="header-menu-dropdown"
+              x-cloak
+              x-show="menuOpen"
+              x-transition:enter="transition ease-out duration-150"
+              x-transition:enter-start="opacity-0 -translate-y-1"
+              x-transition:enter-end="opacity-100 translate-y-0"
+              x-transition:leave="transition ease-in duration-100"
+              x-transition:leave-start="opacity-100 translate-y-0"
+              x-transition:leave-end="opacity-0 -translate-y-1"
+              class="absolute left-0 top-full pt-1 z-50"
+            >
+              <div class="bg-white border border-db-linen rounded-xl shadow-xl overflow-hidden {% if nav_categories|length >= 6 %} min-w-[340px] {% else %} min-w-[260px] {% endif %}">
+                {% if nav_categories %}
+                  <div class="p-2 grid {% if nav_categories|length >= 6 %}grid-cols-2 gap-1{% else %}grid-cols-1 gap-0.5{% endif %}">
+                    {% for cat in nav_categories %}
+                      <a
+                        href="{{ cat.url }}"
+                        @click="menuOpen = false"
+                        class="flex items-center justify-between gap-3 px-3 py-2 rounded-lg text-sm font-sans transition-colors {% if request and request.path == cat.url or request and request.path == '/menu/' and request.GET.category == cat.slug %}bg-db-boucle text-db-crust-dark font-medium{% else %}text-db-text hover:bg-db-paper hover:text-db-crust-dark{% endif %}"
+                      >
+                        <span class="truncate">{{ cat.name }}</span>
+                        <span class="font-mono tabular-nums text-xs text-db-subtle shrink-0">{{ cat.dish_count }}</span>
+                      </a>
+                    {% endfor %}
+                  </div>
+                {% else %}
+                  <div class="px-4 py-3 text-xs font-sans text-db-subtle">
+                    Категорії скоро зʼявляться
+                  </div>
+                {% endif %}
+                <div class="border-t border-db-linen bg-db-paper px-3 py-2.5">
+                  <a
+                    href="{% url 'menu:catalog' %}"
+                    @click="menuOpen = false"
+                    class="flex items-center justify-between gap-2 text-xs font-sans font-medium text-db-crust-dark hover:text-db-text transition-colors"
+                  >
+                    <span>Усі страви каталогу</span>
+                    <span aria-hidden="true">→</span>
+                  </a>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <a
+            href="/menu/promotions/"
+            {% if request and request.path == '/menu/promotions/' or request and request.path == '/menu/' and request.GET.category == 'promotions' %}aria-current="page"{% endif %}
+            class="relative h-[72px] inline-flex items-center gap-1 lg:gap-1.5 px-1.5 lg:px-2 xl:px-3 text-[13px] lg:text-sm font-sans font-medium whitespace-nowrap transition-colors {% if request and request.path == '/menu/promotions/' or request and request.path == '/menu/' and request.GET.category == 'promotions' %}text-db-crust-dark{% else %}text-db-text hover:text-db-crust-dark{% endif %}"
+          >
+            <span>Акції</span>
+            {% if nav_active_promotions_count and nav_active_promotions_count > 0 %}
+              <span class="inline-flex items-center justify-center min-w-[18px] h-[18px] px-1.5 rounded-full text-[10px] font-mono font-semibold tabular-nums bg-db-boucle text-db-crust-dark border border-db-crust/30 leading-none">
+                {{ nav_active_promotions_count }}
+              </span>
+            {% endif %}
+            <span class="absolute left-1.5 right-1.5 lg:left-2 lg:right-2 xl:left-3 xl:right-3 bottom-0 h-[2px] rounded-full bg-db-crust transition-opacity duration-200 {% if request and request.path == '/menu/promotions/' or request and request.path == '/menu/' and request.GET.category == 'promotions' %}opacity-100{% else %}opacity-0{% endif %}" aria-hidden="true"></span>
           </a>
 
           <a
-            href="/#collections"
-            data-nav-hash="#collections"
-            class="relative h-[72px] inline-flex items-center px-2 lg:px-2.5 xl:px-3.5 text-sm font-sans font-medium whitespace-nowrap text-db-text hover:text-db-crust-dark transition-colors"
+            href="{% url 'delivery' %}"
+            {% if request and request.path == '/delivery/' %}aria-current="page"{% endif %}
+            class="relative h-[72px] inline-flex items-center px-1.5 lg:px-2 xl:px-3 text-[13px] lg:text-sm font-sans font-medium whitespace-nowrap transition-colors {% if request and request.path == '/delivery/' %}text-db-crust-dark{% else %}text-db-text hover:text-db-crust-dark{% endif %}"
           >
-            <span>Колекції</span>
-            <span class="nav-accent-bar absolute left-2 right-2 lg:left-2.5 lg:right-2.5 xl:left-3.5 xl:right-3.5 bottom-0 h-[2px] rounded-full bg-db-crust opacity-0 transition-opacity duration-200" aria-hidden="true"></span>
+            <span>Доставка<span class="hidden lg:inline"> і оплата</span></span>
+            <span class="absolute left-1.5 right-1.5 lg:left-2 lg:right-2 xl:left-3 xl:right-3 bottom-0 h-[2px] rounded-full bg-db-crust transition-opacity duration-200 {% if request and request.path == '/delivery/' %}opacity-100{% else %}opacity-0{% endif %}" aria-hidden="true"></span>
           </a>
 
-          <a
-            href="/#delivery"
-            data-nav-hash="#delivery"
-            class="relative h-[72px] inline-flex items-center px-2 lg:px-2.5 xl:px-3.5 text-sm font-sans font-medium whitespace-nowrap text-db-text hover:text-db-crust-dark transition-colors"
-          >
-            <span>Доставка</span>
-            <span class="nav-accent-bar absolute left-2 right-2 lg:left-2.5 lg:right-2.5 xl:left-3.5 xl:right-3.5 bottom-0 h-[2px] rounded-full bg-db-crust opacity-0 transition-opacity duration-200" aria-hidden="true"></span>
-          </a>
-
-          <a
-            href="/#about"
-            data-nav-hash="#about"
-            class="relative h-[72px] inline-flex items-center px-2 lg:px-2.5 xl:px-3.5 text-sm font-sans font-medium whitespace-nowrap text-db-text hover:text-db-crust-dark transition-colors"
-          >
-            <span>Про нас</span>
-            <span class="nav-accent-bar absolute left-2 right-2 lg:left-2.5 lg:right-2.5 xl:left-3.5 xl:right-3.5 bottom-0 h-[2px] rounded-full bg-db-crust opacity-0 transition-opacity duration-200" aria-hidden="true"></span>
-          </a>
+          {% if nav_active_order %}
+            <a
+              href="{{ nav_active_order.url }}"
+              title="Активне замовлення {{ nav_active_order.order_number }} — {{ nav_active_order.status_display }}"
+              {% if request and '/orders/track/' in request.path or request and '/orders/tracking/' in request.path or request and '/orders/history/' in request.path %}aria-current="page"{% endif %}
+              class="relative h-[72px] inline-flex items-center gap-1 lg:gap-1.5 px-1.5 lg:px-2 xl:px-3 text-[13px] lg:text-sm font-sans font-medium whitespace-nowrap transition-colors {% if request and '/orders/track/' in request.path or request and '/orders/tracking/' in request.path or request and '/orders/history/' in request.path %}text-db-crust-dark{% else %}text-db-text hover:text-db-crust-dark{% endif %}"
+            >
+              <span class="w-1.5 h-1.5 rounded-full bg-db-crust shrink-0" aria-hidden="true"></span>
+              <span>Відстежити</span>
+              <span class="absolute left-1.5 right-1.5 lg:left-2 lg:right-2 xl:left-3 xl:right-3 bottom-0 h-[2px] rounded-full bg-db-crust transition-opacity duration-200 {% if request and '/orders/track/' in request.path or request and '/orders/tracking/' in request.path or request and '/orders/history/' in request.path %}opacity-100{% else %}opacity-0{% endif %}" aria-hidden="true"></span>
+            </a>
+          {% else %}
+            <a
+              href="{% url 'orders:order_lookup' %}"
+              {% if request and '/orders/track/' in request.path or request and '/orders/tracking/' in request.path or request and '/orders/history/' in request.path %}aria-current="page"{% endif %}
+              class="relative h-[72px] inline-flex items-center px-1.5 lg:px-2 xl:px-3 text-[13px] lg:text-sm font-sans font-medium whitespace-nowrap transition-colors {% if request and '/orders/track/' in request.path or request and '/orders/tracking/' in request.path or request and '/orders/history/' in request.path %}text-db-crust-dark{% else %}text-db-text hover:text-db-crust-dark{% endif %}"
+            >
+              <span>Відстежити</span>
+              <span class="absolute left-1.5 right-1.5 lg:left-2 lg:right-2 xl:left-3 xl:right-3 bottom-0 h-[2px] rounded-full bg-db-crust transition-opacity duration-200 {% if request and '/orders/track/' in request.path or request and '/orders/tracking/' in request.path or request and '/orders/history/' in request.path %}opacity-100{% else %}opacity-0{% endif %}" aria-hidden="true"></span>
+            </a>
+          {% endif %}
         </div>
 
-        <div class="flex items-center gap-2 shrink-0">
-          {% if debug %}
+        <div class="flex items-center gap-1 lg:gap-1.5 shrink-0">
           <button
             type="button"
-            data-toggle-grid
-            class="w-10 h-10 rounded-lg border border-db-linen bg-white text-db-muted hover:text-db-text hover:border-db-noir/30 inline-flex items-center justify-center transition-colors cursor-pointer"
-            title="12-колонкова сітка"
-            aria-label="12-колонкова сітка"
+            @click.stop="searchOpen ? (searchOpen = false) : openSearch()"
+            :aria-expanded="searchOpen.toString()"
+            aria-controls="header-search-panel"
+            class="w-9 h-9 lg:w-10 lg:h-10 rounded-lg border border-db-linen bg-white text-db-muted hover:text-db-text hover:border-db-noir/30 inline-flex items-center justify-center transition-colors cursor-pointer shrink-0"
+            title="Пошук страв"
+            aria-label="Пошук страв"
           >
             <svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"></path>
-              <circle cx="12" cy="12" r="3"></circle>
+              <circle cx="11" cy="11" r="8"></circle>
+              <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
             </svg>
           </button>
-          {% endif %}
 
           {% if is_support_operator %}
             <a
               href="{% url 'support:desk_index' %}"
-              class="h-10 px-3 rounded-lg border {% if request and '/support/desk/' in request.path and '/support/desk/logs/' not in request.path %}border-db-crust bg-db-boucle text-db-crust-dark{% else %}border-db-linen bg-white text-db-text hover:border-db-noir/30{% endif %} inline-flex items-center gap-2 text-sm font-sans font-medium transition-colors shrink-0"
+              class="h-9 px-2 lg:h-10 lg:px-2.5 xl:px-3 rounded-lg border {% if request and '/support/desk/' in request.path and '/support/desk/logs/' not in request.path %}border-db-crust bg-db-boucle text-db-crust-dark{% else %}border-db-linen bg-white text-db-text hover:border-db-noir/30{% endif %} inline-flex items-center gap-1.5 xl:gap-2 text-sm font-sans font-medium whitespace-nowrap transition-colors shrink-0"
               title="Пульт підтримки"
               aria-label="Пульт підтримки"
             >
               <svg class="w-4 h-4 text-db-crust-dark shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"></path>
               </svg>
-              <span class="hidden lg:inline">Підтримка</span>
+              <span class="hidden xl:inline">Підтримка</span>
               {% if support_waiting_count > 0 %}
                 <span class="inline-flex items-center justify-center min-w-[18px] h-[18px] px-1.5 text-[10px] font-mono font-semibold tabular-nums bg-db-crust-dark text-white rounded-full leading-none select-none">
                   {{ support_waiting_count }}
@@ -166,7 +305,7 @@
             </a>
             <a
               href="{% url 'support:desk_logs' %}"
-              class="h-10 px-3 rounded-lg border {% if request and '/support/desk/logs/' in request.path %}border-db-crust bg-db-boucle text-db-crust-dark{% else %}border-db-linen bg-white text-db-text hover:border-db-noir/30{% endif %} inline-flex items-center gap-2 text-sm font-sans font-medium transition-colors shrink-0"
+              class="h-9 px-2 lg:h-10 lg:px-2.5 xl:px-3 rounded-lg border {% if request and '/support/desk/logs/' in request.path %}border-db-crust bg-db-boucle text-db-crust-dark{% else %}border-db-linen bg-white text-db-text hover:border-db-noir/30{% endif %} inline-flex items-center gap-1.5 xl:gap-2 text-sm font-sans font-medium whitespace-nowrap transition-colors shrink-0"
               title="Логи та дії"
               aria-label="Логи та дії"
             >
@@ -176,32 +315,113 @@
                 <line x1="8" y1="13" x2="16" y2="13"></line>
                 <line x1="8" y1="17" x2="13" y2="17"></line>
               </svg>
-              <span class="hidden lg:inline">Логи та дії</span>
+              <span class="hidden xl:inline">Логи та дії</span>
             </a>
           {% endif %}
 
           {% if user.is_authenticated %}
-            <a
-              href="{% url 'accounts:profile' %}"
-              class="h-10 px-3 rounded-lg border border-db-linen bg-white text-db-text hover:border-db-noir/30 inline-flex items-center gap-2 text-sm font-sans font-medium transition-colors relative"
-              title="Особистий кабінет"
-              aria-label="Особистий кабінет"
-            >
-              <svg class="w-4 h-4 text-db-muted" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"></path>
-                <circle cx="12" cy="7" r="4"></circle>
-              </svg>
-              <span class="hidden lg:inline">Кабінет</span>
-              <span class="w-1.5 h-1.5 rounded-full bg-emerald-600 shrink-0" aria-hidden="true"></span>
-            </a>
+            <div class="relative shrink-0" @click.away="accountOpen = false">
+              <button
+                type="button"
+                @click="menuOpen = false; searchOpen = false; accountOpen = !accountOpen"
+                :aria-expanded="accountOpen.toString()"
+                aria-controls="header-account-dropdown"
+                class="h-9 px-2 lg:h-10 lg:px-2.5 xl:px-3 rounded-lg border border-db-linen bg-white text-db-text hover:border-db-noir/30 inline-flex items-center gap-1 lg:gap-1.5 text-sm font-sans font-medium whitespace-nowrap transition-colors cursor-pointer"
+                title="Особистий кабінет"
+                aria-label="Особистий кабінет"
+              >
+                <svg class="w-4 h-4 text-db-muted shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"></path>
+                  <circle cx="12" cy="7" r="4"></circle>
+                </svg>
+                <span class="hidden {% if is_support_operator %} 2xl:inline {% else %} lg:inline {% endif %}">Кабінет</span>
+                <span class="w-1.5 h-1.5 rounded-full bg-emerald-600 shrink-0" aria-hidden="true"></span>
+                <svg class="w-3.5 h-3.5 text-db-subtle shrink-0 transition-transform duration-150" :class="accountOpen ? 'rotate-180' : ''" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <polyline points="6 9 12 15 18 9"></polyline>
+                </svg>
+              </button>
+              <div
+                id="header-account-dropdown"
+                x-cloak
+                x-show="accountOpen"
+                x-transition:enter="transition ease-out duration-150"
+                x-transition:enter-start="opacity-0 -translate-y-1"
+                x-transition:enter-end="opacity-100 translate-y-0"
+                x-transition:leave="transition ease-in duration-100"
+                x-transition:leave-start="opacity-100 translate-y-0"
+                x-transition:leave-end="opacity-0 -translate-y-1"
+                class="absolute right-0 top-full mt-2 w-60 bg-white border border-db-linen rounded-xl shadow-xl overflow-hidden z-50"
+              >
+                <div class="px-4 py-3 border-b border-db-linen bg-db-paper">
+                  <p class="text-xs font-sans font-medium text-db-text truncate">{{ user.get_full_name|default:"Особистий кабінет" }}</p>
+                  <p class="text-xs font-sans text-db-subtle truncate mt-0.5">{{ user.email }}</p>
+                </div>
+                <div class="p-1.5 space-y-0.5 text-sm font-sans">
+                  <a
+                    href="{% url 'accounts:profile' %}"
+                    @click="accountOpen = false"
+                    class="flex items-center gap-2.5 px-3 py-2 rounded-lg text-db-text hover:bg-db-paper hover:text-db-crust-dark transition-colors"
+                  >
+                    <span>Особистий кабінет та адреси</span>
+                  </a>
+                  {% if nav_can_view_order_list %}
+                    <a
+                      href="{% url 'orders:order_list' %}"
+                      @click="accountOpen = false"
+                      class="flex items-center gap-2.5 px-3 py-2 rounded-lg text-db-text hover:bg-db-paper hover:text-db-crust-dark transition-colors"
+                    >
+                      <span>Мої замовлення</span>
+                    </a>
+                  {% endif %}
+                  <a
+                    href="{% url 'orders:order_lookup' %}"
+                    @click="accountOpen = false"
+                    class="flex items-center gap-2.5 px-3 py-2 rounded-lg text-db-text hover:bg-db-paper hover:text-db-crust-dark transition-colors"
+                  >
+                    <span>Відстежити за кодом</span>
+                  </a>
+                  {% if is_support_operator %}
+                    <div class="my-1 border-t border-db-linen"></div>
+                    <a
+                      href="{% url 'support:desk_index' %}"
+                      @click="accountOpen = false"
+                      class="flex items-center justify-between gap-2 px-3 py-2 rounded-lg text-db-text hover:bg-db-paper hover:text-db-crust-dark transition-colors"
+                    >
+                      <span>Пульт підтримки</span>
+                      {% if support_waiting_count > 0 %}
+                        <span class="inline-flex items-center justify-center min-w-[18px] h-[18px] px-1.5 text-[10px] font-mono font-semibold tabular-nums bg-db-crust-dark text-white rounded-full leading-none">{{ support_waiting_count }}</span>
+                      {% endif %}
+                    </a>
+                    <a
+                      href="{% url 'support:desk_logs' %}"
+                      @click="accountOpen = false"
+                      class="flex items-center gap-2.5 px-3 py-2 rounded-lg text-db-text hover:bg-db-paper hover:text-db-crust-dark transition-colors"
+                    >
+                      <span>Логи та дії</span>
+                    </a>
+                  {% endif %}
+                </div>
+                <div class="p-1.5 border-t border-db-linen bg-db-paper">
+                  <form method="post" action="{% url 'accounts:logout' %}">
+                    {% csrf_token %}
+                    <button
+                      type="submit"
+                      class="w-full flex items-center justify-center px-3 py-2 rounded-lg text-sm font-sans font-medium text-red-700 hover:bg-red-50 transition-colors cursor-pointer"
+                    >
+                      Вийти
+                    </button>
+                  </form>
+                </div>
+              </div>
+            </div>
           {% else %}
             <a
               href="{% url 'accounts:login' %}"
-              class="h-10 px-3.5 rounded-lg border border-db-linen bg-white text-db-text hover:border-db-noir/30 inline-flex items-center gap-2 text-sm font-sans font-medium transition-colors"
+              class="h-9 px-2.5 lg:h-10 lg:px-3 xl:px-3.5 rounded-lg border border-db-linen bg-white text-db-text hover:border-db-noir/30 inline-flex items-center gap-1.5 lg:gap-2 text-[13px] lg:text-sm font-sans font-medium whitespace-nowrap transition-colors shrink-0"
               title="Увійти"
               aria-label="Увійти"
             >
-              <svg class="w-4 h-4 text-db-muted" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <svg class="w-4 h-4 text-db-muted shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <path d="M15 3h4a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-4"></path>
                 <polyline points="10 17 15 12 10 7"></polyline>
                 <line x1="15" y1="12" x2="3" y2="12"></line>
@@ -213,7 +433,7 @@
           <button
             type="button"
             @click="$dispatch('open-cart-drawer')"
-            class="h-10 px-3.5 rounded-lg bg-db-noir text-white hover:bg-db-ink inline-flex items-center gap-2 text-sm font-sans font-medium transition-colors cursor-pointer"
+            class="h-9 px-2.5 lg:h-10 lg:px-3 xl:px-3.5 rounded-lg bg-db-noir text-white hover:bg-db-ink inline-flex items-center gap-1.5 lg:gap-2 text-sm font-sans font-medium whitespace-nowrap transition-colors cursor-pointer shrink-0"
             title="Кошик"
             aria-label="Кошик"
           >
@@ -223,6 +443,11 @@
               <path d="M16 10a4 4 0 0 1-8 0"></path>
             </svg>
             <span class="hidden lg:inline">Кошик</span>
+            {% if cart_items_count and cart_items_count > 0 %}
+              <span id="cart-total-header" class="hidden xl:inline font-mono tabular-nums text-xs text-white/80 whitespace-nowrap">{{ total_amount|format_price }}</span>
+            {% else %}
+              <span id="cart-total-header" class="hidden"></span>
+            {% endif %}
             <span id="cart-badge" class="inline-flex items-center justify-center min-w-[18px] h-[18px] px-1.5 text-[10px] font-mono font-semibold tabular-nums bg-db-crust-dark text-white rounded-full leading-none select-none">
               {{ cart_items_count|default:0 }}
             </span>
@@ -231,7 +456,7 @@
       </nav>
 
       <div class="flex md:hidden items-center justify-between h-16 gap-2 relative">
-        <a href="/" class="flex items-center gap-1.5 min-w-0 shrink rounded-lg py-1">
+        <a href="/" class="flex items-center gap-1.5 min-h-[44px] min-w-0 shrink rounded-lg py-1">
           <svg class="w-[18px] h-[18px] text-db-crust-dark shrink-0" viewBox="0 0 20 20" fill="currentColor" aria-hidden="true">
             <path d="M18.28 13.53 A9 9 0 1 1 13.38 1.66 A4.2 4.2 0 0 0 17.72 7.57 A3.4 3.4 0 0 0 18.28 13.53 Z"/>
           </svg>
@@ -239,48 +464,20 @@
         </a>
 
         <div class="flex items-center gap-1.5 shrink-0">
-          {% if debug %}
           <button
             type="button"
-            data-toggle-grid
-            class="min-w-[44px] min-h-[44px] rounded-lg border border-db-linen bg-white text-db-muted hover:text-db-text inline-flex items-center justify-center transition-colors cursor-pointer"
-            title="Сітка"
-            aria-label="12-колонкова сітка"
+            @click.stop="searchOpen ? (searchOpen = false) : openSearch()"
+            :aria-expanded="searchOpen.toString()"
+            aria-controls="header-search-panel"
+            class="min-w-[44px] min-h-[44px] rounded-lg border border-db-linen bg-white text-db-text hover:bg-db-boucle inline-flex items-center justify-center transition-colors cursor-pointer"
+            title="Пошук страв"
+            aria-label="Пошук страв"
           >
             <svg class="w-[18px] h-[18px]" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"></path>
-              <circle cx="12" cy="12" r="3"></circle>
+              <circle cx="11" cy="11" r="8"></circle>
+              <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
             </svg>
           </button>
-          {% endif %}
-
-          {% if user.is_authenticated %}
-            <a
-              href="{% url 'accounts:profile' %}"
-              class="min-w-[44px] min-h-[44px] rounded-lg border border-db-linen bg-white text-db-text hover:bg-db-boucle inline-flex items-center justify-center relative transition-colors"
-              title="Особистий кабінет"
-              aria-label="Особистий кабінет"
-            >
-              <svg class="w-[18px] h-[18px]" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"></path>
-                <circle cx="12" cy="7" r="4"></circle>
-              </svg>
-              <span class="absolute top-2 right-2 w-1.5 h-1.5 rounded-full bg-emerald-600" aria-hidden="true"></span>
-            </a>
-          {% else %}
-            <a
-              href="{% url 'accounts:login' %}"
-              class="min-w-[44px] min-h-[44px] rounded-lg border border-db-linen bg-white text-db-text hover:bg-db-boucle inline-flex items-center justify-center transition-colors"
-              title="Увійти"
-              aria-label="Увійти"
-            >
-              <svg class="w-[18px] h-[18px]" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <path d="M15 3h4a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-4"></path>
-                <polyline points="10 17 15 12 10 7"></polyline>
-                <line x1="15" y1="12" x2="3" y2="12"></line>
-              </svg>
-            </a>
-          {% endif %}
 
           <button
             type="button"
@@ -303,8 +500,9 @@
 
           <button
             type="button"
-            @click="mobileOpen = !mobileOpen"
+            @click.stop="searchOpen = false; mobileOpen = !mobileOpen"
             :aria-expanded="mobileOpen.toString()"
+            aria-controls="mobile-nav-drawer"
             class="min-w-[44px] min-h-[44px] rounded-lg border border-db-linen bg-white text-db-text hover:bg-db-boucle inline-flex items-center justify-center transition-colors cursor-pointer"
             aria-label="Меню навігації"
           >
@@ -321,6 +519,7 @@
         </div>
 
         <div
+          id="mobile-nav-drawer"
           x-cloak
           x-show="mobileOpen"
           x-transition:enter="transition ease-out duration-200"
@@ -330,22 +529,106 @@
           x-transition:leave-start="opacity-100 translate-y-0"
           x-transition:leave-end="opacity-0 -translate-y-2"
           @click.away="mobileOpen = false"
-          class="absolute top-full left-0 right-0 mt-2 bg-white border border-db-linen rounded-xl shadow-2xl overflow-hidden z-50"
+          class="absolute top-full left-0 right-0 mt-2 bg-white border border-db-linen rounded-xl shadow-2xl overflow-y-auto max-h-[calc(100vh-5rem)] z-50"
         >
+          <div class="px-4 py-2.5 bg-db-paper border-b border-db-linen flex items-center gap-2 text-xs font-sans text-db-muted">
+            {% if nav_kitchen_is_open %}
+              <span class="w-2 h-2 rounded-full bg-emerald-600 shrink-0" aria-hidden="true"></span>
+              <span>Київ · Відкрито {{ nav_working_hours_label|default:"10:00 — 22:00" }}</span>
+            {% else %}
+              <span class="w-2 h-2 rounded-full bg-db-subtle/60 shrink-0" aria-hidden="true"></span>
+              <span>Передзамовлення · з {{ nav_open_hour_label|default:"10:00" }}</span>
+            {% endif %}
+          </div>
+
           <nav aria-label="Мобільна навігація" class="divide-y divide-db-linen/70 text-sm font-sans">
-            <a href="/menu/" @click="mobileOpen = false" class="flex items-center justify-between min-h-[44px] px-4 py-2.5 font-medium {% if request and '/menu/' in request.path %}text-db-crust-dark bg-db-boucle/50{% else %}text-db-text hover:bg-db-paper{% endif %} transition-colors">
-              <span>Меню страв</span>
-              <svg class="w-4 h-4 text-db-subtle" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><polyline points="9 18 15 12 9 6"></polyline></svg>
+            <div>
+              <div class="flex items-center justify-between {% if request and request.path|slice:":6" == '/menu/' and request.path != '/menu/promotions/' and request.path != '/menu/' or request and request.path == '/menu/' and request.GET.category != 'promotions' %}bg-db-boucle/50{% endif %}">
+                <a
+                  href="{% url 'menu:catalog' %}"
+                  @click="mobileOpen = false"
+                  {% if request and request.path|slice:":6" == '/menu/' and request.path != '/menu/promotions/' and request.path != '/menu/' or request and request.path == '/menu/' and request.GET.category != 'promotions' %}aria-current="page"{% endif %}
+                  class="flex-1 flex items-center min-h-[44px] px-4 py-2.5 font-medium {% if request and request.path|slice:":6" == '/menu/' and request.path != '/menu/promotions/' and request.path != '/menu/' or request and request.path == '/menu/' and request.GET.category != 'promotions' %}text-db-crust-dark{% else %}text-db-text hover:bg-db-paper{% endif %} transition-colors"
+                >
+                  <span>Меню</span>
+                </a>
+                {% if nav_categories %}
+                  <button
+                    type="button"
+                    @click="mobileCategoriesOpen = !mobileCategoriesOpen"
+                    :aria-expanded="mobileCategoriesOpen.toString()"
+                    aria-controls="mobile-menu-categories"
+                    aria-label="Категорії меню"
+                    class="min-w-[44px] min-h-[44px] inline-flex items-center justify-center text-db-muted hover:text-db-crust-dark transition-colors cursor-pointer"
+                  >
+                    <svg class="w-4 h-4 transition-transform duration-150" :class="mobileCategoriesOpen ? 'rotate-180' : ''" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <polyline points="6 9 12 15 18 9"></polyline>
+                    </svg>
+                  </button>
+                {% endif %}
+              </div>
+              {% if nav_categories %}
+                <div id="mobile-menu-categories" x-cloak x-show="mobileCategoriesOpen" class="bg-db-paper/70 border-t border-db-linen/60 py-1">
+                  {% for cat in nav_categories %}
+                    <a
+                      href="{{ cat.url }}"
+                      @click="mobileOpen = false"
+                      class="flex items-center justify-between min-h-[44px] pl-6 pr-4 py-2 text-sm {% if request and request.path == cat.url or request and request.path == '/menu/' and request.GET.category == cat.slug %}text-db-crust-dark font-medium{% else %}text-db-muted hover:text-db-text{% endif %} transition-colors"
+                    >
+                      <span class="truncate">{{ cat.name }}</span>
+                      <span class="font-mono tabular-nums text-xs text-db-subtle shrink-0">{{ cat.dish_count }}</span>
+                    </a>
+                  {% endfor %}
+                </div>
+              {% endif %}
+            </div>
+
+            <a
+              href="/menu/promotions/"
+              @click="mobileOpen = false"
+              {% if request and request.path == '/menu/promotions/' or request and request.path == '/menu/' and request.GET.category == 'promotions' %}aria-current="page"{% endif %}
+              class="flex items-center justify-between min-h-[44px] px-4 py-2.5 font-medium {% if request and request.path == '/menu/promotions/' or request and request.path == '/menu/' and request.GET.category == 'promotions' %}text-db-crust-dark bg-db-boucle/50{% else %}text-db-text hover:bg-db-paper{% endif %} transition-colors"
+            >
+              <span>Акції</span>
+              {% if nav_active_promotions_count and nav_active_promotions_count > 0 %}
+                <span class="inline-flex items-center justify-center min-w-[20px] h-[20px] px-1.5 rounded-full text-[10px] font-mono font-semibold tabular-nums bg-db-boucle text-db-crust-dark border border-db-crust/30 leading-none">
+                  {{ nav_active_promotions_count }}
+                </span>
+              {% endif %}
             </a>
-            <a href="/#collections" data-nav-hash="#collections" @click="mobileOpen = false" class="flex items-center min-h-[44px] px-4 py-2.5 text-db-text hover:bg-db-paper transition-colors">
-              Колекції
+
+            <a
+              href="{% url 'delivery' %}"
+              @click="mobileOpen = false"
+              {% if request and request.path == '/delivery/' %}aria-current="page"{% endif %}
+              class="flex items-center min-h-[44px] px-4 py-2.5 font-medium {% if request and request.path == '/delivery/' %}text-db-crust-dark bg-db-boucle/50{% else %}text-db-text hover:bg-db-paper{% endif %} transition-colors"
+            >
+              Доставка і оплата
             </a>
-            <a href="/#delivery" data-nav-hash="#delivery" @click="mobileOpen = false" class="flex items-center min-h-[44px] px-4 py-2.5 text-db-text hover:bg-db-paper transition-colors">
-              Доставка
-            </a>
-            <a href="/#about" data-nav-hash="#about" @click="mobileOpen = false" class="flex items-center min-h-[44px] px-4 py-2.5 text-db-text hover:bg-db-paper transition-colors">
-              Про нас
-            </a>
+
+            {% if nav_active_order %}
+              <a
+                href="{{ nav_active_order.url }}"
+                @click="mobileOpen = false"
+                {% if request and '/orders/track/' in request.path or request and '/orders/tracking/' in request.path or request and '/orders/history/' in request.path %}aria-current="page"{% endif %}
+                class="flex items-center justify-between gap-2 min-h-[44px] px-4 py-2.5 font-medium {% if request and '/orders/track/' in request.path or request and '/orders/tracking/' in request.path or request and '/orders/history/' in request.path %}text-db-crust-dark bg-db-boucle/50{% else %}text-db-text hover:bg-db-paper{% endif %} transition-colors"
+              >
+                <span class="inline-flex items-center gap-2">
+                  <span class="w-1.5 h-1.5 rounded-full bg-db-crust shrink-0" aria-hidden="true"></span>
+                  <span>Відстежити замовлення</span>
+                </span>
+                <span class="text-xs font-mono text-db-crust-dark truncate">{{ nav_active_order.order_number }}</span>
+              </a>
+            {% else %}
+              <a
+                href="{% url 'orders:order_lookup' %}"
+                @click="mobileOpen = false"
+                {% if request and '/orders/track/' in request.path or request and '/orders/tracking/' in request.path or request and '/orders/history/' in request.path %}aria-current="page"{% endif %}
+                class="flex items-center min-h-[44px] px-4 py-2.5 font-medium {% if request and '/orders/track/' in request.path or request and '/orders/tracking/' in request.path or request and '/orders/history/' in request.path %}text-db-crust-dark bg-db-boucle/50{% else %}text-db-text hover:bg-db-paper{% endif %} transition-colors"
+              >
+                Відстежити замовлення
+              </a>
+            {% endif %}
           </nav>
 
           <div class="border-t border-db-linen bg-db-paper p-3 space-y-2">
@@ -389,6 +672,11 @@
                 <span class="text-sm font-medium">Особистий кабінет</span>
                 <span class="text-xs text-db-subtle truncate">{{ user.email }}</span>
               </a>
+              {% if nav_can_view_order_list %}
+                <a href="{% url 'orders:order_list' %}" @click="mobileOpen = false" class="flex items-center min-h-[44px] px-3 py-2 rounded-lg bg-white border border-db-linen text-sm font-medium text-db-text hover:border-db-noir/30 transition-colors">
+                  Мої замовлення
+                </a>
+              {% endif %}
               <form action="{% url 'accounts:logout' %}" method="post">
                 {% csrf_token %}
                 <button type="submit" class="w-full min-h-[44px] px-4 py-2.5 rounded-lg bg-db-noir text-white hover:bg-db-ink text-sm font-sans font-medium transition-colors cursor-pointer">
@@ -409,6 +697,69 @@
         </div>
       </div>
 
+    </div>
+
+    <div
+      id="header-search-panel"
+      x-cloak
+      x-show="searchOpen"
+      x-transition:enter="transition ease-out duration-150"
+      x-transition:enter-start="opacity-0 -translate-y-1"
+      x-transition:enter-end="opacity-100 translate-y-0"
+      x-transition:leave="transition ease-in duration-100"
+      x-transition:leave-start="opacity-100 translate-y-0"
+      x-transition:leave-end="opacity-0 -translate-y-1"
+      @click.away="searchOpen = false"
+      class="absolute left-0 right-0 top-full bg-white border-b border-db-linen shadow-2xl overflow-y-auto max-h-[calc(100vh-5rem)] z-50"
+    >
+      <div class="max-w-[720px] mx-auto px-4 py-4 space-y-3">
+        <form method="get" action="{% url 'menu:catalog' %}" class="flex items-center gap-2">
+          <div class="relative flex-1">
+            <svg class="w-4 h-4 text-db-subtle absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="11" cy="11" r="8"></circle>
+              <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
+            </svg>
+            <input
+              x-ref="headerSearchInput"
+              type="search"
+              name="q"
+              autocomplete="off"
+              placeholder="Пошук страв за назвою або інгредієнтами..."
+              aria-label="Пошук страв"
+              hx-get="{% url 'menu:suggest' %}"
+              hx-trigger="input changed delay:250ms, search"
+              hx-target="#header-search-results"
+              hx-swap="innerHTML"
+              hx-indicator="#header-search-spinner"
+              class="w-full min-h-[44px] pl-10 pr-10 py-2.5 rounded-lg border border-db-linen bg-db-paper text-base sm:text-sm text-db-text placeholder:text-db-subtle focus:bg-white focus:border-db-crust-dark focus:outline-none transition-colors"
+            >
+            <span id="header-search-spinner" class="htmx-indicator absolute right-3 top-1/2 -translate-y-1/2 text-db-crust-dark" aria-hidden="true">
+              <svg class="w-4 h-4 animate-spin" viewBox="0 0 24 24" fill="none">
+                <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="3"></circle>
+                <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8v3a5 5 0 00-5 5H4z"></path>
+              </svg>
+            </span>
+          </div>
+          <button
+            type="submit"
+            class="min-h-[44px] px-4 rounded-lg bg-db-noir text-white hover:bg-db-ink text-sm font-sans font-medium transition-colors cursor-pointer shrink-0"
+          >
+            Знайти
+          </button>
+          <button
+            type="button"
+            @click="searchOpen = false"
+            class="min-w-[44px] min-h-[44px] rounded-lg border border-db-linen bg-white text-db-muted hover:text-db-text hover:bg-db-boucle inline-flex items-center justify-center transition-colors cursor-pointer shrink-0"
+            aria-label="Закрити пошук"
+          >
+            <svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <line x1="18" y1="6" x2="6" y2="18"></line>
+              <line x1="6" y1="6" x2="18" y2="18"></line>
+            </svg>
+          </button>
+        </form>
+        <div id="header-search-results" class="border border-db-linen rounded-xl bg-white empty:hidden"></div>
+      </div>
     </div>
   </header>
 
@@ -437,20 +788,28 @@
           <h4 class="text-xs font-medium uppercase tracking-wider text-db-crust-soft mb-4">Меню страв</h4>
           <ul class="space-y-2.5 text-white/70">
             <li><a href="/menu/" class="hover:text-white transition-colors">Всі страви</a></li>
-            <li><a href="/menu/?category=burgers" class="hover:text-white transition-colors">Авторські бургери</a></li>
-            <li><a href="/menu/?category=pizza" class="hover:text-white transition-colors">Неаполітанська піца</a></li>
-            <li><a href="/menu/?category=bowls-salads" class="hover:text-white transition-colors">Свіжі боули &amp; салати</a></li>
-            <li><a href="/menu/?category=desserts" class="hover:text-white transition-colors">Десерти &amp; напої</a></li>
+            <li><a href="/menu/promotions/" class="hover:text-white transition-colors">Акції та спецпропозиції</a></li>
+            {% if nav_categories %}
+              {% for cat in nav_categories %}
+                <li><a href="{{ cat.url }}" class="hover:text-white transition-colors">{{ cat.name }}</a></li>
+              {% endfor %}
+            {% else %}
+              <li><a href="/menu/?category=burgers" class="hover:text-white transition-colors">Авторські бургери</a></li>
+              <li><a href="/menu/?category=pizza" class="hover:text-white transition-colors">Неаполітанська піца</a></li>
+              <li><a href="/menu/?category=bowls-salads" class="hover:text-white transition-colors">Свіжі боули &amp; салати</a></li>
+              <li><a href="/menu/?category=desserts" class="hover:text-white transition-colors">Десерти &amp; напої</a></li>
+            {% endif %}
           </ul>
         </div>
 
         <div class="lg:col-span-3 space-y-3">
           <h4 class="text-xs font-medium uppercase tracking-wider text-db-crust-soft mb-4">Сервіс та доставка</h4>
           <ul class="space-y-2.5 text-white/70">
-            <li><a href="/#delivery" class="hover:text-white transition-colors">Умови та зони доставки</a></li>
-            <li><a href="/orders/cart/" class="hover:text-white transition-colors">Мій кошик замовлень</a></li>
+            <li><a href="{% url 'delivery' %}" class="hover:text-white transition-colors">Доставка, оплата та FAQ</a></li>
+            <li><a href="{% url 'orders:order_lookup' %}" class="hover:text-white transition-colors">Відстежити замовлення</a></li>
+            <li><a href="{% url 'orders:cart' %}" class="hover:text-white transition-colors">Мій кошик</a></li>
             <li><a href="{% url 'accounts:profile' %}" class="hover:text-white transition-colors">Особистий кабінет</a></li>
-            <li><a href="/#about" class="hover:text-white transition-colors">Про бренд та команду</a></li>
+            <li><a href="{% url 'about' %}" class="hover:text-white transition-colors">Про Double Bite</a></li>
           </ul>
         </div>
 
@@ -459,7 +818,7 @@
           <div class="space-y-2.5 text-white/70">
             <p>{{ restaurant_address }}</p>
             <p class="font-mono tabular-nums text-white/85">{{ restaurant_hotline }}</p>
-            <p>Щоденно: <span class="font-mono tabular-nums">10:00 — 22:00</span></p>
+            <p>Щоденно: <span class="font-mono tabular-nums">{{ nav_working_hours_label|default:"10:00 — 22:00" }}</span></p>
           </div>
         </div>
 
@@ -468,7 +827,7 @@
             <div>
               <h4 class="text-sm font-semibold text-white mb-1.5">Графік і швидке замовлення</h4>
               <p class="text-xs text-white/70 leading-relaxed">
-                Кухня та курʼєри працюють щодня з <span class="font-mono tabular-nums text-white/90">10:00</span> до <span class="font-mono tabular-nums text-white/90">22:00</span>. Доставляємо по Києву за <span class="font-mono tabular-nums text-white/90">25–45 хв</span> у термобоксах.
+                Кухня та курʼєри працюють щодня <span class="font-mono tabular-nums text-white/90">{{ nav_working_hours_label|default:"10:00 — 22:00" }}</span>. Доставляємо по Києву за <span class="font-mono tabular-nums text-white/90">25–45 хв</span> у термобоксах.
               </p>
             </div>
             <div class="flex flex-wrap items-center gap-2.5">
@@ -542,84 +901,23 @@
         requestAnimationFrame(raf);
       }
 
-      function scrollToTarget(targetHash) {
-        if (!targetHash) return;
-        var el = document.querySelector(targetHash);
-        if (!el) return;
-        if (lenisInstance) {
-          lenisInstance.scrollTo(el, { offset: -80 });
-        } else {
-          el.scrollIntoView({ behavior: prefersReducedMotion ? 'auto' : 'smooth' });
-        }
-        if (window.history && window.history.replaceState) {
-          window.history.replaceState(null, null, targetHash);
-        }
-      }
-
-      if ((window.location.pathname === '/' || window.location.pathname === '') && window.location.hash) {
-        setTimeout(function() {
-          scrollToTarget(window.location.hash);
-        }, 120);
-      }
-
-      document.querySelectorAll('a[href*="#"]').forEach(function(anchor) {
-        anchor.addEventListener('click', function(e) {
-          var href = anchor.getAttribute('href');
-          if (!href) return;
-          var hashIdx = href.indexOf('#');
-          if (hashIdx === -1) return;
-          var path = href.slice(0, hashIdx);
-          var hash = href.slice(hashIdx);
-          if ((window.location.pathname === '/' || window.location.pathname === '') && (path === '' || path === '/')) {
-            var targetEl = document.querySelector(hash);
-            if (targetEl) {
-              e.preventDefault();
-              scrollToTarget(hash);
-            }
-          }
-        });
-      });
-
-      if ('IntersectionObserver' in window && (window.location.pathname === '/' || window.location.pathname === '')) {
-        var sections = ['#hero-showcase', '#collections', '#delivery', '#about'];
-        var observer = new IntersectionObserver(function(entries) {
-          entries.forEach(function(entry) {
-            if (entry.isIntersecting) {
-              var id = entry.target.id;
-              document.querySelectorAll('[data-nav-hash]').forEach(function(link) {
-                var bar = link.querySelector('.nav-accent-bar');
-                if (link.getAttribute('data-nav-hash') === '#' + id) {
-                  link.classList.add('text-db-crust-dark');
-                  link.classList.remove('text-db-text');
-                  if (bar) {
-                    bar.classList.add('opacity-100');
-                    bar.classList.remove('opacity-0');
-                  }
-                } else {
-                  link.classList.remove('text-db-crust-dark');
-                  link.classList.add('text-db-text');
-                  if (bar) {
-                    bar.classList.remove('opacity-100');
-                    bar.classList.add('opacity-0');
-                  }
-                }
-              });
-              if (window.history && window.history.replaceState && id !== 'hero-showcase') {
-                window.history.replaceState(null, null, '#' + id);
-              }
-            }
-          });
-        }, { rootMargin: '-20% 0px -65% 0px' });
-
-        sections.forEach(function(sel) {
-          var el = document.querySelector(sel);
-          if (el) observer.observe(el);
-        });
-      }
-
       {% if debug %}
       document.querySelectorAll('[data-toggle-grid]').forEach(function(btn) {
         btn.addEventListener('click', toggleGrid);
+      });
+      document.addEventListener('keydown', function(e) {
+        if (!e.shiftKey || e.ctrlKey || e.metaKey || e.altKey) return;
+        if (e.key !== 'G' && e.key !== 'g' && e.code !== 'KeyG') return;
+        var nodes = [document.activeElement, e.target];
+        for (var i = 0; i < nodes.length; i++) {
+          var node = nodes[i];
+          if (!node) continue;
+          var tag = (node.tagName || '').toUpperCase();
+          if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || node.isContentEditable) {
+            return;
+          }
+        }
+        toggleGrid();
       });
       {% endif %}
     });

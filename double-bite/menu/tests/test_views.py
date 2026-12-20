@@ -6,6 +6,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from django.conf import settings
+from django.core.cache import cache
 from django.test import Client, TestCase, override_settings
 from django.urls import reverse
 
@@ -41,6 +42,7 @@ class _CatalogSelectHTMLParser(HTMLParser):
 
 class MenuViewsTest(TestCase):
     def setUp(self):
+        cache.clear()
         self.client = Client()
 
         self.category_pizza = Category.objects.create(
@@ -408,10 +410,17 @@ class MenuViewsTest(TestCase):
         self.assertNotIn('data-toggle-grid', prod_html)
         self.assertNotIn('function toggleGrid()', prod_html)
 
-        self.assertIn('href="/menu/?category=burgers"', prod_html)
-        self.assertIn('href="/menu/?category=pizza"', prod_html)
-        self.assertIn('href="/menu/?category=bowls-salads"', prod_html)
-        self.assertIn('href="/menu/?category=desserts"', prod_html)
+        self.assertIn('href="/menu/pizza/"', prod_html)
+        self.assertIn('href="/menu/burgers/"', prod_html)
+        self.assertIn('href="/menu/promotions/"', prod_html)
+        self.assertIn('href="/delivery/"', prod_html)
+        self.assertIn('href="/about/"', prod_html)
+        self.assertIn('href="/orders/track/"', prod_html)
+        self.assertNotIn('href="/menu/seasonal/"', prod_html)
+        self.assertNotIn('/#collections', prod_html)
+        self.assertNotIn('/#delivery', prod_html)
+        self.assertNotIn('/#about', prod_html)
+        self.assertNotIn('data-nav-hash', prod_html)
         self.assertNotIn('alert(', prod_html)
         self.assertIn('window.showToast', prod_html)
 

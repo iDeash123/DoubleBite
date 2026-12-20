@@ -1,4 +1,17 @@
+{% extends "base.html" %}
 {% load static %}
+
+{% block title %}Про Double Bite — Гастрономічна філософія та постачальники | Київ{% endblock %}
+{% block meta_title %}Про Double Bite — Гастрономічна філософія та постачальники | Київ{% endblock %}
+{% block meta_description %}Історія та принципи авторської доставки Double Bite у Києві: три фундаментальні стовпи смаку, карта перевірених постачальників інгредієнтів та маніфест бренд-шефа.{% endblock %}
+{% block og_title %}Про Double Bite — Гастрономічна філософія та постачальники{% endblock %}
+{% block og_description %}Історія та принципи авторської доставки Double Bite у Києві: три фундаментальні стовпи смаку, карта перевірених постачальників інгредієнтів та маніфест бренд-шефа.{% endblock %}
+
+{% block extra_head %}
+<link rel="stylesheet" href="{% static 'css/home.css' %}">
+{% endblock %}
+
+{% block content %}
 <script nonce="{{ csp_nonce }}">
 function transparencyMap() {
   return {
@@ -53,82 +66,117 @@ function transparencyMap() {
       return this.suppliers[this.selectedSupplierIndex] || this.suppliers[0];
     },
     selectSupplier(index) {
-      this.selectedSupplierIndex = index;
+      if (index >= 0 && index < this.suppliers.length) {
+        this.selectedSupplierIndex = index;
+      }
+    },
+    moveSupplier(delta) {
+      if (!this.suppliers.length) return;
+      var next = (this.selectedSupplierIndex + delta + this.suppliers.length) % this.suppliers.length;
+      this.selectSupplier(next);
+      var btn = document.getElementById('supplier-tab-' + next);
+      if (btn) btn.focus();
     }
   };
 }
 </script>
 
-<section id="about" class="db-section db-about">
-  <div class="db-wrap">
+<div class="max-w-[1440px] mx-auto px-4 sm:px-8 pt-6">
+  <nav class="flex items-center text-sm font-sans text-db-muted pb-3 border-b border-db-linen overflow-x-auto no-scrollbar" aria-label="Хлібні крихти">
+    <a href="{% url 'home' %}" class="hover:text-db-crust-dark transition-colors whitespace-nowrap">Головна</a>
+    <span class="mx-2 text-db-subtle/50 select-none" aria-hidden="true">/</span>
+    <span class="text-db-text font-medium whitespace-nowrap" aria-current="page">Про Double Bite</span>
+  </nav>
+</div>
 
+<section class="db-section db-about">
+  <div class="db-wrap">
     <header class="db-head">
-      <div data-reveal>
-        <span class="db-kicker"><span class="db-kicker__num">04</span><span class="db-kicker__line"></span><span>Основа бренду та гастрономічна філософія</span></span>
-        <h2 class="db-head__title"><em>ТРИ ФУНДАМЕНТАЛЬНИХ</em>стовпи смаку</h2>
+      <div>
+        <span class="db-kicker"><span class="db-kicker__num">01</span><span class="db-kicker__line"></span><span>Основа бренду та гастрономічна філософія</span></span>
+        <h1 class="db-head__title"><em>ТРИ ФУНДАМЕНТАЛЬНИХ</em>стовпи смаку</h1>
       </div>
-      <div class="db-head__aside" data-reveal style="--d:.08s">
+      <div class="db-head__aside">
         <p class="db-head__lead">Принципи, за якими ми готуємо кожну страву: спокійна подача, чиста сировина і точний грамаж.</p>
       </div>
     </header>
 
     <div class="db-pillars">
-      <article class="db-pillar group" data-reveal>
-        <div class="db-pillar__media" data-reveal="clip">
+      <article class="db-pillar group">
+        <div class="db-pillar__media">
           <img src="{% static 'images/about/pillar-forms.jpg' %}" alt="Спокійні форми — лаконічна естетика ресторанної подачі" class="transition-transform duration-700 ease-out group-hover:scale-105" width="800" height="1067" decoding="async">
           <span class="db-pillar__num">01</span>
         </div>
         <div class="db-pillar__body">
           <span class="db-kicker db-pillar__kicker">Архітектура смаку</span>
-          <h3 class="db-pillar__title">Спокійні форми</h3>
+          <h2 class="db-pillar__title">Спокійні форми</h2>
           <p class="db-pillar__text">Лаконічна ресторанна подача, чисті лінії і жодного декору заради декору.</p>
         </div>
       </article>
 
-      <article class="db-pillar group" data-reveal style="--d:.08s">
-        <div class="db-pillar__media" data-reveal="clip" style="--d:.08s">
+      <article class="db-pillar group">
+        <div class="db-pillar__media">
           <img src="{% static 'images/about/pillar-ingredients.jpg' %}" alt="Натуральні інгредієнти — органічна якість" class="transition-transform duration-700 ease-out group-hover:scale-105" width="800" height="1067" decoding="async">
           <span class="db-pillar__num">02</span>
         </div>
         <div class="db-pillar__body">
           <span class="db-kicker db-pillar__kicker">Чиста сировина</span>
-          <h3 class="db-pillar__title">Натуральні інгредієнти</h3>
+          <h2 class="db-pillar__title">Натуральні інгредієнти</h2>
           <p class="db-pillar__text">Фермерські продукти, витримані сири, охолоджений лосось і мармурова яловичина — без підсилювачів смаку та напівфабрикатів.</p>
         </div>
       </article>
 
-      <article class="db-pillar group" data-reveal style="--d:.16s">
-        <div class="db-pillar__media" data-reveal="clip" style="--d:.16s">
+      <article class="db-pillar group">
+        <div class="db-pillar__media">
           <img src="{% static 'images/about/pillar-proportions.jpg' %}" alt="Продумані пропорції — кулінарний баланс" class="transition-transform duration-700 ease-out group-hover:scale-105" width="800" height="1067" decoding="async">
           <span class="db-pillar__num">03</span>
         </div>
         <div class="db-pillar__body">
           <span class="db-kicker db-pillar__kicker">Баланс та точність</span>
-          <h3 class="db-pillar__title">Продумані пропорції</h3>
+          <h2 class="db-pillar__title">Продумані пропорції</h2>
           <p class="db-pillar__text">Збалансовані білки, вуглеводи та клітковина, точна вага кожного компонента.</p>
         </div>
       </article>
     </div>
 
-    <div x-data="transparencyMap()" class="db-origin" data-reveal>
+    <div x-data="transparencyMap()" class="db-origin">
       <div class="db-origin__head">
         <div>
-          <span class="db-kicker" style="color:var(--db-crust-dark)">INGREDIENT TRANSPARENCY MAP</span>
-          <h3 class="db-origin__title">Звідки береться кожен інгредієнт</h3>
+          <span class="db-kicker text-db-crust-dark">INGREDIENT TRANSPARENCY MAP</span>
+          <h2 class="db-origin__title">Звідки береться кожен інгредієнт</h2>
         </div>
-        <span class="db-kicker" style="color:var(--db-muted)">100% чистий склад без підсилювачів</span>
+        <span class="db-kicker text-db-muted">100% чистий склад без підсилювачів</span>
       </div>
 
       <div class="db-origin__tabs" role="tablist" aria-label="Постачальники">
         <template x-for="(sup, idx) in suppliers" :key="'sup-' + idx">
-          <button type="button" role="tab" class="db-origin__tab" :class="{ 'is-active': selectedSupplierIndex === idx }" :aria-selected="selectedSupplierIndex === idx" @click="selectSupplier(idx)">
+          <button
+            type="button"
+            role="tab"
+            :id="'supplier-tab-' + idx"
+            aria-controls="supplier-origin-panel"
+            :tabindex="selectedSupplierIndex === idx ? 0 : -1"
+            class="db-origin__tab"
+            :class="{ 'is-active': selectedSupplierIndex === idx }"
+            :aria-selected="selectedSupplierIndex === idx ? 'true' : 'false'"
+            @click="selectSupplier(idx)"
+            @keydown.arrow-right.prevent="moveSupplier(1)"
+            @keydown.arrow-left.prevent="moveSupplier(-1)"
+            @keydown.home.prevent="selectSupplier(0); document.getElementById('supplier-tab-0')?.focus()"
+            @keydown.end.prevent="selectSupplier(suppliers.length - 1); document.getElementById('supplier-tab-' + (suppliers.length - 1))?.focus()"
+          >
             <small x-text="sup.tag"></small>
             <span x-text="sup.title"></span>
           </button>
         </template>
       </div>
 
-      <div class="db-origin__panel">
+      <div
+        id="supplier-origin-panel"
+        role="tabpanel"
+        :aria-labelledby="'supplier-tab-' + selectedSupplierIndex"
+        class="db-origin__panel"
+      >
         <div class="db-origin__media">
           <template x-for="sup in [currentSupplier]" :key="'img-' + selectedSupplierIndex">
             <img :src="sup.image" :alt="sup.title" class="db-swap-img" width="900" height="900" loading="lazy">
@@ -143,12 +191,12 @@ function transparencyMap() {
 
         <template x-for="sup in [currentSupplier]" :key="'info-' + selectedSupplierIndex">
           <div class="db-origin__info db-swap">
-            <div style="display:flex;flex-direction:column;gap:var(--db-s4)">
+            <div class="flex flex-col gap-4">
               <div class="db-origin__chips">
                 <span class="db-origin__chip" x-text="sup.origin"></span>
                 <span class="db-origin__chip is-std" x-text="sup.standard"></span>
               </div>
-              <h4 class="db-origin__name" x-text="sup.title"></h4>
+              <h3 class="db-origin__name" x-text="sup.title"></h3>
               <p class="db-origin__desc" x-text="sup.description"></p>
             </div>
             <div class="db-origin__spec">
@@ -164,7 +212,7 @@ function transparencyMap() {
     </div>
   </div>
 
-  <div class="db-manifesto" data-reveal>
+  <div class="db-manifesto is-in">
     <div class="db-manifesto__quote-mark" aria-hidden="true">«</div>
     <div class="db-wrap">
       <div class="db-manifesto__grid">
@@ -172,16 +220,22 @@ function transparencyMap() {
           <span class="db-kicker">Маніфест бренд-шефа</span>
           <blockquote>
             <span class="ln"><span>«Ми створили Double Bite як гастрономічну</span></span>
-            <span class="ln"><span style="--d:.1s">архітектуру, де немає випадкових елементів:</span></span>
-            <span class="ln"><span style="--d:.2s">кожен інгредієнт має призначення, а доставка</span></span>
-            <span class="ln"><span style="--d:.3s">не компрометує якість ресторанної подачі.»</span></span>
+            <span class="ln"><span>архітектуру, де немає випадкових елементів:</span></span>
+            <span class="ln"><span>кожен інгредієнт має призначення, а доставка</span></span>
+            <span class="ln"><span>не компрометує якість ресторанної подачі.»</span></span>
           </blockquote>
           <div class="db-manifesto__by">Олександр Воронов · Бренд-шеф Double Bite™ Kyiv</div>
         </div>
         <div class="db-manifesto__actions">
-          <a href="/menu/" class="db-btn db-btn--light">Відкрити меню</a>
-          <button type="button" class="db-link" @click="window.dispatchEvent(new CustomEvent('open-ai-chat', { detail: { query: 'Що порадить шеф сьогодні?' } }))" x-data>
-            <span class="db-link__label">Запитати шеф-асистента</span>
+          <a href="{% url 'menu:catalog' %}" class="db-btn db-btn--light">Перейти до меню</a>
+          <a href="{% url 'delivery' %}" class="db-btn db-btn--ghost-dark">Умови доставки</a>
+          <button
+            type="button"
+            class="db-link"
+            x-data
+            @click="$dispatch('open-ai-chat', { query: 'Що порадить шеф сьогодні?' })"
+          >
+            <span class="db-link__label">Запитати AI-консьєржа</span>
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><line x1="5" y1="12" x2="19" y2="12"/><polyline points="12 5 19 12 12 19"/></svg>
           </button>
         </div>
@@ -189,3 +243,4 @@ function transparencyMap() {
     </div>
   </div>
 </section>
+{% endblock %}

@@ -502,7 +502,7 @@ class ProfileViewTest(TestCase):
         self.client.force_login(self.user)
         response = self.client.get(reverse('accounts:profile'))
         self.assertEqual(response.status_code, 200)
-        self.assertContains(response, f'action="{reverse("accounts:logout")}"', count=2)
+        self.assertContains(response, f'action="{reverse("accounts:logout")}"', count=3)
         self.assertContains(response, 'method="post"')
         self.assertContains(response, 'name="csrfmiddlewaretoken"')
         self.assertContains(response, 'Вийти з кабінету', count=1)

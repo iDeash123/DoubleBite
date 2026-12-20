@@ -1,11 +1,12 @@
 import logging
+import re
 from collections.abc import Sequence
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
 from django.core.exceptions import SynchronousOnlyOperation
 from django.db import DatabaseError, connection
-from django.db.models import Q, QuerySet, TextField
+from django.db.models import Case, IntegerField, Q, QuerySet, TextField, Value, When
 from django.db.models.functions import Cast
 
 from menu.models import Category, Dish, Promotion
@@ -247,6 +248,85 @@ def filter_dishes(
 
     order_fields = SORT_OPTIONS.get(ordering or '', SORT_OPTIONS['default'])
     return queryset.order_by(*order_fields)
+
+
+_UK_TITLE_LOWER_WORDS = frozenset({
+    'з',
+    'із',
+    'зі',
+    'в',
+    'у',
+    'та',
+    'і',
+    'й',
+    'на',
+    'до',
+    'від',
+    'для',
+    'під',
+    'по',
+    'про',
+    'без',
+    'шт',
+})
+_SUGGEST_WORD_RE = re.compile(r"[A-Za-zА-Яа-яІіЇїЄєҐґ'ʼ’-]+")
+
+
+def _sqlite_suggest_variants(cleaned: str) -> list[str]:
+    variants = set(_sqlite_text_variants(cleaned))
+    variants.add(cleaned.title())
+
+    def _cap_word(match: re.Match[str]) -> str:
+        word = match.group(0)
+        lowered = word.lower()
+        if lowered in _UK_TITLE_LOWER_WORDS:
+            return lowered
+        return word[0].upper() + word[1:].lower()
+
+    variants.add(_SUGGEST_WORD_RE.sub(_cap_word, cleaned))
+    return sorted(variants)
+
+
+def suggest_dishes(query: str, *, limit: int = 6) -> list[Dish]:
+    if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
+        return []
+    cleaned = str(query or '').replace('\x00', '').strip()[:100].strip()
+    if len(cleaned) < 2:
+        return []
+
+    if connection.vendor == 'sqlite' and not cleaned.isascii():
+        variants = _sqlite_suggest_variants(cleaned)
+    else:
+        variants = [cleaned]
+
+    title_prefix_q = Q()
+    title_contains_q = Q()
+    secondary_q = Q()
+    for variant in variants:
+        title_prefix_q |= Q(title__istartswith=variant)
+        title_contains_q |= Q(title__icontains=variant)
+        secondary_q |= (
+            Q(category__name__icontains=variant)
+            | Q(ingredients__icontains=variant)
+            | Q(description__icontains=variant)
+        )
+
+    queryset = (
+        Dish.objects.filter(is_available=True, category__is_active=True)
+        .select_related('category')
+        .defer('embedding')
+        .filter(title_contains_q | secondary_q)
+        .alias(
+            _suggest_priority=Case(
+                When(title_prefix_q, then=Value(0)),
+                When(title_contains_q, then=Value(1)),
+                default=Value(2),
+                output_field=IntegerField(),
+            )
+        )
+        .order_by('_suggest_priority', 'title', 'id')
+    )
+    return list(queryset[:limit])
 
 
 def serialize_dish_for_agent(dish: Dish) -> dict[str, Any]:

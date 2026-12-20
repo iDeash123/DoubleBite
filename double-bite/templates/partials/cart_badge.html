@@ -1,6 +1,12 @@
+{% load menu_extras %}
 <span id="cart-badge" class="inline-flex items-center justify-center min-w-[18px] h-[18px] px-1.5 text-[10px] font-mono font-semibold tabular-nums bg-db-crust-dark text-white rounded-full leading-none select-none">
   {{ cart_items_count|default:0 }}
 </span>
 <span id="cart-badge-mobile" hx-swap-oob="true" class="inline-flex items-center justify-center min-w-[18px] h-[18px] px-1.5 text-[10px] font-mono font-semibold tabular-nums bg-db-crust-dark text-white rounded-full leading-none select-none">
   {{ cart_items_count|default:0 }}
 </span>
+{% if cart_items_count and cart_items_count > 0 %}
+<span id="cart-total-header" hx-swap-oob="true" class="hidden xl:inline font-mono tabular-nums text-xs text-white/80 whitespace-nowrap">{{ total_amount|format_price }}</span>
+{% else %}
+<span id="cart-total-header" hx-swap-oob="true" class="hidden"></span>
+{% endif %}

@@ -10,7 +10,7 @@ from django.urls import include, path
 from django.views.generic import TemplateView
 from django.views.static import serve
 from menu.sitemaps import CategorySitemap, DishSitemap, StaticViewSitemap
-from menu.views import HomeView, robots_txt_view
+from menu.views import AboutPageView, DeliveryPageView, HomeView, robots_txt_view
 
 sitemaps = {
     'static': StaticViewSitemap,
@@ -24,6 +24,8 @@ urlpatterns = [
     path('sitemap.xml', sitemap, {'sitemaps': sitemaps}, name='django.contrib.sitemaps.views.sitemap'),
     path(settings.DJANGO_ADMIN_URL, admin.site.urls),
     path('', HomeView.as_view(), name='home'),
+    path('delivery/', DeliveryPageView.as_view(), name='delivery'),
+    path('about/', AboutPageView.as_view(), name='about'),
     path('privacy/', TemplateView.as_view(template_name='legal/privacy.html'), name='privacy'),
     path('terms/', TemplateView.as_view(template_name='legal/terms.html'), name='terms'),
     path('accounts/signup/', RegisterView.as_view()),
